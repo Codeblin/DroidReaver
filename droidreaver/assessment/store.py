@@ -45,7 +45,10 @@ SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
 ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
 DB_NAME = "state.db"
 ARTIFACTS_DIR = "artifacts"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+OBSERVATION_ID_RE = re.compile(r"^o-\d{8}T\d{6}-[0-9a-f]{6}$")
+INVOCATION_ID_RE = re.compile(r"^i-\d{8}T\d{6}-[0-9a-f]{6}$")
+MAX_EVIDENCE_REFS = 20
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -126,6 +129,30 @@ CREATE TABLE IF NOT EXISTS tool_invocations (
     finished_at TEXT NOT NULL,
     params_json TEXT NOT NULL,
     result_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS observations (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    title TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    component TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS observations_no_update BEFORE UPDATE ON observations
+BEGIN SELECT RAISE(ABORT, 'observations are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS observations_no_delete BEFORE DELETE ON observations
+BEGIN SELECT RAISE(ABORT, 'observations are immutable'); END;
+CREATE TABLE IF NOT EXISTS questions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    text TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    resolution TEXT
 );
 """
 
@@ -454,6 +481,142 @@ class SessionState:
     def invocations(self) -> list[dict[str, Any]]:
         rows = self._conn.execute("SELECT result_json FROM tool_invocations ORDER BY started_at")
         return [json.loads(r["result_json"]) for r in rows]
+
+    def invocation(self, invocation_id: str) -> dict[str, Any] | None:
+        if not INVOCATION_ID_RE.match(invocation_id or ""):
+            return None
+        row = self._conn.execute(
+            "SELECT result_json FROM tool_invocations WHERE id = ?", (invocation_id,)
+        ).fetchone()
+        return json.loads(row["result_json"]) if row else None
+
+    # -- observations and open questions ---------------------------------------
+
+    def check_evidence(self, refs: list[str]) -> str | None:
+        """Why ``refs`` cannot support a claim, or None when every ref resolves.
+
+        Evidence must come from tool work: a successful invocation, or an
+        artifact produced by one. The original APK alone, failed or denied
+        invocations, and unknown IDs are not evidence.
+        """
+        if not refs:
+            return "at least one evidence reference is required"
+        if len(refs) > MAX_EVIDENCE_REFS:
+            return f"at most {MAX_EVIDENCE_REFS} evidence references"
+        for ref in refs:
+            if not isinstance(ref, str):
+                return f"evidence reference {ref!r} is not a string"
+            inv = self.invocation(ref)
+            if inv is not None:
+                if inv["status"] != ToolStatus.OK.value:
+                    return f"invocation {ref} did not succeed ({inv['status']}); it is not evidence"
+                continue
+            art = self.artifact(ref)
+            if art is None:
+                return f"{ref!r} is not an invocation or artifact of this session"
+            origin = self.invocation(art.origin)
+            if origin is None or origin["status"] != ToolStatus.OK.value:
+                return f"artifact {ref} was not produced by a successful tool invocation"
+        return None
+
+    def add_observation(
+        self,
+        *,
+        session_id: str,
+        actor: str,
+        title: str,
+        detail: str,
+        component: str,
+        evidence: list[str],
+    ) -> str:
+        problem = self.check_evidence(evidence)
+        if problem:
+            raise StoreError(problem)
+        obs_id = new_id("o")
+        now = utc_now()
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO observations VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (obs_id, session_id, actor, title, detail, component, json.dumps(list(evidence)), now),
+            )
+            self._append_event(
+                c,
+                Event(
+                    session_id=session_id,
+                    actor=actor,
+                    action="observation.recorded",
+                    result="ok",
+                    correlation_id=obs_id,
+                    data={"title": title, "evidence": list(evidence)},
+                ),
+            )
+        return obs_id
+
+    def observations(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM observations ORDER BY created_at, id")
+        return [
+            {
+                "id": r["id"],
+                "actor": r["actor"],
+                "title": r["title"],
+                "detail": r["detail"],
+                "component": r["component"],
+                "evidence": json.loads(r["evidence_json"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def add_question(self, *, session_id: str, actor: str, text: str) -> str:
+        qid = new_id("q")
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO questions VALUES (?, ?, ?, ?, 'open', ?, NULL, NULL)",
+                (qid, session_id, actor, text, utc_now()),
+            )
+            self._append_event(
+                c,
+                Event(session_id=session_id, actor=actor, action="question.opened", result="open",
+                      correlation_id=qid, data={"text": text[:200]}),
+            )
+        return qid
+
+    def resolve_question(self, question_id: str, *, actor: str, resolution: str) -> None:
+        with self._tx() as c:
+            row = c.execute("SELECT session_id, status FROM questions WHERE id = ?", (question_id,)).fetchone()
+            if row is None:
+                raise StoreError(f"no such question: {question_id}")
+            if row["status"] != "open":
+                raise StoreError(f"question {question_id} is already {row['status']}")
+            c.execute(
+                "UPDATE questions SET status = 'resolved', resolved_at = ?, resolution = ? WHERE id = ?",
+                (utc_now(), resolution, question_id),
+            )
+            self._append_event(
+                c,
+                Event(session_id=row["session_id"], actor=actor, action="question.resolved",
+                      result="resolved", correlation_id=question_id, data={"resolution": resolution[:200]}),
+            )
+
+    def questions(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        if status:
+            rows = self._conn.execute(
+                "SELECT * FROM questions WHERE status = ? ORDER BY created_at, id", (status,)
+            )
+        else:
+            rows = self._conn.execute("SELECT * FROM questions ORDER BY created_at, id")
+        return [dict(r) for r in rows]
+
+    @contextmanager
+    def snapshot(self) -> Iterator[None]:
+        """Consistent read view: every query inside sees the same database state."""
+        self._conn.execute("BEGIN")
+        try:
+            # SQLite takes the read snapshot at the first read, not at BEGIN.
+            self._conn.execute("SELECT count(*) FROM sessions").fetchone()
+            yield
+        finally:
+            self._conn.execute("COMMIT")
 
 
 class SessionStore:

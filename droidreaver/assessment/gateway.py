@@ -148,7 +148,11 @@ def _load_builtin_adapters() -> None:
     if _builtins_loaded:
         return
     _builtins_loaded = True
-    from droidreaver.assessment.adapters import apk_inventory  # noqa: F401
+    from droidreaver.assessment.adapters import (  # noqa: F401
+        apk_inventory,
+        apk_manifest,
+        artifact_read,
+    )
 
 
 def _default_prereq_check(tool_name: str) -> bool:

@@ -1,0 +1,194 @@
+"""Test helper: encode a small element tree as Android binary XML (AXML).
+
+Mirrors the layout aapt2 produces closely enough for the decoder: android:
+attribute names come first in the string pool, matched by a resource map.
+"""
+
+from __future__ import annotations
+
+import io
+import struct
+import zipfile
+from typing import Any
+
+from droidreaver.assessment.axml import ANDROID_ATTR_IDS, ANDROID_NS
+
+NO = 0xFFFFFFFF
+_IDS = {name: rid for rid, name in ANDROID_ATTR_IDS.items()}
+
+Element = tuple[str, dict[str, Any], list]
+
+
+class Ref(int):
+    """A resource reference value (@0x...)."""
+
+
+def _pool(strings: list[str], utf8: bool) -> bytes:
+    data = bytearray()
+    offsets = []
+    for s in strings:
+        offsets.append(len(data))
+        if utf8:
+            raw = s.encode("utf-8")
+            assert len(s) < 0x80 and len(raw) < 0x80
+            data += bytes([len(s), len(raw)]) + raw + b"\x00"
+        else:
+            data += struct.pack("<H", len(s)) + s.encode("utf-16-le") + b"\x00\x00"
+    while len(data) % 4:
+        data += b"\x00"
+    header = 28
+    strings_start = header + 4 * len(strings)
+    size = strings_start + len(data)
+    out = struct.pack("<HHIIIIII", 0x0001, header, size, len(strings), 0, 0x100 if utf8 else 0, strings_start, 0)
+    return out + struct.pack(f"<{len(strings)}I", *offsets) + bytes(data)
+
+
+def encode(root: Element, *, utf8: bool = False, rename: dict[str, str] | None = None) -> bytes:
+    rename = rename or {}
+    mapped: list[str] = []
+
+    def collect(el: Element) -> None:
+        for k in el[1]:
+            if k.startswith("android:") and k[8:] in _IDS and k[8:] not in mapped:
+                mapped.append(k[8:])
+        for c in el[2]:
+            collect(c)
+
+    collect(root)
+    strings = [rename.get(n, n) for n in mapped]
+
+    def intern(s: str) -> int:
+        for i in range(len(mapped), len(strings)):
+            if strings[i] == s:
+                return i
+        strings.append(s)
+        return len(strings) - 1
+
+    android_prefix, android_uri = intern("android"), intern(ANDROID_NS)
+    body = bytearray()
+    body += struct.pack("<HHIIIII", 0x0100, 16, 24, 1, NO, android_prefix, android_uri)
+
+    def attr(key: str, value: Any) -> bytes:
+        if key.startswith("android:"):
+            ns, local = android_uri, key[8:]
+            name = mapped.index(local) if local in mapped else intern(local)
+        else:
+            ns, name = NO, intern(key)
+        if isinstance(value, bool):
+            raw, vtype, data = NO, 0x12, (NO if value else 0)
+        elif isinstance(value, Ref):
+            raw, vtype, data = NO, 0x01, int(value)
+        elif isinstance(value, int):
+            raw, vtype, data = NO, 0x10, value & 0xFFFFFFFF
+        else:
+            idx = intern(str(value))
+            raw, vtype, data = idx, 0x03, idx
+        return struct.pack("<IIIHBBI", ns, name, raw, 8, 0, vtype, data)
+
+    def element(el: Element) -> None:
+        name, attrs, children = el
+        n = intern(name)
+        payload = b"".join(attr(k, v) for k, v in attrs.items())
+        size = 16 + 20 + len(payload)
+        body.extend(struct.pack("<HHIII", 0x0102, 16, size, 1, NO))
+        body.extend(struct.pack("<IIHHHHHH", NO, n, 20, 20, len(attrs), 0, 0, 0))
+        body.extend(payload)
+        for c in children:
+            element(c)
+        body.extend(struct.pack("<HHIIIII", 0x0103, 16, 24, 1, NO, NO, n))
+
+    element(root)
+    body += struct.pack("<HHIIIII", 0x0101, 16, 24, 1, NO, android_prefix, android_uri)
+
+    resmap = struct.pack("<HHI", 0x0180, 8, 8 + 4 * len(mapped)) + struct.pack(
+        f"<{len(mapped)}I", *(_IDS[n] for n in mapped)
+    )
+    chunks = _pool(strings, utf8) + resmap + bytes(body)
+    return struct.pack("<HHI", 0x0003, 8, 8 + len(chunks)) + chunks
+
+
+API_KEY = "AIzaSyA1234567890abcdefghijklmnopqrstuv"
+
+
+def fixture_manifest(package: str = "com.example.app") -> Element:
+    return (
+        "manifest",
+        {"android:versionCode": 7, "android:versionName": "1.2.0", "package": package},
+        [
+            ("uses-sdk", {"android:minSdkVersion": 24, "android:targetSdkVersion": 33}, []),
+            ("uses-permission", {"android:name": "android.permission.INTERNET"}, []),
+            ("uses-permission", {"android:name": "android.permission.CAMERA"}, []),
+            ("permission", {"android:name": f"{package}.PRIV", "android:protectionLevel": 2}, []),
+            (
+                "application",
+                {
+                    "android:name": ".App",
+                    "android:debuggable": True,
+                    "android:networkSecurityConfig": Ref(0x7F120000),
+                },
+                [
+                    ("meta-data", {"android:name": "com.google.android.geo.API_KEY", "android:value": API_KEY}, []),
+                    (
+                        "activity",
+                        {"android:name": ".MainActivity", "android:exported": True},
+                        [
+                            (
+                                "intent-filter",
+                                {},
+                                [
+                                    ("action", {"android:name": "android.intent.action.MAIN"}, []),
+                                    ("category", {"android:name": "android.intent.category.LAUNCHER"}, []),
+                                ],
+                            )
+                        ],
+                    ),
+                    (
+                        "activity",
+                        {"android:name": ".DeepLinkActivity"},
+                        [
+                            (
+                                "intent-filter",
+                                {},
+                                [
+                                    ("action", {"android:name": "android.intent.action.VIEW"}, []),
+                                    ("data", {"android:scheme": "example", "android:host": "open"}, []),
+                                ],
+                            )
+                        ],
+                    ),
+                    ("service", {"android:name": ".SyncService", "android:exported": False}, []),
+                    (
+                        "receiver",
+                        {
+                            "android:name": ".BootReceiver",
+                            "android:exported": True,
+                            "android:permission": "android.permission.RECEIVE_BOOT_COMPLETED",
+                        },
+                        [],
+                    ),
+                    (
+                        "provider",
+                        {
+                            "android:name": ".DataProvider",
+                            "android:authorities": f"{package}.data",
+                            "android:exported": True,
+                        },
+                        [],
+                    ),
+                ],
+            ),
+        ],
+    )
+
+
+def fixture_apk(manifest: bytes | None = None, extra: dict[str, bytes] | None = None) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("AndroidManifest.xml", manifest if manifest is not None else encode(fixture_manifest()))
+        z.writestr("resources.arsc", b"r")
+        z.writestr("classes.dex", b"dex\n035")
+        z.writestr("META-INF/CERT.RSA", b"cert")
+        z.writestr("META-INF/CERT.SF", b"sf")
+        for name, data in (extra or {}).items():
+            z.writestr(name, data)
+    return buf.getvalue()

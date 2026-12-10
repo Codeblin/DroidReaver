@@ -15,6 +15,7 @@ from typing import Any
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -215,7 +216,7 @@ def session_show(session_id: str, n_events: int) -> None:
     try:
         state = store.open(session_id)
     except StoreError as e:
-        console.print(f"[red]{e}[/]")
+        console.print(f"[red]{escape(str(e))}[/]")
         sys.exit(1)
     with state:
         s = state.session()
@@ -241,6 +242,23 @@ def session_show(session_id: str, n_events: int) -> None:
                 t.add_column(col, overflow="fold")
             for r in runs:
                 t.add_row(r["invocation_id"], r["tool"], r["status"], r["summary"][:120])
+            console.print(t)
+
+        obs = state.observations()
+        if obs:
+            t = Table(title="Observations (unverified)", header_style="bold cyan")
+            for col in ("ID", "Title", "Component", "Evidence"):
+                t.add_column(col, overflow="fold")
+            for o in obs:
+                t.add_row(o["id"], o["title"], o["component"] or "-", ", ".join(o["evidence"]))
+            console.print(t)
+        open_q = state.questions(status="open")
+        if open_q:
+            t = Table(title="Open questions", header_style="bold cyan")
+            t.add_column("ID")
+            t.add_column("Question", overflow="fold")
+            for q in open_q:
+                t.add_row(q["id"], q["text"])
             console.print(t)
 
         ev = Table(title=f"Recent events (last {n_events})", header_style="bold cyan")
@@ -299,7 +317,7 @@ def session_tool(session_id: str, tool: str, raw_params: tuple[str, ...], as_jso
     try:
         state = store.open(session_id)
     except StoreError as e:
-        console.print(f"[red]{e}[/]")
+        console.print(f"[red]{escape(str(e))}[/]")
         sys.exit(1)
     with state:
         params = _coerce_params(tool, raw_params)
@@ -323,7 +341,7 @@ def _open(store: SessionStore, session_id: str):
     try:
         return store.open(session_id)
     except StoreError as e:
-        console.print(f"[red]{e}[/]")
+        console.print(f"[red]{escape(str(e))}[/]")
         sys.exit(1)
 
 
@@ -378,7 +396,7 @@ def session_budget(
                     reason=reason,
                 )
             except LedgerError as e:
-                console.print(f"[red]{e}[/]")
+                console.print(f"[red]{escape(str(e))}[/]")
                 sys.exit(2)
             console.print("[green]Budget updated.[/]")
         summary = ledger.summary()
@@ -425,7 +443,7 @@ def session_model_check(session_id: str) -> None:
         settings = load_agent_settings(cfg)
         provider = build_provider(settings)
     except ProviderError as e:
-        console.print(f"[red]{e}[/]")
+        console.print(f"[red]{escape(str(e))}[/]")
         sys.exit(2)
     if settings.pricing is None:
         console.print(f"[yellow]No pricing configured for {settings.model}; cost will not be tracked.[/]")
@@ -450,3 +468,159 @@ def session_model_check(session_id: str) -> None:
         f"[dim]tokens in/out/cached: {u.input_tokens}/{u.output_tokens}/{u.cached_input_tokens} "
         f"({u.source.value}); finish: {response.finish_reason}[/]"
     )
+
+
+@session_group.command("run")
+@click.argument("session_id")
+@click.option("--max-steps", type=click.IntRange(1, 200), default=25, show_default=True,
+              help="Maximum model calls in this run")
+@click.option("--yes", "-y", "assume_yes", is_flag=True, help="Start without the confirmation prompt")
+def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
+    """Run the supervised analysis agent on a session (read-only static tools).
+
+    Tool results about the APK, redacted for secrets, are sent to the configured
+    model provider. The run stops at the step limit, the budget, Ctrl+C or when
+    the agent finishes; a stopped run pauses the session and can be resumed.
+    """
+    import signal
+
+    from droidreaver.assessment.agent import AgentError, AgentLimits, SupervisedAgent
+    from droidreaver.assessment.llm import AccountedModel
+    from droidreaver.assessment.runlock import RunnerBusy
+    from droidreaver.providers import CancelToken, ProviderError
+    from droidreaver.providers.factory import build_provider, load_agent_settings
+
+    store, cfg = _store()
+    try:
+        settings = load_agent_settings(cfg)
+        provider = build_provider(settings)
+    except ProviderError as e:
+        console.print(f"[red]{escape(str(e))}[/]")
+        sys.exit(2)
+
+    with _open(store, session_id) as state:
+        limits = Ledger(state).limits()
+        if limits.max_cost_micros is None and limits.max_tokens is None:
+            console.print(
+                "[red]This session has no budget.[/] Set one first, e.g. "
+                f"[cyan]droidreaver session budget {session_id} --usd 1.00[/] or [cyan]--tokens 200000[/]"
+            )
+            sys.exit(2)
+        console.print(Panel(
+            "\n".join([
+                f"[bold]Session[/]   {session_id}",
+                f"[bold]Provider[/]  {settings.provider} / {settings.model}"
+                + (f"  [dim]{settings.base_url}[/]" if settings.base_url else ""),
+                f"[bold]Budget[/]    {_limits_text(limits)}",
+                f"[bold]Steps[/]     at most {max_steps} model calls",
+                "[bold]Sent[/]      tool results about this APK (manifest, inventory), redacted for secrets "
+                "and e-mail addresses. Each request is kept as a transcript artifact.",
+                "[bold]Tools[/]     apk.inventory, apk.manifest, artifact.read (read-only, no device, no network)",
+            ]),
+            title="Agent run", border_style="cyan",
+        ))
+        if not assume_yes:
+            if not sys.stdin.isatty():
+                console.print("[red]Agent runs must be confirmed. Re-run interactively or pass --yes.[/]")
+                sys.exit(2)
+            if not click.confirm("Send this data to the provider and start the run", default=False):
+                console.print("[yellow]Not started.[/]")
+                sys.exit(1)
+
+        cancel = CancelToken()
+        previous = signal.getsignal(signal.SIGINT)
+
+        def on_interrupt(_sig, _frame):  # first Ctrl+C stops cleanly, second aborts
+            if cancel.cancelled:
+                signal.signal(signal.SIGINT, previous)
+                raise KeyboardInterrupt
+            cancel.cancel("operator interrupt")
+            console.print("[yellow]Stopping after the current step… (Ctrl+C again to abort)[/]")
+
+        signal.signal(signal.SIGINT, on_interrupt)
+        try:
+            model = AccountedModel(state, provider, pricing=settings.pricing)
+            agent = SupervisedAgent(state, model, limits=AgentLimits(max_steps=max_steps), cancel=cancel)
+            with console.status("[cyan]Agent working…[/]"):
+                result = agent.run()
+        except RunnerBusy as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(1)
+        except AgentError as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(2)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
+    color = "green" if result.reason.value == "finished" else "yellow"
+    console.print(f"[{color}]Run ended: {result.reason.value}[/] after {result.steps} step(s); "
+                  f"session is [bold]{result.status.value}[/].")
+    if result.detail:
+        console.print(f"[dim]{result.detail}[/]")
+    console.print(f"Observations recorded: {len(result.observations)}; questions: {len(result.questions)}.")
+    if result.status.value == "paused":
+        console.print(f"Resume with [cyan]droidreaver session run {session_id}[/] or end it with "
+                      f"[cyan]droidreaver session stop {session_id}[/].")
+    console.print(f"Report: [cyan]droidreaver session report {session_id}[/]")
+
+
+@session_group.command("stop")
+@click.argument("session_id")
+@click.option("--reason", default="stopped by operator", help="Recorded in the event log")
+def session_stop(session_id: str, reason: str) -> None:
+    """End a session: no further agent runs. Recorded work is kept for the report."""
+    from droidreaver.assessment.models import SessionStatus
+    from droidreaver.assessment.store import TransitionError
+
+    store, _ = _store()
+    with _open(store, session_id) as state:
+        status = state.session().status
+        try:
+            if status is SessionStatus.INITIALIZING:
+                state.set_status(SessionStatus.CANCELLED, reason=reason)
+            elif status is SessionStatus.PAUSED:
+                state.set_status(SessionStatus.STOPPING, reason=reason)
+                state.set_status(SessionStatus.PARTIAL, reason=reason)
+            elif status is SessionStatus.RUNNING:
+                # The runner sees this before its next step and finishes as partial.
+                state.set_status(SessionStatus.STOPPING, reason=reason)
+            else:
+                raise TransitionError(f"session is already {status.value}")
+        except TransitionError as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(1)
+        console.print(f"Session {session_id} is now [bold]{state.session().status.value}[/].")
+
+
+@session_group.command("report")
+@click.argument("session_id")
+@click.option("--format", "fmt", type=click.Choice(["md", "json"]), default="md", show_default=True)
+@click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help="Also write the report to this file")
+def session_report(session_id: str, fmt: str, output: Path | None) -> None:
+    """Render a report from the session's records (no model involved).
+
+    The report is stored in the session as an artifact and printed, or written
+    to --output.
+    """
+    from droidreaver.assessment.models import Event
+    from droidreaver.assessment.report import build_report, render_markdown
+
+    store, _ = _store()
+    with _open(store, session_id) as state:
+        report = build_report(state)
+        text = render_markdown(report) if fmt == "md" else json.dumps(report, indent=2, sort_keys=True) + "\n"
+        ref = state.store_bytes(
+            text.encode("utf-8"),
+            filename=f"report.{fmt}",
+            kind="report",
+            origin="operator",
+            session_id=report["session"]["id"],
+        )
+        state.add_event(Event(session_id=report["session"]["id"], actor="operator", action="report.rendered",
+                              result="ok", correlation_id=ref.id, data={"format": fmt, "counts": report["counts"]}))
+    if output:
+        output.write_text(text, encoding="utf-8")
+        console.print(f"Report written to {output} [dim](artifact {ref.id})[/]")
+    else:
+        click.echo(text, nl=False)

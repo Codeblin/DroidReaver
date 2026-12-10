@@ -5,15 +5,19 @@ the call is not cancelled, the provider supports the request, the budget can
 cover the worst case. Then it calls the provider, settles actual usage and
 records an event. Retries are finite and each attempt is accounted separately.
 
-Prompt and response text are not written to the event log; only identities,
-token counts and cost. (Transcripts get their own storage and redaction rules
-in a later milestone.)
+Every outgoing message is redacted (secrets, credentials, e-mail addresses)
+before it reaches the provider. Prompt and response text are not written to the
+event log; each call's redacted request and response are stored as a
+``transcript`` artifact instead, so the operator can see exactly what was sent
+to the third party.
 """
 
 from __future__ import annotations
 
+import json
 import time
-from typing import Callable
+from dataclasses import replace
+from typing import Any, Callable
 
 from droidreaver.assessment.budget import (
     BudgetExhausted,
@@ -23,11 +27,13 @@ from droidreaver.assessment.budget import (
 )
 from droidreaver.assessment.gateway import ACTIVE_STATUSES
 from droidreaver.assessment.models import Event
+from droidreaver.assessment.redact import redact
 from droidreaver.assessment.store import SessionState
 from droidreaver.providers.base import (
     CancelToken,
     ErrorKind,
     ModelRequest,
+    Message,
     ModelResponse,
     Pricing,
     Provider,
@@ -51,6 +57,7 @@ class AccountedModel:
         max_retries: int = 2,
         backoff_s: float = 2.0,
         sleep: Callable[[float], None] = time.sleep,
+        record_transcripts: bool = True,
     ) -> None:
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
@@ -61,6 +68,7 @@ class AccountedModel:
         self.max_retries = max_retries
         self.backoff_s = backoff_s
         self._sleep = sleep
+        self.record_transcripts = record_transcripts
         self.ledger = Ledger(state)
         self._session_id = state.session().id
 
@@ -95,6 +103,8 @@ class AccountedModel:
         if request.tools and not caps.tool_calls:
             raise ProviderError(ErrorKind.UNSUPPORTED, f"{self.provider.model} does not support tool calls", sent=False)
 
+        request, redactions = _redact_request(request)
+
         attempt = 0
         while True:
             status = self.state.session().status
@@ -117,7 +127,11 @@ class AccountedModel:
                 response = self.provider.complete(request, cancel)
             except ProviderError as e:
                 self.ledger.fail(res, error=f"{e.kind.value}: {e}", sent=e.sent, usage=e.usage)
-                self._event("model.call", "error", res.id, error=e.kind.value, attempt=attempt, sent=e.sent)
+                transcript = self._transcript(res.id, request, None, f"{e.kind.value}: {e}") if e.sent else None
+                self._event(
+                    "model.call", "error", res.id, error=e.kind.value, attempt=attempt, sent=e.sent,
+                    redactions=redactions, transcript=transcript,
+                )
                 retry = e.retryable and attempt < self.max_retries and not (cancel and cancel.cancelled)
                 if not retry:
                     raise
@@ -131,11 +145,14 @@ class AccountedModel:
                 raise
 
             cost = self.ledger.settle(res, response.usage)
+            transcript = self._transcript(res.id, request, response, None)
             self._event(
                 "model.call",
                 "ok",
                 res.id,
                 attempt=attempt,
+                redactions=redactions,
+                transcript=transcript,
                 input_tokens=response.usage.input_tokens,
                 output_tokens=response.usage.output_tokens,
                 usage_source=response.usage.source.value,
@@ -146,6 +163,71 @@ class AccountedModel:
                 # Paid for, but the caller asked to stop: don't act on it.
                 raise ProviderError(ErrorKind.CANCELLED, f"cancelled: {cancel.reason}", sent=True)
             return response
+
+    def _transcript(
+        self, reservation_id: str, request: ModelRequest, response: ModelResponse | None, error: str | None
+    ) -> str | None:
+        if not self.record_transcripts:
+            return None
+        record: dict[str, Any] = {
+            "reservation": reservation_id,
+            "provider": self.provider.name,
+            "model": self.provider.model,
+            "request": {
+                "max_output_tokens": request.max_output_tokens,
+                "tools": [t.name for t in request.tools],
+                "messages": [_message_dict(m) for m in request.messages],
+            },
+            "response": None,
+            "error": error,
+        }
+        if response is not None:
+            record["response"] = {
+                "content": response.content,
+                "tool_calls": [{"id": c.id, "name": c.name, "arguments": c.arguments} for c in response.tool_calls],
+                "finish_reason": response.finish_reason,
+                "response_id": response.response_id,
+            }
+        ref = self.state.store_bytes(
+            json.dumps(record, indent=1, default=str).encode("utf-8"),
+            filename="transcript.json",
+            kind="transcript",
+            origin=reservation_id,
+            session_id=self._session_id,
+        )
+        return ref.id
+
+
+def _message_dict(m: Message) -> dict[str, Any]:
+    d: dict[str, Any] = {"role": m.role.value, "content": m.content}
+    if m.tool_calls:
+        d["tool_calls"] = [{"id": c.id, "name": c.name, "arguments": c.arguments} for c in m.tool_calls]
+    if m.tool_call_id:
+        d["tool_call_id"] = m.tool_call_id
+    return d
+
+
+def _redact_value(value: Any, counts: dict[str, int]) -> Any:
+    if isinstance(value, str):
+        r = redact(value)
+        for k, n in r.counts.items():
+            counts[k] = counts.get(k, 0) + n
+        return r.text
+    if isinstance(value, dict):
+        return {k: _redact_value(v, counts) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(v, counts) for v in value]
+    return value
+
+
+def _redact_request(request: ModelRequest) -> tuple[ModelRequest, dict[str, int]]:
+    """Copy of ``request`` with every message's text and tool arguments redacted."""
+    counts: dict[str, int] = {}
+    messages = []
+    for m in request.messages:
+        calls = tuple(replace(c, arguments=_redact_value(c.arguments, counts)) for c in m.tool_calls)
+        messages.append(replace(m, content=_redact_value(m.content, counts), tool_calls=calls))
+    return replace(request, messages=tuple(messages)), counts
 
 
 __all__ = ["AccountedModel", "BudgetExhausted", "SessionInactive"]

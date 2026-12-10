@@ -1,7 +1,7 @@
 """``apk.inventory`` — read-only structural inventory of an APK artifact.
 
 Uses only the standard library (zipfile). It does not extract files and does
-not parse the binary manifest (decision D2 is deferred). It answers: what is
+not parse the manifest (that is `apk.manifest`). It answers: what is
 inside this package, which ABIs ship native code, how is it signed, and which
 cross-platform frameworks does the layout suggest.
 
