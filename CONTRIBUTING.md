@@ -11,10 +11,16 @@ python -m pip install -e ".[dev]"
 python -m pytest
 ```
 
-Run coverage locally:
+`python -m pytest` collects coverage for `droidreaver`, fails if it is below **50%**, and writes:
 
-```bash
-python -m pytest --cov=droidreaver --cov-report=term-missing --cov-report=xml --cov-report=html
+- Terminal: missing lines (`term-missing`)
+- HTML: `htmlcov/index.html`
+- Cobertura: `coverage.xml` (used by CI PR comments)
+
+On Windows with the repo venv:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest
 ```
 
 CI (ubuntu) posts a sticky coverage comment on pull requests and writes the same summary to the Actions job summary. Marketplace actions (`actions/checkout`, `upload-artifact`, …) are not used — org policy allows only Codeblin-owned actions.
@@ -24,7 +30,7 @@ Live arsenal probes use `~/.droidreaver/tools` (gitignored). They skip when a to
 ```bash
 # Windows CMD
 set DROIDREAVER_ARSENAL_INSTALL=gitleaks,adb
-.venv\Scripts\python.exe -m pytest tests/test_arsenal.py -m arsenal_live -rs
+.venv\Scripts\python.exe -m pytest tests/test_arsenal.py -m arsenal_live -rs --no-cov
 ```
 
 `DROIDREAVER_ARSENAL_INSTALL=all` installs github-release and direct-download tools only (not apt/brew/GUI). Do not commit `.droidreaver/`.

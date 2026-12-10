@@ -37,7 +37,7 @@ jobs:
 
       - name: Run tests
         shell: bash
-        run: python -m pytest --cov=droidreaver --cov-report=term-missing --cov-report=xml --cov-report=html
+        run: python -m pytest
 
       - name: Write coverage summary
         if: always() && matrix.os == 'ubuntu-latest'
@@ -286,4 +286,4 @@ jobs:
         shell: bash
         env:
           DROIDREAVER_ARSENAL_INSTALL: gitleaks,adb
-        run: python -m pytest tests/test_arsenal.py -m arsenal_live -rs --tb=short
+        run: python -m pytest tests/test_arsenal.py -m arsenal_live -rs --tb=short --no-cov

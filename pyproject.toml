@@ -57,6 +57,11 @@ omit = ["*/tests/*"]
 [tool.coverage.report]
 show_missing = true
 skip_covered = false
+fail_under = 50
+
+[tool.coverage.html]
+directory = "htmlcov"
+title = "DroidReaver coverage"
 
 [tool.coverage.xml]
 output = "coverage.xml"
@@ -71,6 +76,12 @@ droidreaver = ["../droidreaver.toml.default", "scripts/*.js", "banner_art.txt"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+addopts = [
+    "--cov=droidreaver",
+    "--cov-report=term-missing",
+    "--cov-report=html",
+    "--cov-report=xml",
+]
 markers = [
     "arsenal_live: probe real arsenal binaries from ~/.droidreaver/tools",
 ]
