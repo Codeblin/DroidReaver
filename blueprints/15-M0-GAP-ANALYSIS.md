@@ -1,0 +1,117 @@
+# M0 — Repository audit and gap analysis
+
+Status: living document. Last updated 2026-12-10 against branch `test/increase-coverage` (v0.2.1, ~9.2k LOC in `droidreaver/`).
+
+This is the M0 deliverable from `12-IMPLEMENTATION-ROADMAP.md`: what exists, what can be reused, what is missing, migration hazards, the proposed first change and the decisions needed from the maintainer. Update it as milestones land.
+
+## 1. What DroidReaver is today
+
+A working manual Android penetration testing toolkit and environment manager:
+
+- **Toolchain management** — install, update, pin, lock/restore, version switching (`use`), profiles (`up`, `profile`), `doctor` / `fix` diagnostics.
+- **Device management** — ADB device discovery, architecture detection, root detection, frida-server download/push/start, TCP forwarding.
+- **Dynamic testing** — Frida SSL-pinning and root-detection bypasses (`bypass`, `hook`), Objection, Medusa modules.
+- **Manual operation** — dynamic tool passthrough (`droidreaver jadx ...`), isolated shell (`shell`, `env`), interactive console (`console`).
+- **Workspace** — project-local `.droidreaver/` with tools, caches and venvs (`init`).
+
+Dependencies: `click`, `rich`, `requests`, `tomli`/`tomli-w`, `packaging`. Python ≥ 3.10. CI on Linux/macOS/Windows, coverage gate `fail_under = 50`.
+
+In the target architecture this entire codebase is the **Existing DroidReaver Core**. It is the foundation, not something to replace.
+
+## 2. Mapping to the target architecture
+
+| Blueprint subsystem | Exists today? | Reuse point / note |
+|---|---|---|
+| CLI / UI | Yes (click + rich, `cmd.Cmd` console) | Add commands following existing conventions. No TUI framework yet. |
+| Assessment service (session lifecycle) | No | New. |
+| Scope / policy runtime | No | New. Nothing currently records authorization. |
+| Tool gateway (typed contracts) | Partial | `registry.Tool` describes *installation*, not *capabilities*. Capability contracts are a new layer that references `Tool` for prerequisites. |
+| Process runner | Yes | `runtime.resolve_executable`, `runtime.build_run_env`, `utils.run_cmd` (has timeout, returns 124 on timeout). Missing: output size caps, artifact capture. Do not reuse `run_invocation` (prints to the console). |
+| Device access | Yes | `device.list_devices`, `list_installed_packages`, `get_device_arch`, `frida_server_status`, `device_is_rooted` are directly callable Python APIs. |
+| Prerequisite checks | Yes | `doctor`, `utils.get_installed_version`, `is_binary_available`. |
+| Workspace / persistence | Partial | `.droidreaver/` exists. Sessions can live under `.droidreaver/sessions/<id>/`. No database or structured state today. |
+| Configuration | Yes | TOML config (`config.py`). Add an `[agent]` section; API keys must **not** go there. |
+| Provider gateway | No | `requests` already available → minimal OpenAI-compatible client without a vendor SDK is possible. |
+| Budget / scheduler | No | New. |
+| State / evidence / findings | No | New. |
+| Skills | No | New. |
+| Report engine | No | New. |
+| Event / audit log | No | New. |
+
+## 3. Migration hazards and conflicts
+
+1. **"Profile" naming collision.** `droidreaver profile` / `up --profile` already means tool bundles (`minimal`, `dynamic`, `static`, `traffic`, `scanners`, `full`). Basic/Extended/Deep must be called **depth** (`--depth`) everywhere, never "profile".
+2. **Dynamic command registration.** `cli._register_tool_runners` turns registry tool names and aliases into CLI commands. New commands (`pentest`, `session`, `findings`, `report`, ...) must be added to `runtime.RESERVED_COMMANDS` and must not collide with tool aliases.
+3. **Tools are not importable libraries.** Tools such as Androguard are installed into separate venvs / the install dir, not the main interpreter. In-process manifest parsing needs either a new core dependency or a call out to apktool (requires Java).
+4. **Unrestricted execution in the console.** `console.py` exposes `do_adb`, `do_adbshell` and `do_run`. These stay manual-only and must never be part of the agent interface.
+5. **State-changing device operations.** `relax_selinux`, `try_adb_root`, `push_frida_server`, `restart_frida_server`, the console proxy setter, `force_stop_app` / `launch_app` and bypass injection change device state. They must be classified as consequential and require approval before any agent use.
+6. **Installing tools changes the environment.** `install` / `update` / `fix` fetch and run third-party code. Agents must not trigger them without explicit approval (see open decision D3).
+7. **No typed validation layer.** No pydantic or similar today. Contracts will be dataclasses unless the maintainer accepts a new dependency (D1).
+8. **`utils.run_cmd` accepts a string with `shell=True`.** Agent-facing adapters must always pass argv lists.
+9. **Coverage gate.** New modules must ship with tests to keep `fail_under = 50` meaningful.
+10. **Product description.** `pyproject.toml` still describes a "tool manager". Update identity only when agent features actually ship.
+11. **`legacy/dexmachina`.** Unrelated legacy package; ignore.
+12. **Uncommitted work.** Test-coverage changes on `test/increase-coverage` should land before pivot work starts on a separate branch.
+
+## 4. Proposed first change (M1 slice)
+
+Smallest foundation, no AI, no new dependencies (assuming D1 = dataclasses + sqlite3):
+
+- New package `droidreaver/assessment/`:
+  - `Session` and `Scope` records (target APK hash / package / version, permitted devices, network rules, operator authorization, timestamps, status).
+  - SQLite store (stdlib `sqlite3`) at `.droidreaver/sessions/<id>/state.db`, plus an artifact directory.
+  - Append-only event log (time, actor, action, result, correlation ID).
+  - `ToolResult` contract: invocation ID, tool/version, status, timestamps, bounded summary, artifact references, warnings, error category, exit status.
+- One read-only tool adapter, `apk.inventory`, using stdlib `zipfile` and `hashlib`: SHA-256, size, DEX count, native libraries by ABI, signing files, assets. Fully testable with fixture zips.
+- CLI: `droidreaver session init <apk>` (explicit scope confirmation, no authorization inferred from the filename) and `droidreaver session show <id>`.
+- Tests: invalid scope rejected; tool requests outside scope rejected; artifacts traceable to hash and invocation; existing test suite still passes.
+
+M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests are rejected; artifacts are traceable.
+
+## 5. Maintainer decisions (accepted 2026-12-10)
+
+| ID | Question | Decision |
+|---|---|---|
+| D1 | Persistence and validation | stdlib `sqlite3` + dataclasses; no new dependencies |
+| D2 | Manifest parsing | Deferred; decide before M3. Not needed for the first slice |
+| D3 | Agent installing missing tools | Not allowed in the first version. The environment must be ready (`droidreaver up`) before a session starts; missing tools are reported as unavailable |
+| D4 | First real provider | Z.ai via its OpenAI-compatible API, behind a provider abstraction, with a mock provider for tests |
+| D5 | Branching | Coverage work committed on `test/increase-coverage`; pivot work on `feat/assessment-foundations` |
+
+## 6. Milestone status
+
+| Milestone | Status |
+|---|---|
+| M0 — Audit and alignment | Done; decisions D1–D5 accepted |
+| M1 — Contracts and assessment foundations | First slice landed on `feat/assessment-foundations` (see §7); gate met |
+| M2 — Provider and accounting | Not started |
+| M3 — Single supervised agent | Not started |
+| M4 — Skills and depth | Not started |
+| M5 — Dynamic flat delegation | Not started |
+| M6 — Findings and controlled validation | Not started |
+| M7 — Reporting and terminal UX | Not started |
+| M8 — External interfaces and evaluation | Not started |
+
+## 7. M1 first slice — what landed
+
+| Piece | Where |
+|---|---|
+| Records: `Scope`, `Session`, `ArtifactRef`, `Event`, `ToolResult`, status/depth/risk enums, lifecycle transitions | `droidreaver/assessment/models.py` |
+| Per-session SQLite store (`state.db`) + artifact folder; append-only events enforced by triggers; compare-and-set status changes; SHA-256 verification | `droidreaver/assessment/store.py` |
+| Tool gateway: typed params, scope checks for `artifact` / `device` params, read-only-only policy, prerequisite check (never installs), every attempt recorded | `droidreaver/assessment/gateway.py` |
+| `apk.inventory` (stdlib only): DEX, native ABIs, v1 files + v2+ signing block, assets, nested archives, framework hints, zip anomalies | `droidreaver/assessment/adapters/apk_inventory.py` |
+| CLI: `session init / list / show / tools / tool` | `droidreaver/session_cli.py` |
+| Tests (48) | `tests/test_assessment.py` |
+
+Sessions live in `<repo>/.droidreaver/sessions/` (gitignored by `droidreaver init`) or `~/.droidreaver/sessions/`.
+
+M1 gate: existing tests pass; invalid scope, unknown tools, malformed params, foreign/tampered artifacts, out-of-scope devices, consequential tools and inactive sessions are all rejected and recorded; output artifacts link to their invocation and source hash.
+
+### Known limitations (carry into later milestones)
+
+- `package_name` is operator-declared and not checked against the manifest (needs D2, before M3).
+- Handler timeouts are declared but not enforced for in-process adapters; subprocess adapters must pass `timeout_s` to `utils.run_cmd`.
+- No approval mechanism: consequential tools are always denied (M6).
+- Sessions stay `initializing`; nothing moves them to `running` until there is a runner (M3).
+- No redaction layer yet; nothing is sent to a model, so not needed before M2.
+- `utils.run_cmd` still accepts `shell=True` strings; the first subprocess-backed adapter should go through a wrapper that only takes argv lists and caps output size.

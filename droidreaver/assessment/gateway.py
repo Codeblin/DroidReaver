@@ -1,0 +1,337 @@
+"""Structured tool gateway with scope and policy enforcement (blueprints 04, 08).
+
+Every agent-facing capability is a ``ToolSpec``: a stable name, version, typed
+parameters, risk class and prerequisites. ``ToolGateway.invoke`` is the only
+way to run one. It validates the request against the session scope *before*
+the handler runs, records every attempt (including denials) in the session,
+and stores large outputs as artifacts so only a bounded summary is returned.
+
+Nothing in here executes arbitrary commands, and nothing a tool returns can
+change the policy.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from droidreaver.assessment.models import (
+    ArtifactRef,
+    ErrorCategory,
+    Risk,
+    Session,
+    SessionStatus,
+    ToolResult,
+    ToolStatus,
+    new_id,
+    utc_now,
+)
+from droidreaver.assessment.store import SessionState
+
+# Parameter types the gateway understands. "artifact" and "device" are checked
+# against the session scope, not just their Python type.
+PARAM_TYPES: dict[str, type | tuple[type, ...]] = {
+    "str": str,
+    "int": int,
+    "bool": bool,
+    "artifact": str,
+    "device": str,
+}
+
+# Sessions in these states accept new tool work. Paused/stopping/terminal do not.
+ACTIVE_STATUSES = frozenset({SessionStatus.INITIALIZING, SessionStatus.RUNNING})
+
+
+@dataclass(frozen=True)
+class ParamSpec:
+    type: str
+    required: bool = True
+    description: str = ""
+
+
+@dataclass
+class OutputFile:
+    filename: str
+    payload: bytes
+    kind: str = "tool-output"
+
+
+@dataclass
+class ToolOutcome:
+    """What a handler returns. The gateway turns it into a ``ToolResult``."""
+
+    summary: str
+    data: dict[str, Any] = field(default_factory=dict)
+    files: list[OutputFile] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    exit_status: int | None = None
+
+
+@dataclass
+class ToolContext:
+    """What a handler may use: resolved inputs, never raw paths from the request."""
+
+    state: SessionState
+    session: Session
+    invocation_id: str
+    artifacts: dict[str, ArtifactRef]
+    timeout_s: float
+
+
+class ToolFailure(Exception):
+    """Raised by a handler for an expected, categorized failure."""
+
+    def __init__(self, message: str, category: ErrorCategory = ErrorCategory.TOOL_ERROR) -> None:
+        super().__init__(message)
+        self.category = category
+
+
+Handler = Callable[[ToolContext, dict[str, Any]], ToolOutcome]
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    version: str
+    description: str
+    risk: Risk
+    handler: Handler
+    params: dict[str, ParamSpec] = field(default_factory=dict)
+    # Registry tool names that must be installed (decision D3: never auto-installed).
+    requires: tuple[str, ...] = ()
+    timeout_s: float = 60.0
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "version": self.version,
+            "description": self.description,
+            "risk": self.risk.value,
+            "params": {
+                k: {"type": p.type, "required": p.required, "description": p.description}
+                for k, p in self.params.items()
+            },
+            "requires": list(self.requires),
+            "timeout_s": self.timeout_s,
+        }
+
+
+_SPECS: dict[str, ToolSpec] = {}
+
+
+def register(spec: ToolSpec) -> ToolSpec:
+    if spec.name in _SPECS:
+        raise ValueError(f"tool {spec.name!r} is already registered")
+    for pname, p in spec.params.items():
+        if p.type not in PARAM_TYPES:
+            raise ValueError(f"{spec.name}.{pname}: unknown param type {p.type!r}")
+    _SPECS[spec.name] = spec
+    return spec
+
+
+def get_spec(name: str) -> ToolSpec | None:
+    _load_builtin_adapters()
+    return _SPECS.get(name)
+
+
+def list_specs() -> list[ToolSpec]:
+    _load_builtin_adapters()
+    return sorted(_SPECS.values(), key=lambda s: s.name)
+
+
+_builtins_loaded = False
+
+
+def _load_builtin_adapters() -> None:
+    global _builtins_loaded
+    if _builtins_loaded:
+        return
+    _builtins_loaded = True
+    from droidreaver.assessment.adapters import apk_inventory  # noqa: F401
+
+
+def _default_prereq_check(tool_name: str) -> bool:
+    from droidreaver.registry import get_tool
+    from droidreaver.utils import is_binary_available
+
+    try:
+        return is_binary_available(get_tool(tool_name).binary_name)
+    except KeyError:
+        return False
+
+
+class ToolGateway:
+    """Validates, executes and records tool invocations for one session."""
+
+    def __init__(
+        self,
+        state: SessionState,
+        *,
+        prereq_check: Callable[[str], bool] = _default_prereq_check,
+    ) -> None:
+        self.state = state
+        self._prereq_check = prereq_check
+
+    def invoke(self, tool: str, params: dict[str, Any] | None = None) -> ToolResult:
+        params = dict(params or {})
+        session = self.state.session()
+        invocation_id = new_id("i")
+        started = utc_now()
+
+        def finish(
+            status: ToolStatus,
+            summary: str,
+            *,
+            category: ErrorCategory | None = None,
+            version: str = "",
+            **extra: Any,
+        ) -> ToolResult:
+            result = ToolResult(
+                invocation_id=invocation_id,
+                tool=tool,
+                tool_version=version,
+                status=status,
+                started_at=started,
+                finished_at=utc_now(),
+                summary=summary,
+                error_category=category,
+                **extra,
+            )
+            self.state.record_invocation(session.id, _loggable(params), result)
+            return result
+
+        def deny(category: ErrorCategory, summary: str, version: str = "") -> ToolResult:
+            return finish(ToolStatus.DENIED, summary, category=category, version=version)
+
+        spec = get_spec(tool)
+        if spec is None:
+            return deny(ErrorCategory.UNKNOWN_TOOL, f"unknown tool: {tool}")
+        v = spec.version
+
+        if session.status not in ACTIVE_STATUSES:
+            return deny(
+                ErrorCategory.POLICY_DENIED,
+                f"session is {session.status.value}; no new tool work is accepted",
+                v,
+            )
+
+        problem = _validate_params(spec, params)
+        if problem:
+            return deny(ErrorCategory.INVALID_PARAMS, problem, v)
+
+        if spec.risk is not Risk.READ_ONLY:
+            # No approval mechanism exists yet (M6); consequential actions are refused.
+            return deny(
+                ErrorCategory.POLICY_DENIED,
+                f"{tool} is {spec.risk.value} and requires operator approval, "
+                "which is not available yet",
+                v,
+            )
+
+        artifacts: dict[str, ArtifactRef] = {}
+        for pname, p in spec.params.items():
+            if pname not in params:
+                continue
+            value = params[pname]
+            if p.type == "artifact":
+                ref = self.state.artifact(value)
+                if ref is None:
+                    return deny(
+                        ErrorCategory.OUT_OF_SCOPE,
+                        f"{pname}: artifact {value!r} does not belong to this session",
+                        v,
+                    )
+                if not self.state.verify_artifact(ref):
+                    return deny(
+                        ErrorCategory.INTEGRITY,
+                        f"{pname}: artifact {value} no longer matches its recorded hash",
+                        v,
+                    )
+                artifacts[pname] = ref
+            elif p.type == "device" and not session.scope.permits_device(value):
+                return deny(
+                    ErrorCategory.OUT_OF_SCOPE,
+                    f"{pname}: device {value!r} is not in the session scope",
+                    v,
+                )
+
+        missing = [name for name in spec.requires if not self._prereq_check(name)]
+        if missing:
+            return finish(
+                ToolStatus.ERROR,
+                f"required tools are not installed: {', '.join(missing)} "
+                "(run `droidreaver up` or `droidreaver install` first)",
+                category=ErrorCategory.UNAVAILABLE,
+                version=v,
+            )
+
+        ctx = ToolContext(
+            state=self.state,
+            session=session,
+            invocation_id=invocation_id,
+            artifacts=artifacts,
+            timeout_s=spec.timeout_s,
+        )
+        try:
+            outcome = spec.handler(ctx, params)
+        except ToolFailure as e:
+            status = ToolStatus.TIMEOUT if e.category is ErrorCategory.TIMEOUT else ToolStatus.ERROR
+            return finish(status, str(e), category=e.category, version=v)
+        except Exception as e:  # noqa: BLE001 - a broken adapter must not crash the session
+            return finish(
+                ToolStatus.ERROR,
+                f"{type(e).__name__}: {e}",
+                category=ErrorCategory.INTERNAL,
+                version=v,
+            )
+
+        stored = [
+            self.state.store_bytes(
+                f.payload,
+                filename=f.filename,
+                kind=f.kind,
+                origin=invocation_id,
+                session_id=session.id,
+            ).id
+            for f in outcome.files
+        ]
+        return finish(
+            ToolStatus.OK,
+            outcome.summary,
+            version=v,
+            data=outcome.data,
+            artifacts=stored,
+            warnings=list(outcome.warnings),
+            exit_status=outcome.exit_status,
+        )
+
+
+def _validate_params(spec: ToolSpec, params: dict[str, Any]) -> str | None:
+    unknown = sorted(set(params) - set(spec.params))
+    if unknown:
+        return f"unknown parameter(s): {', '.join(unknown)}"
+    for pname, p in spec.params.items():
+        if pname not in params:
+            if p.required:
+                return f"missing required parameter: {pname}"
+            continue
+        value = params[pname]
+        expected = PARAM_TYPES[p.type]
+        # bool is a subclass of int; don't accept True for an int parameter.
+        if (p.type == "int" and isinstance(value, bool)) or not isinstance(value, expected):
+            return f"{pname}: expected {p.type}, got {type(value).__name__}"
+        if isinstance(value, str) and (not value or len(value) > 512):
+            return f"{pname}: must be a non-empty string of at most 512 characters"
+    return None
+
+
+def _loggable(params: dict[str, Any]) -> dict[str, Any]:
+    """Params are recorded for audit; make sure they are JSON-safe and bounded."""
+    try:
+        text = json.dumps(params, default=str)
+    except (TypeError, ValueError):
+        return {"_unserializable": True}
+    if len(text) > 4096:
+        return {"_truncated": text[:4096]}
+    return params

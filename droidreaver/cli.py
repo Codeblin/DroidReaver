@@ -92,6 +92,7 @@ from droidreaver.versions import (
     use_frida_version,
 )
 from droidreaver.workspace import find_git_root, init_workspace
+from droidreaver.session_cli import session_group
 
 console = Console()
 
@@ -1692,6 +1693,7 @@ def _register_tool_runners() -> None:
         main.add_command(cmd)
 
 
+main.add_command(session_group)
 _register_tool_runners()
 
 
