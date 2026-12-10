@@ -88,7 +88,10 @@ def test_fetch_pypi_latest_version_rejects_invalid_disk_cache(monkeypatch):
 
 
 def test_get_latest_version_pip_uses_pypi_not_pip_index():
+    from droidreaver.installer import _latest_version_cache
+
     clear_version_caches()
+    _latest_version_cache.clear()
     tool = get_tool("frida")
     with patch("droidreaver.installer.fetch_pypi_latest_version", return_value="17.11.0") as mock_pypi:
         with patch("droidreaver.installer.run_cmd") as mock_run:

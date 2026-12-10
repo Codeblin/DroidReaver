@@ -483,10 +483,28 @@ droidreaver fix --bootstrap
 
 ## Development
 
+Install in editable mode with test extras, then run the suite:
+
 ```bash
-pip install -e ".[dev]"
-pytest
+python -m pip install -e ".[dev]"
+python -m pytest
 ```
+
+On Windows with the repo venv:
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest
+```
+
+That command:
+
+- Runs the unit tests
+- Writes a **HTML coverage report** to `htmlcov/index.html` (open it in a browser)
+- Fails the run if `droidreaver` coverage is **below 50%**
+
+Use `--no-cov` only for focused subsets (for example live arsenal probes) so a partial run does not trip the 50% gate.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for live arsenal tests and PR expectations.
 
 ## License
 
