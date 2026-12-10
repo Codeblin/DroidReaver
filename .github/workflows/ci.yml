@@ -286,4 +286,7 @@ jobs:
         shell: bash
         env:
           DROIDREAVER_ARSENAL_INSTALL: gitleaks,adb
+          # Authenticated GitHub API calls: shared runner IPs exhaust the
+          # 60/hour unauthenticated limit and release lookups fail with 403.
+          GITHUB_TOKEN: ${{ github.token }}
         run: python -m pytest tests/test_arsenal.py -m arsenal_live -rs --tb=short --no-cov

@@ -89,6 +89,10 @@ INSTALL_METHOD_REQUIREMENTS: dict[str, tuple[str, ...]] = {
 }
 
 
+# Install errors from the live fixture, keyed by tool name, so failures say why.
+INSTALL_FAILURES: dict[str, str] = {}
+
+
 def _home_cfg() -> dict:
     """Product cache: ~/.droidreaver/tools (never committed)."""
     root = Path.home() / ".droidreaver"
@@ -396,7 +400,8 @@ def arsenal_live_cfg():
     if wanted:
         from droidreaver.installer import install_tools
 
-        install_tools(sorted(wanted), cfg, continue_on_error=True)
+        failures = install_tools(sorted(wanted), cfg, continue_on_error=True) or []
+        INSTALL_FAILURES.update({name: str(err) for name, err in failures})
     return cfg
 
 
@@ -412,9 +417,10 @@ def test_live_tool_probe(inv, arsenal_live_cfg):
         prefix = resolve_executable(cfg, inv.tool, inv.executable)
     except RunError:
         if wanted and (inv.tool.name in wanted or inv.name in wanted):
+            reason = INSTALL_FAILURES.get(inv.tool.name) or INSTALL_FAILURES.get(inv.name)
             pytest.fail(
                 f"{inv.name} was requested via DROIDREAVER_ARSENAL_INSTALL "
-                "but is still missing"
+                f"but is still missing; install error: {reason or 'none reported'}"
             )
         pytest.skip(f"{inv.name} not installed")
 
