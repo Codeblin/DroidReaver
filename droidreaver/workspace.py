@@ -18,6 +18,7 @@ GITIGNORE_ENTRIES: tuple[str, ...] = (
     f"{WORKSPACE_DIRNAME}/{TOOLS_SUBDIR}/",
     f"{WORKSPACE_DIRNAME}/{CACHE_SUBDIR}/",
     f"{WORKSPACE_DIRNAME}/venvs/",
+    f"{WORKSPACE_DIRNAME}/sessions/",
 )
 
 

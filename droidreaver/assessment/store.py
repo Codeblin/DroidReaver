@@ -1,0 +1,506 @@
+"""Durable session state: one SQLite database plus an artifact folder per session.
+
+Layout (under the workspace's sessions root)::
+
+    <session-id>/
+        state.db          sessions, events, artifacts, tool invocations
+        artifacts/        original inputs and tool outputs, addressed by artifact ID
+
+Design notes (blueprint 06):
+- The session, not a chat transcript, is the source of truth.
+- Events are append-only; the database refuses UPDATE/DELETE on them.
+- Status changes are compare-and-set so concurrent writers cannot skip states.
+- Artifacts are verified by SHA-256 before use; raw evidence is never rewritten.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+from droidreaver.assessment.models import (
+    STATUS_TRANSITIONS,
+    ArtifactRef,
+    Depth,
+    Event,
+    Scope,
+    ScopeError,
+    Session,
+    SessionStatus,
+    ToolResult,
+    ToolStatus,
+    new_id,
+    utc_now,
+)
+from droidreaver.config import config_root, is_project_config
+
+SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
+ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
+DB_NAME = "state.db"
+ARTIFACTS_DIR = "artifacts"
+SCHEMA_VERSION = 1
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    depth TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    droidreaver_version TEXT NOT NULL,
+    scope_json TEXT NOT NULL,
+    config_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    ts TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    result TEXT NOT NULL,
+    correlation_id TEXT NOT NULL,
+    data_json TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
+BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
+BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+CREATE TABLE IF NOT EXISTS artifacts (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    sensitivity TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tool_invocations (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    tool_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    result_json TEXT NOT NULL
+);
+"""
+
+
+class StoreError(RuntimeError):
+    """Session storage is missing, corrupt or was asked for something invalid."""
+
+
+class TransitionError(StoreError):
+    """A session status change is not allowed from the current state."""
+
+
+def sessions_root(config: dict[str, Any]) -> Path:
+    """Where sessions live: ``<repo>/.droidreaver/sessions`` or ``~/.droidreaver/sessions``."""
+    root = config_root(config)
+    if is_project_config(config):
+        return root / ".droidreaver" / "sessions"
+    return root / "sessions"
+
+
+def sha256_file(path: Path, chunk: int = 1 << 20) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while block := fh.read(chunk):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _check_session_id(session_id: str) -> str:
+    if not SESSION_ID_RE.match(session_id or ""):
+        raise StoreError(f"invalid session ID: {session_id!r}")
+    return session_id
+
+
+class SessionState:
+    """Open handle on one session's database and artifact folder."""
+
+    def __init__(self, session_dir: Path) -> None:
+        self.dir = session_dir
+        self.artifacts_dir = session_dir / ARTIFACTS_DIR
+        self._conn = sqlite3.connect(session_dir / DB_NAME, timeout=10, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        self._conn.executescript(_SCHEMA)
+        self._conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+            (str(SCHEMA_VERSION),),
+        )
+
+    # -- lifecycle -----------------------------------------------------------
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> SessionState:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    @contextmanager
+    def _tx(self) -> Iterator[sqlite3.Connection]:
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            yield self._conn
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    # -- session -------------------------------------------------------------
+
+    def _insert_session(self, session: Session) -> None:
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session.id,
+                    session.status.value,
+                    session.depth.value,
+                    session.created_at,
+                    session.updated_at,
+                    session.droidreaver_version,
+                    json.dumps(session.scope.to_dict(), sort_keys=True),
+                    json.dumps(session.config_snapshot, sort_keys=True, default=str),
+                ),
+            )
+
+    def session(self) -> Session:
+        row = self._conn.execute("SELECT * FROM sessions").fetchone()
+        if row is None:
+            raise StoreError(f"no session record in {self.dir}")
+        return Session(
+            id=row["id"],
+            scope=Scope.from_dict(json.loads(row["scope_json"])),
+            depth=Depth(row["depth"]),
+            status=SessionStatus(row["status"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            droidreaver_version=row["droidreaver_version"],
+            config_snapshot=json.loads(row["config_json"]),
+        )
+
+    def set_status(
+        self, new: SessionStatus, *, actor: str = "operator", reason: str = ""
+    ) -> Session:
+        """Atomically move to ``new`` if the lifecycle allows it, and log why."""
+        with self._tx() as c:
+            row = c.execute("SELECT id, status FROM sessions").fetchone()
+            current = SessionStatus(row["status"])
+            if new not in STATUS_TRANSITIONS.get(current, frozenset()):
+                raise TransitionError(f"cannot move session from {current.value} to {new.value}")
+            now = utc_now()
+            c.execute(
+                "UPDATE sessions SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
+                (new.value, now, row["id"], current.value),
+            )
+            self._append_event(
+                c,
+                Event(
+                    session_id=row["id"],
+                    actor=actor,
+                    action="session.status",
+                    result=new.value,
+                    data={"from": current.value, "reason": reason},
+                ),
+            )
+        return self.session()
+
+    # -- events --------------------------------------------------------------
+
+    @staticmethod
+    def _append_event(c: sqlite3.Connection, event: Event) -> int:
+        cur = c.execute(
+            "INSERT INTO events(session_id, ts, actor, action, result, correlation_id, data_json)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                event.session_id,
+                event.ts,
+                event.actor,
+                event.action,
+                event.result,
+                event.correlation_id,
+                json.dumps(event.data, sort_keys=True, default=str),
+            ),
+        )
+        return int(cur.lastrowid)
+
+    def add_event(self, event: Event) -> int:
+        with self._tx() as c:
+            return self._append_event(c, event)
+
+    def events(self, *, action: str | None = None, limit: int | None = None) -> list[Event]:
+        where = ""
+        args: list[Any] = []
+        if action:
+            where = " WHERE action = ?"
+            args.append(action)
+        sql = f"SELECT * FROM events{where} ORDER BY seq"
+        if limit:
+            sql = f"SELECT * FROM (SELECT * FROM events{where} ORDER BY seq DESC LIMIT ?) ORDER BY seq"
+            args.append(limit)
+        return [
+            Event(
+                session_id=r["session_id"],
+                actor=r["actor"],
+                action=r["action"],
+                result=r["result"],
+                correlation_id=r["correlation_id"],
+                data=json.loads(r["data_json"]),
+                ts=r["ts"],
+                seq=r["seq"],
+            )
+            for r in self._conn.execute(sql, args)
+        ]
+
+    # -- artifacts -----------------------------------------------------------
+
+    def _register_artifact(self, ref: ArtifactRef, session_id: str) -> None:
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    ref.id,
+                    session_id,
+                    ref.sha256,
+                    ref.kind,
+                    ref.origin,
+                    ref.path,
+                    ref.size,
+                    ref.created_at,
+                    ref.sensitivity,
+                ),
+            )
+            self._append_event(
+                c,
+                Event(
+                    session_id=session_id,
+                    actor="system",
+                    action="artifact.stored",
+                    result="ok",
+                    correlation_id=ref.origin,
+                    data={"artifact": ref.id, "kind": ref.kind, "sha256": ref.sha256},
+                ),
+            )
+
+    def _new_artifact_path(self, artifact_id: str, filename: str) -> tuple[Path, str]:
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename).name)[:80] or "blob"
+        rel = f"{ARTIFACTS_DIR}/{artifact_id}-{safe}"
+        return self.dir / rel, rel
+
+    def store_file(self, src: Path, *, kind: str, origin: str, session_id: str) -> ArtifactRef:
+        """Copy ``src`` into the session and register it (original stays untouched)."""
+        artifact_id = new_id("a")
+        dest, rel = self._new_artifact_path(artifact_id, src.name)
+        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)
+        ref = ArtifactRef(
+            id=artifact_id,
+            sha256=sha256_file(dest),
+            kind=kind,
+            origin=origin,
+            path=rel,
+            size=dest.stat().st_size,
+        )
+        self._register_artifact(ref, session_id)
+        return ref
+
+    def store_bytes(
+        self, payload: bytes, *, filename: str, kind: str, origin: str, session_id: str
+    ) -> ArtifactRef:
+        artifact_id = new_id("a")
+        dest, rel = self._new_artifact_path(artifact_id, filename)
+        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        tmp.write_bytes(payload)
+        os.replace(tmp, dest)
+        ref = ArtifactRef(
+            id=artifact_id,
+            sha256=hashlib.sha256(payload).hexdigest(),
+            kind=kind,
+            origin=origin,
+            path=rel,
+            size=len(payload),
+        )
+        self._register_artifact(ref, session_id)
+        return ref
+
+    def artifact(self, artifact_id: str) -> ArtifactRef | None:
+        if not ARTIFACT_ID_RE.match(artifact_id or ""):
+            return None
+        row = self._conn.execute("SELECT * FROM artifacts WHERE id = ?", (artifact_id,)).fetchone()
+        return self._artifact_from_row(row) if row else None
+
+    def artifacts(self, *, kind: str | None = None) -> list[ArtifactRef]:
+        if kind:
+            rows = self._conn.execute(
+                "SELECT * FROM artifacts WHERE kind = ? ORDER BY created_at", (kind,)
+            )
+        else:
+            rows = self._conn.execute("SELECT * FROM artifacts ORDER BY created_at")
+        return [self._artifact_from_row(r) for r in rows]
+
+    @staticmethod
+    def _artifact_from_row(row: sqlite3.Row) -> ArtifactRef:
+        return ArtifactRef(
+            id=row["id"],
+            sha256=row["sha256"],
+            kind=row["kind"],
+            origin=row["origin"],
+            path=row["path"],
+            size=row["size"],
+            created_at=row["created_at"],
+            sensitivity=row["sensitivity"],
+        )
+
+    def artifact_path(self, ref: ArtifactRef) -> Path:
+        path = (self.dir / ref.path).resolve()
+        if self.artifacts_dir.resolve() not in path.parents:
+            raise StoreError(f"artifact {ref.id} points outside the session folder")
+        return path
+
+    def verify_artifact(self, ref: ArtifactRef) -> bool:
+        """True when the file on disk still matches its recorded hash."""
+        path = self.artifact_path(ref)
+        return path.is_file() and sha256_file(path) == ref.sha256
+
+    # -- tool invocations ----------------------------------------------------
+
+    def record_invocation(self, session_id: str, params: dict[str, Any], result: ToolResult) -> None:
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO tool_invocations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    result.invocation_id,
+                    session_id,
+                    result.tool,
+                    result.tool_version,
+                    result.status.value,
+                    result.started_at,
+                    result.finished_at,
+                    json.dumps(params, sort_keys=True, default=str),
+                    json.dumps(result.to_dict(), sort_keys=True, default=str),
+                ),
+            )
+            self._append_event(
+                c,
+                Event(
+                    session_id=session_id,
+                    actor="system",
+                    action="tool.denied" if result.status is ToolStatus.DENIED else "tool.invoked",
+                    result=result.status.value,
+                    correlation_id=result.invocation_id,
+                    data={
+                        "tool": result.tool,
+                        "error_category": result.error_category.value
+                        if result.error_category
+                        else None,
+                        "artifacts": result.artifacts,
+                    },
+                ),
+            )
+
+    def invocations(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT result_json FROM tool_invocations ORDER BY started_at")
+        return [json.loads(r["result_json"]) for r in rows]
+
+
+class SessionStore:
+    """Creates, lists and opens sessions under a root folder."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+
+    def _session_dir(self, session_id: str) -> Path:
+        return self.root / _check_session_id(session_id)
+
+    def create(
+        self,
+        apk_path: Path,
+        scope: Scope,
+        *,
+        depth: Depth,
+        droidreaver_version: str,
+        config_snapshot: dict[str, Any] | None = None,
+    ) -> Session:
+        """Validate scope, verify the APK matches it, and persist a new session.
+
+        The APK is copied into the session so later work runs on exactly the
+        artifact that was authorized.
+        """
+        scope.validate()
+        if not apk_path.is_file():
+            raise ScopeError(f"APK not found: {apk_path}")
+        actual = sha256_file(apk_path)
+        if actual != scope.apk_sha256:
+            raise ScopeError(
+                f"APK hash {actual} does not match the authorized hash {scope.apk_sha256}"
+            )
+
+        session = Session(
+            id=new_id("s"),
+            scope=scope,
+            depth=depth,
+            droidreaver_version=droidreaver_version,
+            config_snapshot=config_snapshot or {},
+        )
+        session_dir = self._session_dir(session.id)
+        session_dir.mkdir(parents=True, exist_ok=False)
+        with SessionState(session_dir) as state:
+            state._insert_session(session)
+            state.add_event(
+                Event(
+                    session_id=session.id,
+                    actor="operator",
+                    action="session.created",
+                    result="ok",
+                    data={
+                        "depth": depth.value,
+                        "scope": scope.to_dict(),
+                        "source_apk": str(apk_path),
+                    },
+                )
+            )
+            ref = state.store_file(apk_path, kind="apk", origin="operator", session_id=session.id)
+            if ref.sha256 != scope.apk_sha256:
+                # The source changed between hashing and copying.
+                state.set_status(SessionStatus.FAILED, actor="system", reason="APK changed during import")
+                raise ScopeError("APK changed while it was being imported; session marked failed")
+        return session
+
+    def open(self, session_id: str) -> SessionState:
+        session_dir = self._session_dir(session_id)
+        if not (session_dir / DB_NAME).is_file():
+            raise StoreError(f"no such session: {session_id}")
+        return SessionState(session_dir)
+
+    def list_ids(self) -> list[str]:
+        if not self.root.is_dir():
+            return []
+        return sorted(
+            p.name
+            for p in self.root.iterdir()
+            if p.is_dir() and SESSION_ID_RE.match(p.name) and (p / DB_NAME).is_file()
+        )

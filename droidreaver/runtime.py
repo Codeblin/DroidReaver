@@ -51,6 +51,7 @@ RESERVED_COMMANDS = frozenset(
         "restore",
         "get",
         "device",
+        "session",
     }
 )
 
