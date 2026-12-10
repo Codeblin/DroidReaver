@@ -45,7 +45,7 @@ SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
 ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
 DB_NAME = "state.db"
 ARTIFACTS_DIR = "artifacts"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -86,6 +86,35 @@ CREATE TABLE IF NOT EXISTS artifacts (
     size INTEGER NOT NULL,
     created_at TEXT NOT NULL,
     sensitivity TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS budget_limits (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    max_cost_micros INTEGER,
+    max_tokens INTEGER,
+    closing_reserve_pct INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage_ledger (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reserved_at TEXT NOT NULL,
+    settled_at TEXT,
+    reserved_cost_micros INTEGER,
+    reserved_tokens INTEGER NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cached_input_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    usage_source TEXT,
+    cost_micros INTEGER,
+    charged_tokens INTEGER,
+    pricing_json TEXT,
+    error TEXT
 );
 CREATE TABLE IF NOT EXISTS tool_invocations (
     id TEXT PRIMARY KEY,
@@ -142,7 +171,7 @@ class SessionState:
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(_SCHEMA)
         self._conn.execute(
-            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?)",
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
             (str(SCHEMA_VERSION),),
         )
 

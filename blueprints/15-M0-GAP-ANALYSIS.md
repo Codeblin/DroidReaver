@@ -77,14 +77,16 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | D3 | Agent installing missing tools | Not allowed in the first version. The environment must be ready (`droidreaver up`) before a session starts; missing tools are reported as unavailable |
 | D4 | First real provider | Z.ai via its OpenAI-compatible API, behind a provider abstraction, with a mock provider for tests |
 | D5 | Branching | Coverage work committed on `test/increase-coverage`; pivot work on `feat/assessment-foundations` |
+| D6 | Model pricing source | Entered by the operator under `[agent.pricing."<model>"]`; no built-in price table. A money limit without pricing is refused |
+| D7 | API key location | Environment only (`DROIDREAVER_ZAI_API_KEY`); a credential-looking key in `[agent]` is rejected |
 
 ## 6. Milestone status
 
 | Milestone | Status |
 |---|---|
 | M0 — Audit and alignment | Done; decisions D1–D5 accepted |
-| M1 — Contracts and assessment foundations | First slice landed on `feat/assessment-foundations` (see §7); gate met |
-| M2 — Provider and accounting | Not started |
+| M1 — Contracts and assessment foundations | Merged (#9); gate met (see §7) |
+| M2 — Provider and accounting | Landed on `feat/provider-accounting` (see §8); gate met |
 | M3 — Single supervised agent | Not started |
 | M4 — Skills and depth | Not started |
 | M5 — Dynamic flat delegation | Not started |
@@ -115,3 +117,28 @@ M1 gate: existing tests pass; invalid scope, unknown tools, malformed params, fo
 - Sessions stay `initializing`; nothing moves them to `running` until there is a runner (M3).
 - No redaction layer yet; nothing is sent to a model, so not needed before M2.
 - `utils.run_cmd` still accepts `shell=True` strings; the first subprocess-backed adapter should go through a wrapper that only takes argv lists and caps output size.
+
+## 8. M2 — provider and accounting
+
+| Piece | Where |
+|---|---|
+| Provider contracts: messages, tool defs/calls, usage (reported / estimated / unknown), capabilities, error kinds with retryability and "was it sent", cancel token, pricing in exact micro-USD | `droidreaver/providers/base.py` |
+| Scripted mock provider | `droidreaver/providers/mock.py` |
+| OpenAI-compatible provider (`requests`, non-streaming), Z.ai preset `https://api.z.ai/api/paas/v4` | `droidreaver/providers/openai_compat.py` |
+| `[agent]` config loading, env-only keys, provider factory | `droidreaver/providers/factory.py` |
+| Budget ledger: atomic reservations (`BEGIN IMMEDIATE`), settlement, closing reserve, fail-closed pricing, crash reconciliation, audited limit changes | `droidreaver/assessment/budget.py` |
+| `AccountedModel`: the only path to a provider; session-state, cancel, capability and budget checks; finite retries | `droidreaver/assessment/llm.py` |
+| CLI: `session init --budget-usd --max-tokens`, `session budget`, `session model-check` | `droidreaver/session_cli.py` |
+| Tests (56 + 1 opt-in live) | `tests/test_providers.py`, `tests/test_budget.py` |
+
+Also fixed: `save_config` dropped unknown config sections, so an `[agent]` block would have been erased by `droidreaver pin` or `config set`.
+
+Z.ai facts used (docs.z.ai, checked 2026-12-10): Bearer auth; `tool_choice` accepts only `"auto"`; `max_tokens` up to 131072; usage in `prompt_tokens`, `completion_tokens`, `prompt_tokens_details.cached_tokens`; context window not published; GLM Coding Plan keys are separate and restricted to supported tools, so use a general API key.
+
+### Known limitations
+
+- Input tokens for reservations are estimated (~3 chars/token, generous); actual usage can still exceed a reservation if the provider ignores `max_tokens`. Overruns are recorded, not hidden.
+- Error classification for Z.ai is by HTTP status plus message text; their error-code table was not verified.
+- `reconcile_interrupted` exists but nothing calls it yet; the M3 runner must call it at start, under a single-runner lock.
+- No prompt redaction or transcript storage yet; `model-check` sends only a fixed prompt. Both are required before M3 sends target data.
+- Streaming is not implemented; cancellation takes effect between calls, and an in-flight call is bounded by `timeout_s`.
