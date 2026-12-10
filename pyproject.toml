@@ -84,4 +84,5 @@ addopts = [
 ]
 markers = [
     "arsenal_live: probe real arsenal binaries from ~/.droidreaver/tools",
+    "provider_live: call a real model provider (opt-in: DROIDREAVER_LIVE_PROVIDER=1 and an API key)",
 ]

@@ -19,6 +19,14 @@ from rich.panel import Panel
 from rich.table import Table
 
 from droidreaver import __version__
+from droidreaver.assessment.budget import (
+    BudgetExhausted,
+    BudgetLimits,
+    Ledger,
+    LedgerError,
+    micros_to_usd,
+    usd_to_micros,
+)
 from droidreaver.assessment.gateway import ToolGateway, get_spec, list_specs
 from droidreaver.assessment.models import (
     DEFAULT_DEPTH,
@@ -52,6 +60,23 @@ def _config_snapshot(cfg: dict) -> dict[str, Any]:
             k: v for k, v in values.items() if not any(h in k.lower() for h in _SECRET_HINTS)
         }
     return snap
+
+
+def _parse_usd(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        return usd_to_micros(value)
+    except (ArithmeticError, ValueError):
+        raise click.BadParameter(f"not a valid non-negative amount: {value!r}", param_hint="--budget-usd")
+
+
+def _limits_text(limits: BudgetLimits) -> str:
+    parts = []
+    parts.append(f"${micros_to_usd(limits.max_cost_micros)}" if limits.max_cost_micros is not None else "no money limit")
+    parts.append(f"{limits.max_tokens:,} tokens" if limits.max_tokens is not None else "no token limit")
+    parts.append(f"{limits.closing_reserve_pct}% kept for closing work")
+    return ", ".join(parts)
 
 
 def _scope_panel(scope: Scope, apk: Path, depth: Depth) -> Panel:
@@ -93,6 +118,8 @@ def session_group(ctx: click.Context) -> None:
     show_default=True,
     help="Thoroughness intent; never changes scope",
 )
+@click.option("--budget-usd", type=str, default=None, help="Money limit for model usage (USD); needs pricing")
+@click.option("--max-tokens", type=click.IntRange(min=0), default=None, help="Token limit for model usage")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Confirm the scope without prompting")
 def session_init(
     apk: Path,
@@ -103,10 +130,13 @@ def session_init(
     lab_hosts: tuple[str, ...],
     exclusions: tuple[str, ...],
     depth: str,
+    budget_usd: str | None,
+    max_tokens: int | None,
     assume_yes: bool,
 ) -> None:
     """Create a session for an authorized APK after confirming its scope."""
     store, cfg = _store()
+    max_cost = _parse_usd(budget_usd)
     depth_v = Depth(depth)
     draft = Scope(
         apk_sha256=sha256_file(apk),
@@ -145,6 +175,10 @@ def session_init(
     console.print(f"[dim]Stored in {store.root / session.id}[/]")
     with store.open(session.id) as state:
         apk_id = state.artifacts(kind="apk")[0].id
+        limits = Ledger(state).set_limits(
+            max_cost_micros=max_cost, max_tokens=max_tokens, reason="set at session init"
+        )
+    console.print(f"Budget: {_limits_text(limits)}")
     console.print(f"APK artifact: [cyan]{apk_id}[/]")
     console.print(
         f"Next: [cyan]droidreaver session tool {session.id} apk.inventory -p apk={apk_id}[/]"
@@ -283,3 +317,136 @@ def session_tool(session_id: str, tool: str, raw_params: tuple[str, ...], as_jso
         for a in result.artifacts:
             console.print(f"[dim]artifact:[/] {a}")
     sys.exit(0 if result.status is ToolStatus.OK else 1)
+
+
+def _open(store: SessionStore, session_id: str):
+    try:
+        return store.open(session_id)
+    except StoreError as e:
+        console.print(f"[red]{e}[/]")
+        sys.exit(1)
+
+
+@session_group.command("budget")
+@click.argument("session_id")
+@click.option("--usd", "new_usd", default=None, help="New money limit in USD (use 'none' to remove)")
+@click.option("--tokens", "new_tokens", default=None, help="New token limit (use 'none' to remove)")
+@click.option("--reason", default="", help="Why the limit changed (recorded in the event log)")
+@click.option("--yes", "-y", "assume_yes", is_flag=True, help="Apply a limit change without prompting")
+@click.option("--json", "as_json", is_flag=True, help="Print the budget summary as JSON")
+def session_budget(
+    session_id: str,
+    new_usd: str | None,
+    new_tokens: str | None,
+    reason: str,
+    assume_yes: bool,
+    as_json: bool,
+) -> None:
+    """Show model usage and limits, or change the limits (operator action)."""
+    store, _ = _store()
+    with _open(store, session_id) as state:
+        ledger = Ledger(state)
+        if new_usd is not None or new_tokens is not None:
+            cur = ledger.limits()
+            cost = cur.max_cost_micros
+            tokens = cur.max_tokens
+            if new_usd is not None:
+                cost = None if new_usd.lower() == "none" else _parse_usd(new_usd)
+            if new_tokens is not None:
+                if new_tokens.lower() == "none":
+                    tokens = None
+                else:
+                    try:
+                        tokens = int(new_tokens)
+                    except ValueError:
+                        raise click.BadParameter("must be an integer or 'none'", param_hint="--tokens")
+            proposed = BudgetLimits(cost, tokens, cur.closing_reserve_pct)
+            console.print(f"Current:  {_limits_text(cur)}")
+            console.print(f"Proposed: {_limits_text(proposed)}")
+            if not assume_yes:
+                if not sys.stdin.isatty():
+                    console.print("[red]Limit changes must be confirmed. Re-run interactively or pass --yes.[/]")
+                    sys.exit(2)
+                if not click.confirm("Apply this budget change", default=False):
+                    console.print("[yellow]Budget unchanged.[/]")
+                    sys.exit(1)
+            try:
+                ledger.set_limits(
+                    max_cost_micros=cost,
+                    max_tokens=tokens,
+                    closing_reserve_pct=cur.closing_reserve_pct,
+                    reason=reason,
+                )
+            except LedgerError as e:
+                console.print(f"[red]{e}[/]")
+                sys.exit(2)
+            console.print("[green]Budget updated.[/]")
+        summary = ledger.summary()
+
+    if as_json:
+        click.echo(json.dumps(summary, indent=2))
+        return
+    lim = summary["limits"]
+    t = Table(title="Model budget", header_style="bold cyan", show_header=False)
+    t.add_column("", style="bold")
+    t.add_column("")
+    t.add_row("Money limit", f"${lim['max_cost_usd']}" if lim["max_cost_usd"] else "none")
+    t.add_row("Spent (settled)", f"${summary['settled_cost_usd']}")
+    t.add_row("Reserved (in flight)", f"${summary['reserved_cost_usd']}")
+    t.add_row("Remaining", f"${summary['remaining_cost_usd']}" if summary["remaining_cost_usd"] else "-")
+    t.add_row("Token limit", f"{lim['max_tokens']:,}" if lim["max_tokens"] is not None else "none")
+    t.add_row("Tokens charged", f"{summary['settled_tokens']:,}")
+    t.add_row("Tokens remaining", f"{summary['remaining_tokens']:,}" if summary["remaining_tokens"] is not None else "-")
+    t.add_row("Input / output / cached", f"{summary['input_tokens']:,} / {summary['output_tokens']:,} / "
+              f"{summary['cached_input_tokens']:,}")
+    t.add_row("Calls", ", ".join(f"{k}: {v}" for k, v in summary["calls_by_status"].items()) or "0")
+    t.add_row("Closing reserve", f"{lim['closing_reserve_pct']}%")
+    if summary["unknown_usage_calls"]:
+        t.add_row("[yellow]Unknown usage[/]", f"{summary['unknown_usage_calls']} call(s) charged at reservation")
+    if summary["unpriced_calls"]:
+        t.add_row("[yellow]Unpriced[/]", f"{summary['unpriced_calls']} call(s) with no pricing configured")
+    console.print(t)
+
+
+@session_group.command("model-check")
+@click.argument("session_id")
+def session_model_check(session_id: str) -> None:
+    """Send one tiny, fixed prompt to the configured model, accounted to this session.
+
+    Verifies provider configuration, API key and pricing. Only the fixed
+    prompt is sent: no target data.
+    """
+    from droidreaver.assessment.llm import AccountedModel, SessionInactive
+    from droidreaver.providers import Message, ModelRequest, ProviderError, Role
+    from droidreaver.providers.factory import build_provider, load_agent_settings
+
+    store, cfg = _store()
+    try:
+        settings = load_agent_settings(cfg)
+        provider = build_provider(settings)
+    except ProviderError as e:
+        console.print(f"[red]{e}[/]")
+        sys.exit(2)
+    if settings.pricing is None:
+        console.print(f"[yellow]No pricing configured for {settings.model}; cost will not be tracked.[/]")
+
+    request = ModelRequest(
+        messages=(Message(Role.USER, "Reply with the single word OK."),),
+        max_output_tokens=256,
+    )
+    with _open(store, session_id) as state:
+        model = AccountedModel(state, provider, pricing=settings.pricing, actor="operator", max_retries=0)
+        try:
+            response = model.complete(request)
+        except (BudgetExhausted, LedgerError, SessionInactive) as e:
+            console.print(f"[red]Refused:[/] {e}")
+            sys.exit(1)
+        except ProviderError as e:
+            console.print(f"[red]{e.kind.value}:[/] {e}")
+            sys.exit(1)
+    u = response.usage
+    console.print(f"[green]OK[/] {response.provider}/{response.model}: {response.content.strip()[:80]!r}")
+    console.print(
+        f"[dim]tokens in/out/cached: {u.input_tokens}/{u.output_tokens}/{u.cached_input_tokens} "
+        f"({u.source.value}); finish: {response.finish_reason}[/]"
+    )

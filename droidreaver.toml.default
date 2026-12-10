@@ -16,3 +16,21 @@ auto_push_frida_server = false
 
 [ignored]
 tools = ["ghidra", "wireshark", "burp-suite", "httptoolkit"]
+
+# --- AI assessment (optional; manual workflows never need this) ---------------
+# The API key is read from the environment, never from this file:
+#   DROIDREAVER_ZAI_API_KEY   (Z.ai general API key, not a GLM Coding Plan key)
+#
+# [agent]
+# provider = "zai"            # zai | openai-compatible | mock
+# model = "glm-4.6"
+# # base_url = "https://api.z.ai/api/paas/v4"   # required for openai-compatible
+# # max_output_tokens = 8192
+# # timeout_s = 120
+#
+# # USD per 1M tokens. Copy current values from the provider's pricing page.
+# # Needed to enforce a money budget (--budget-usd); without it only tokens are tracked.
+# [agent.pricing."glm-4.6"]
+# input_per_mtok = 0.6
+# cached_input_per_mtok = 0.11
+# output_per_mtok = 2.2

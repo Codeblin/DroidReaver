@@ -20,6 +20,8 @@ from droidreaver.registry import get_pin_group, get_pin_group_leader, get_tool
 DEFAULT_CONFIG_NAME = "droidreaver.toml"
 DEFAULT_TEMPLATE = "droidreaver.toml.default"
 META_KEY = "_meta"
+# Sections that are not part of the default template but must survive a save.
+OPTIONAL_SECTIONS: tuple[str, ...] = ("agent",)
 
 
 def _package_root() -> Path:
@@ -97,6 +99,10 @@ def _normalize_config(data: dict[str, Any]) -> dict[str, Any]:
                 base[section].update(data[section])
             else:
                 base[section] = data[section]
+    # Optional sections are kept verbatim so saving the config never drops them.
+    for section in OPTIONAL_SECTIONS:
+        if isinstance(data.get(section), dict):
+            base[section] = data[section]
     return base
 
 
