@@ -14,8 +14,8 @@ from droidreaver.runtime import (
 from droidreaver.registry import get_tool
 
 
-def test_shell_path_hint_empty_and_populated():
-    cfg = {"settings": {"install_dir": "/no/such/droidreaver-tools"}}
+def test_shell_path_hint_empty_and_populated(tmp_path):
+    cfg = {"settings": {"install_dir": str(tmp_path / "droidreaver-tools")}}
     empty = shell_path_hint(cfg)
     assert "No DroidReaver tools" in empty or "Install some" in empty
 
@@ -57,8 +57,8 @@ def test_can_launch_interactive_shell():
     assert can_launch_interactive_shell() in (True, False)
 
 
-def test_build_run_env_sets_marker():
-    cfg = {"settings": {"install_dir": "/no/such", "java_path": "java"}}
+def test_build_run_env_sets_marker(tmp_path):
+    cfg = {"settings": {"install_dir": str(tmp_path / "tools"), "java_path": "java"}}
     env = build_run_env(cfg)
     assert env["DROIDREAVER_SHELL"] == "1"
 
