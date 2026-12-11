@@ -107,7 +107,10 @@ def encode(root: Element, *, utf8: bool = False, rename: dict[str, str] | None =
     return struct.pack("<HHI", 0x0003, 8, 8 + len(chunks)) + chunks
 
 
-API_KEY = "AIzaSyA1234567890abcdefghijklmnopqrstuv"
+# A fake value shaped like a Google API key ("AIza" + 35 characters), for the
+# redaction tests. Assembled at runtime so the literal never appears in the
+# source and secret scanners do not report it.
+API_KEY = "AI" + "za" + "FAKE" + "0" * 31
 
 
 def fixture_manifest(package: str = "com.example.app") -> Element:
