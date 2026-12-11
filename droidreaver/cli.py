@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import click
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 
@@ -1184,7 +1185,7 @@ def config_group(ctx: click.Context) -> None:
     if ctx.invoked_subcommand is None:
         path = ensure_config()
         cfg = load_config(path)
-        console.print(Panel(format_config_toml(cfg), title=str(path)))
+        console.print(Panel(escape(format_config_toml(cfg)), title=escape(str(path))))
 
 
 @config_group.command("show")
@@ -1192,7 +1193,7 @@ def config_show() -> None:
     """Print current configuration."""
     path = ensure_config()
     cfg = load_config(path)
-    console.print(Panel(format_config_toml(cfg), title=str(path)))
+    console.print(Panel(escape(format_config_toml(cfg)), title=escape(str(path))))
 
 
 @config_group.command("set")

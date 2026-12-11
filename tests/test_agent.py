@@ -1,0 +1,542 @@
+"""M3 gate: bounded supervised agent, evidence-backed observations, report."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from droidreaver.assessment.agent import (
+    AgentError,
+    AgentLimits,
+    StopReason,
+    SupervisedAgent,
+)
+from droidreaver.assessment.budget import Ledger
+from droidreaver.assessment.gateway import ParamSpec, ToolOutcome, ToolSpec, register
+from droidreaver.assessment.llm import AccountedModel
+from droidreaver.assessment.models import Depth, Risk, Scope, SessionStatus
+from droidreaver.assessment.report import build_report, render_markdown
+from droidreaver.assessment.runlock import RunnerBusy, runner_lock
+from droidreaver.assessment.store import SessionStore, sha256_file
+from droidreaver.providers import CancelToken, ErrorKind, ProviderError, Role, ToolCall
+from droidreaver.providers.mock import MockProvider, Reply
+from tests.axml_builder import API_KEY, fixture_apk
+
+PKG = "com.example.app"
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> SessionStore:
+    return SessionStore(tmp_path / "sessions")
+
+
+@pytest.fixture
+def sid(store: SessionStore, tmp_path: Path) -> str:
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(fixture_apk())
+    s = store.create(apk, Scope(sha256_file(apk), PKG, "lab", confirmed_at="t"),
+                     depth=Depth.EXTENDED, droidreaver_version="t")
+    with store.open(s.id) as st:
+        Ledger(st).set_limits(max_cost_micros=None, max_tokens=2_000_000)
+    return s.id
+
+
+@pytest.fixture
+def state(store, sid):
+    with store.open(sid) as st:
+        yield st
+
+
+def _apk(state) -> str:
+    return state.artifacts(kind="apk")[0].id
+
+
+def _payloads(request) -> list[dict]:
+    out = []
+    for m in request.messages:
+        if m.role is Role.TOOL:
+            try:
+                out.append(json.loads(m.content))
+            except ValueError:
+                pass
+    return out
+
+
+def _inv(request, tool: str) -> str:
+    return next(p["invocation_id"] for p in reversed(_payloads(request)) if p.get("tool") == tool and p["status"] == "ok")
+
+
+def _art(request, kind: str) -> str:
+    for p in reversed(_payloads(request)):
+        for a in p.get("artifacts", []):
+            if a["kind"] == kind:
+                return a["id"]
+    raise AssertionError(kind)
+
+
+def _call(name: str, n: int = 0, **args) -> ToolCall:
+    return ToolCall(f"c{n}-{name}", name, args)
+
+
+def _agent(state, script, **kw) -> tuple[SupervisedAgent, MockProvider]:
+    provider = MockProvider(script)
+    model = AccountedModel(state, provider, pricing=None, max_retries=kw.pop("max_retries", 0))
+    return SupervisedAgent(state, model, **kw), provider
+
+
+def _happy_script(apk_id: str):
+    return [
+        Reply(tool_calls=(_call("apk_inventory", 1, apk=apk_id), _call("apk_manifest", 2, apk=apk_id))),
+        lambda req: Reply(tool_calls=(_call("artifact_read", 3, artifact=_art(req, "manifest-xml")),)),
+        lambda req: Reply(tool_calls=(
+            _call("record_observation", 4, title="Application is debuggable",
+                  detail="android:debuggable is explicitly true in the manifest.", component="manifest",
+                  evidence=[_inv(req, "apk.manifest")]),
+            _call("record_observation", 5, title="Content provider exported without permission",
+                  detail="DataProvider is exported and declares no permission.",
+                  component=f"{PKG}.DataProvider", evidence=[_art(req, "apk-manifest")]),
+            _call("add_question", 6, question="Does DataProvider return sensitive data? Needs dynamic testing."),
+        )),
+        Reply(tool_calls=(_call("finish", 7, summary="Reviewed manifest and inventory."),)),
+    ]
+
+
+# -- happy path ------------------------------------------------------------------
+
+
+def test_full_run_records_evidence_backed_observations(state) -> None:
+    agent, provider = _agent(state, _happy_script(_apk(state)))
+    result = agent.run()
+
+    assert result.reason is StopReason.FINISHED and result.status is SessionStatus.COMPLETED
+    assert result.steps == 4 and len(result.observations) == 2 and len(result.questions) == 1
+    assert state.session().status is SessionStatus.COMPLETED
+    obs = state.observations()
+    assert [o["title"] for o in obs] == ["Application is debuggable", "Content provider exported without permission"]
+    for o in obs:
+        assert state.check_evidence(o["evidence"]) is None
+
+    # The first request carries the rules and the scope; tools use wire-safe names.
+    first = provider.requests[0]
+    assert first.messages[0].role is Role.SYSTEM and "untrusted DATA" in first.messages[0].content
+    assert PKG in first.messages[1].content and _apk(state) in first.messages[1].content
+    assert {t.name for t in first.tools} == {
+        "apk_inventory", "apk_manifest", "artifact_read", "record_observation", "add_question", "finish"
+    }
+
+    actions = [e.action for e in state.events()]
+    assert actions.count("model.call") == 4 and "agent.started" in actions and "agent.stopped" in actions
+
+
+def test_secrets_from_the_target_never_reach_the_provider(state) -> None:
+    agent, provider = _agent(state, _happy_script(_apk(state)))
+    agent.run()
+    sent = json.dumps([[m.content for m in r.messages] for r in provider.requests])
+    assert "[REDACTED:google-api-key]" in sent  # artifact.read returned the decoded manifest
+    assert API_KEY not in sent
+    calls = state.events(action="model.call")
+    assert any(e.data["redactions"].get("google-api-key") for e in calls)
+
+    # Each call's transcript is stored, redacted, and is not usable as evidence.
+    transcripts = state.artifacts(kind="transcript")
+    assert len(transcripts) == 4
+    for t in transcripts:
+        assert API_KEY not in state.artifact_path(t).read_text()
+    assert "not produced by a successful tool invocation" in state.check_evidence([transcripts[0].id])
+
+
+# -- evidence and policy ----------------------------------------------------------
+
+
+def test_unsupported_observations_are_rejected(state) -> None:
+    apk = _apk(state)
+    script = [
+        Reply(tool_calls=(_call("apk_inventory", 1, apk="a-20260101T000000-000000"),)),  # denied: foreign artifact
+        lambda req: Reply(tool_calls=(
+            _call("record_observation", 2, title="t", detail="d", evidence=[_payloads(req)[-1]["invocation_id"]]),
+            _call("record_observation", 3, title="t", detail="d", evidence=["i-20260101T000000-abcdef"]),
+            _call("record_observation", 4, title="t", detail="d", evidence=[apk]),
+            _call("record_observation", 5, title="t", detail="d", evidence=[]),
+            _call("record_observation", 6, title="t", detail="d", evidence="not-a-list"),
+            _call("record_observation", 7, title="", detail="d", evidence=[apk]),
+        )),
+        Reply(tool_calls=(_call("finish", 8, summary="nothing supported"),)),
+    ]
+    agent, provider = _agent(state, script)
+    result = agent.run()
+    assert result.observations == [] and state.observations() == []
+    rejected = state.events(action="observation.rejected")
+    assert len(rejected) == 5
+    reasons = " ".join(e.data["reason"] for e in rejected)
+    assert "did not succeed (denied)" in reasons
+    assert "not an invocation or artifact" in reasons
+    assert "not produced by a successful tool invocation" in reasons
+    assert "at least one evidence reference" in reasons
+    payloads = _payloads(provider.requests[-1])
+    assert sum(1 for p in payloads if p.get("status") == "rejected") == 6
+
+
+def test_tools_outside_the_allowlist_are_refused_without_running(state) -> None:
+    ran = []
+    register(ToolSpec(
+        name="test.m3_hidden", version="1", description="registered but not offered", risk=Risk.READ_ONLY,
+        handler=lambda ctx, p: ran.append(1) or ToolOutcome("ran"),
+        params={"x": ParamSpec("str", required=False)},
+    ))
+    script = [
+        Reply(tool_calls=(_call("test_m3_hidden", 1), _call("shell_exec", 2, cmd="id"))),
+        Reply(tool_calls=(_call("finish", 3, summary="done"),)),
+    ]
+    agent, _ = _agent(state, script)
+    agent.run()
+    assert ran == [] and state.invocations() == []
+    refused = state.events(action="agent.tool_refused")
+    assert [e.data["tool"] for e in refused] == ["test_m3_hidden", "shell_exec"]
+
+
+def test_repeated_identical_calls_are_not_rerun(state) -> None:
+    apk = _apk(state)
+    script = [
+        Reply(tool_calls=(_call("apk_inventory", 1, apk=apk),)),
+        Reply(tool_calls=(_call("apk_inventory", 2, apk=apk),)),
+        Reply(tool_calls=(_call("finish", 3, summary="done"),)),
+    ]
+    agent, provider = _agent(state, script)
+    agent.run()
+    assert len(state.invocations()) == 1
+    assert "identical call already made" in provider.requests[-1].messages[-1].content
+
+
+# -- bounded execution -------------------------------------------------------------
+
+
+def test_step_limit_pauses_the_session(state) -> None:
+    script = [Reply(tool_calls=(_call("add_question", i, question=f"q{i}"),)) for i in range(10)]
+    agent, _ = _agent(state, script, limits=AgentLimits(max_steps=3))
+    result = agent.run()
+    assert result.reason is StopReason.MAX_STEPS and result.steps == 3
+    assert state.session().status is SessionStatus.PAUSED
+    assert len(state.questions()) == 3
+
+
+def test_no_progress_stops_the_run(state) -> None:
+    agent, provider = _agent(state, [Reply("thinking…")] * 10, limits=AgentLimits(max_idle_turns=3))
+    result = agent.run()
+    assert result.reason is StopReason.NO_PROGRESS and result.steps == 3
+    assert "calling a tool" in provider.requests[1].messages[-1].content
+
+
+def test_failing_tools_count_as_no_progress(state) -> None:
+    script = [Reply(tool_calls=(_call("apk_inventory", i, apk="a-20260101T000000-000000"),)) for i in range(10)]
+    agent, _ = _agent(state, script, limits=AgentLimits(max_idle_turns=2, max_repeat_calls=5))
+    assert agent.run().reason is StopReason.NO_PROGRESS
+
+
+def test_budget_exhaustion_uses_one_closing_call(state) -> None:
+    Ledger(state).set_limits(max_cost_micros=None, max_tokens=10_000, closing_reserve_pct=50)
+    script = [Reply(tool_calls=(_call("add_question", 1, question="What remains?"), _call("finish", 2, summary="s")))]
+    agent, provider = _agent(state, script, limits=AgentLimits(max_output_tokens=4000))
+    result = agent.run()
+    assert result.reason is StopReason.BUDGET and result.status is SessionStatus.PAUSED
+    assert len(provider.requests) == 1  # only the closing call reached the provider
+    assert {t.name for t in provider.requests[0].tools} == {"record_observation", "add_question", "finish"}
+    entries = Ledger(state).entries()
+    assert [e["purpose"] for e in entries] == ["closing"]
+    assert len(state.questions()) == 1
+    s = Ledger(state).summary()
+    assert s["settled_tokens"] <= 10_000
+
+
+def test_budget_too_small_for_anything(state) -> None:
+    Ledger(state).set_limits(max_cost_micros=None, max_tokens=100)
+    agent, provider = _agent(state, [Reply("x")])
+    result = agent.run()
+    assert result.reason is StopReason.BUDGET and provider.requests == []
+    assert state.events(action="agent.closing_skipped")
+
+
+def test_cancellation_mid_call_settles_and_pauses(state) -> None:
+    cancel = CancelToken()
+
+    def interrupt(req):
+        cancel.cancel("operator interrupt")
+        return Reply(tool_calls=(_call("add_question", 1, question="never recorded"),))
+
+    agent, _ = _agent(state, [interrupt], cancel=cancel)
+    result = agent.run()
+    assert result.reason is StopReason.CANCELLED and result.status is SessionStatus.PAUSED
+    assert state.questions() == []  # a cancelled response is not acted on
+    assert all(e["status"] != "reserved" for e in Ledger(state).entries())
+
+
+def test_provider_error_pauses(state) -> None:
+    agent, _ = _agent(state, [ProviderError(ErrorKind.AUTH, "bad key", sent=False)])
+    result = agent.run()
+    assert result.reason is StopReason.PROVIDER_ERROR and "auth" in result.detail
+    assert state.session().status is SessionStatus.PAUSED
+
+
+def test_operator_stop_during_run_ends_partial(state) -> None:
+    def stop(req):
+        state.set_status(SessionStatus.STOPPING, reason="operator stop")
+        return Reply(tool_calls=(_call("add_question", 1, question="q"),))
+
+    agent, provider = _agent(state, [stop, Reply("unused")])
+    result = agent.run()
+    assert result.reason is StopReason.SESSION_INACTIVE
+    assert state.session().status is SessionStatus.PARTIAL
+    assert len(provider.requests) == 1
+
+
+def test_context_is_compacted(state) -> None:
+    apk = _apk(state)
+    script = [
+        Reply(tool_calls=(_call("apk_manifest", 1, apk=apk),)),
+        lambda req: Reply(tool_calls=(_call("artifact_read", 2, artifact=_art(req, "manifest-xml")),)),
+        Reply(tool_calls=(_call("finish", 3, summary="s"),)),
+    ]
+    agent, provider = _agent(state, script, limits=AgentLimits(context_tool_chars=500))
+    agent.run()
+    last = provider.requests[-1]
+    tool_msgs = [m.content for m in last.messages if m.role is Role.TOOL]
+    assert json.loads(tool_msgs[0])["elided"] is True
+    assert json.loads(tool_msgs[0])["invocation_id"].startswith("i-")
+
+
+# -- lifecycle, recovery and locking ---------------------------------------------------
+
+
+def test_resume_carries_durable_state_not_chat_history(state) -> None:
+    apk = _apk(state)
+    first = [
+        Reply(tool_calls=(_call("apk_manifest", 1, apk=apk),)),
+        lambda req: Reply(tool_calls=(_call("record_observation", 2, title="Debuggable build", detail="d",
+                                            evidence=[_inv(req, "apk.manifest")]),)),
+    ]
+    agent, _ = _agent(state, first, limits=AgentLimits(max_steps=2))
+    assert agent.run().status is SessionStatus.PAUSED
+    [obs] = state.observations()
+
+    agent2, provider2 = _agent(state, [Reply(tool_calls=(_call("finish", 1, summary="resumed and done"),))])
+    result = agent2.run()
+    assert result.status is SessionStatus.COMPLETED
+    briefing = provider2.requests[0].messages[1].content
+    assert obs["id"] in briefing and "apk.manifest" in briefing
+    assert len(provider2.requests[0].messages) == 2  # no replay of the earlier conversation
+
+
+def test_terminal_session_cannot_run(state) -> None:
+    state.set_status(SessionStatus.CANCELLED, reason="t")
+    agent, _ = _agent(state, [])
+    with pytest.raises(AgentError, match="cancelled"):
+        agent.run()
+
+
+def test_only_one_runner_per_session(state) -> None:
+    agent, provider = _agent(state, [Reply("x")])
+    with runner_lock(state.dir):
+        with pytest.raises(RunnerBusy):
+            agent.run()
+    assert provider.requests == []
+    with runner_lock(state.dir):  # released after the failed attempt
+        pass
+
+
+def test_crash_recovery_reconciles_spend(state) -> None:
+    # Simulate a runner that died mid-call: session running, reservation outstanding.
+    state.set_status(SessionStatus.RUNNING, reason="t")
+    Ledger(state).reserve(actor="root", provider="mock", model="m", pricing=None,
+                          input_tokens=100, max_output_tokens=100)
+    agent, _ = _agent(state, [Reply(tool_calls=(_call("finish", 1, summary="s"),))])
+    agent.run()
+    assert state.events(action="agent.recovered")
+    assert state.events(action="budget.reconciled")
+    assert [e["status"] for e in Ledger(state).entries()][0] == "interrupted"
+
+
+# -- report ------------------------------------------------------------------------
+
+
+def test_report_counts_match_records_and_evidence_resolves(state) -> None:
+    agent, _ = _agent(state, _happy_script(_apk(state)))
+    agent.run()
+    report = build_report(state, generated_at="2026-12-10T00:00:00Z")
+    c = report["counts"]
+    assert c["observations"] == len(state.observations()) == 2
+    assert c["open_questions"] == len(state.questions(status="open")) == 1
+    assert c["tool_invocations"] == len(state.invocations())
+    assert c["confirmed_findings"] == 0 and report["findings"] == []
+    for o in report["observations"]:
+        assert o["evidence_valid"]
+        assert all(ev["type"] in ("invocation", "artifact") for ev in o["evidence"])
+    assert report["target"]["manifest"]["package_matches_scope"] is True
+    assert report["tools_used"] == {"apk.inventory": "1", "apk.manifest": "1", "artifact.read": "1"}
+
+    md = render_markdown(report)
+    assert md == render_markdown(build_report(state, generated_at="2026-12-10T00:00:00Z"))  # deterministic
+    for heading in ("## Summary", "## Scope and authorization", "## Limitations", "## Findings",
+                    "## Observations (unverified)", "## Open questions", "## Model usage"):
+        assert heading in md
+    assert "None confirmed" in md and "model-written, unverified" in md
+    assert API_KEY not in md
+
+
+def test_report_renders_for_an_untouched_session(state) -> None:
+    report = build_report(state)
+    md = render_markdown(report)
+    assert "not complete: session status is initializing" in md
+    assert "No agent run has been made" in md
+    assert report["counts"]["agent_runs"] == 0
+
+
+def test_report_flags_tampered_evidence(state) -> None:
+    agent, _ = _agent(state, _happy_script(_apk(state)))
+    agent.run()
+    art = next(a for a in state.artifacts() if a.kind == "apk-manifest")
+    state.artifact_path(art).write_text("tampered")
+    md = render_markdown(build_report(state))
+    assert "MODIFIED OR MISSING" in md
+
+
+def test_observations_are_immutable(state) -> None:
+    import sqlite3
+
+    agent, _ = _agent(state, _happy_script(_apk(state)))
+    agent.run()
+    with pytest.raises(sqlite3.DatabaseError, match="immutable"):
+        state._conn.execute("UPDATE observations SET title = 'x'")
+    with pytest.raises(sqlite3.DatabaseError, match="immutable"):
+        state._conn.execute("DELETE FROM observations")
+
+
+# -- CLI ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cli_env(monkeypatch, tmp_path: Path):
+    from droidreaver import session_cli
+
+    store = SessionStore(tmp_path / "cli-sessions")
+    cfg = {"settings": {}, "agent": {"provider": "mock", "model": "m"}}
+    monkeypatch.setattr(session_cli, "_store", lambda: (store, cfg))
+    apk = tmp_path / "cli.apk"
+    apk.write_bytes(fixture_apk())
+    return store, apk
+
+
+def _cli(*args: str):
+    from droidreaver.cli import main
+
+    return CliRunner().invoke(main, ["--no-banner", "session", *args])
+
+
+def test_cli_run_stop_report(cli_env, monkeypatch, tmp_path: Path) -> None:
+    store, apk = cli_env
+    assert _cli("init", str(apk), "--package", PKG, "--authorized-by", "lab", "--yes").exit_code == 0
+    [sid] = store.list_ids()
+
+    r = _cli("run", sid, "--yes")
+    assert r.exit_code == 2 and "no budget" in r.output
+
+    assert _cli("budget", sid, "--tokens", "1000000", "--yes").exit_code == 0
+    r = _cli("run", sid)
+    assert r.exit_code == 2 and "must be confirmed" in r.output
+
+    from droidreaver.providers import factory
+
+    with store.open(sid) as st:
+        apk_id = _apk(st)
+    script = [
+        Reply(tool_calls=(_call("apk_manifest", 1, apk=apk_id),)),
+        lambda req: Reply(tool_calls=(_call("record_observation", 2, title="Debuggable", detail="d",
+                                            evidence=[_inv(req, "apk.manifest")]),)),
+    ]
+    monkeypatch.setattr(factory, "build_provider", lambda settings, env=None: MockProvider(script))
+    r = _cli("run", sid, "--yes", "--max-steps", "2")
+    assert r.exit_code == 0, r.output
+    assert "max-steps" in r.output and "paused" in r.output
+
+    r = _cli("show", sid)
+    assert r.exit_code == 0 and "Observations" in r.output and "Debuggable" in r.output
+
+    r = _cli("stop", sid)
+    assert r.exit_code == 0 and "partial" in r.output
+    assert _cli("stop", sid).exit_code == 1
+
+    out = tmp_path / "report.md"
+    r = _cli("report", sid, "-o", str(out))
+    assert r.exit_code == 0, r.output
+    assert "Debuggable" in out.read_text(encoding="utf-8")
+    r = _cli("report", sid, "--format", "json")
+    assert json.loads(r.output)["counts"]["observations"] == 1
+    with store.open(sid) as st:
+        assert len(st.artifacts(kind="report")) == 2
+        assert len(st.events(action="report.rendered")) == 2
+
+
+def test_cli_stop_before_any_run(cli_env) -> None:
+    store, apk = cli_env
+    _cli("init", str(apk), "--package", PKG, "--authorized-by", "lab", "--yes")
+    [sid] = store.list_ids()
+    r = _cli("stop", sid)
+    assert r.exit_code == 0 and "cancelled" in r.output
+
+
+# -- fixes from the first live run ---------------------------------------------------
+
+
+def test_omitted_defaults_count_as_the_same_call(state) -> None:
+    apk = _apk(state)
+    script = [
+        Reply(tool_calls=(_call("apk_manifest", 1, apk=apk),)),
+        lambda req: Reply(tool_calls=(_call("artifact_read", 2, artifact=_art(req, "apk-manifest")),)),
+        lambda req: Reply(tool_calls=(_call("artifact_read", 3, artifact=_art(req, "apk-manifest"), offset=0, length=4000),)),
+        Reply(tool_calls=(_call("finish", 4, summary="s"),)),
+    ]
+    agent, provider = _agent(state, script)
+    agent.run()
+    assert [r["tool"] for r in state.invocations()] == ["apk.manifest", "artifact.read"]
+    assert "identical call already made" in provider.requests[-1].messages[-1].content
+
+
+def test_manifest_result_carries_component_details(state) -> None:
+    agent, provider = _agent(state, [Reply(tool_calls=(_call("apk_manifest", 1, apk=_apk(state)),)),
+                                     Reply(tool_calls=(_call("finish", 2, summary="s"),))])
+    agent.run()
+    payload = _payloads(provider.requests[-1])[0]
+    lines = payload["data"]["components"]
+    assert lines[0].startswith("activity com.example.app.DeepLinkActivity exported no permission")
+    assert any("provider com.example.app.DataProvider exported" in l and "authorities=com.example.app.data" in l
+               for l in lines)
+    assert any("filter[VIEW | example://open]" in l for l in lines)
+    assert "com.google.android.geo.API_KEY" in payload["data"]["meta_data_names"]
+
+
+def test_oversized_results_shrink_lists_instead_of_dropping_data() -> None:
+    from droidreaver.assessment.agent import _fit
+
+    payload = {"invocation_id": "i-1", "summary": "s",
+               "data": {"components": [f"activity c{i} " + "x" * 80 for i in range(200)], "debuggable": True}}
+    out = json.loads(_fit(payload, 3000))
+    assert len(json.dumps(out)) <= 3000
+    assert out["data"]["debuggable"] is True and 0 < len(out["data"]["components"]) < 200
+    assert "components_truncated" in out["data"]
+
+
+def test_transcripts_store_deltas_that_rebuild_the_exact_request(state) -> None:
+    from droidreaver.assessment.llm import load_request_messages
+
+    agent, provider = _agent(state, _happy_script(_apk(state)))
+    agent.run()
+    transcripts = [e.data["transcript"] for e in state.events(action="model.call")]
+    assert len(transcripts) == len(provider.requests) == 4
+    last = json.loads(state.artifact_path(state.artifact(transcripts[-1])).read_text())
+    assert last["request"]["continues"] == transcripts[-2]
+    assert last["request"]["prefix_messages"] > 0
+    assert len(last["request"]["messages"]) < len(provider.requests[-1].messages)
+    for tid, req in zip(transcripts, provider.requests):
+        rebuilt = load_request_messages(state, tid)
+        assert [m["content"] for m in rebuilt] == [m.content for m in req.messages]

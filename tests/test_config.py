@@ -62,3 +62,19 @@ def test_format_config_toml(config_path: Path):
     text = format_config_toml(data)
     assert "[settings]" in text
     assert "adb_path" in text
+
+
+def test_config_show_keeps_section_headers(config_path: Path, monkeypatch):
+    # Rich used to swallow "[settings]" / "[agent]" as markup tags.
+    from click.testing import CliRunner
+
+    from droidreaver import cli
+
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + '\n[agent]\nprovider = "zai"\nmodel = "glm-4.6"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cli, "ensure_config", lambda: config_path)
+    result = CliRunner().invoke(cli.main, ["--no-banner", "config", "show"])
+    assert result.exit_code == 0, result.output
+    assert "[settings]" in result.output and "[agent]" in result.output

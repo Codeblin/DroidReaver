@@ -79,6 +79,8 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | D5 | Branching | Coverage work committed on `test/increase-coverage`; pivot work on `feat/assessment-foundations` |
 | D6 | Model pricing source | Entered by the operator under `[agent.pricing."<model>"]`; no built-in price table. A money limit without pricing is refused |
 | D7 | API key location | Environment only (`DROIDREAVER_ZAI_API_KEY`); a credential-looking key in `[agent]` is rejected |
+| D8 | Manifest parsing (resolves D2) | Stdlib binary-XML reader in `assessment/axml.py`; no apktool/aapt dependency. Resource references stay as IDs until `resources.arsc` support is needed |
+| D9 | How an agent run ends | Finishing completes the session; every other stop (steps, budget, no progress, provider error, Ctrl+C) pauses it so the operator can raise limits and resume, or end it with `session stop`. A run needs a token or money limit |
 
 ## 6. Milestone status
 
@@ -86,8 +88,8 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 |---|---|
 | M0 — Audit and alignment | Done; decisions D1–D5 accepted |
 | M1 — Contracts and assessment foundations | Merged (#9); gate met (see §7) |
-| M2 — Provider and accounting | Landed on `feat/provider-accounting` (see §8); gate met |
-| M3 — Single supervised agent | Not started |
+| M2 — Provider and accounting | Merged (#11); gate met (see §8) |
+| M3 — Single supervised agent | Landed on `feat/supervised-agent` (see §9); gate met |
 | M4 — Skills and depth | Not started |
 | M5 — Dynamic flat delegation | Not started |
 | M6 — Findings and controlled validation | Not started |
@@ -111,10 +113,10 @@ M1 gate: existing tests pass; invalid scope, unknown tools, malformed params, fo
 
 ### Known limitations (carry into later milestones)
 
-- `package_name` is operator-declared and not checked against the manifest (needs D2, before M3).
+- ~~`package_name` is operator-declared and not checked against the manifest~~ — `apk.manifest` now compares them and warns on mismatch (M3).
 - Handler timeouts are declared but not enforced for in-process adapters; subprocess adapters must pass `timeout_s` to `utils.run_cmd`.
 - No approval mechanism: consequential tools are always denied (M6).
-- Sessions stay `initializing`; nothing moves them to `running` until there is a runner (M3).
+- ~~Sessions stay `initializing`~~ — the M3 runner moves them through running / paused / completed.
 - No redaction layer yet; nothing is sent to a model, so not needed before M2.
 - `utils.run_cmd` still accepts `shell=True` strings; the first subprocess-backed adapter should go through a wrapper that only takes argv lists and caps output size.
 
@@ -139,6 +141,42 @@ Z.ai facts used (docs.z.ai, checked 2026-12-10): Bearer auth; `tool_choice` acce
 
 - Input tokens for reservations are estimated (~3 chars/token, generous); actual usage can still exceed a reservation if the provider ignores `max_tokens`. Overruns are recorded, not hidden.
 - Error classification for Z.ai is by HTTP status plus message text; their error-code table was not verified.
-- `reconcile_interrupted` exists but nothing calls it yet; the M3 runner must call it at start, under a single-runner lock.
-- No prompt redaction or transcript storage yet; `model-check` sends only a fixed prompt. Both are required before M3 sends target data.
+- ~~`reconcile_interrupted` is not called~~ — the M3 runner calls it at start, under the runner lock.
+- ~~No redaction or transcripts~~ — added in M3 (`assessment/redact.py`, transcript artifacts).
 - Streaming is not implemented; cancellation takes effect between calls, and an in-flight call is bounded by `timeout_s`.
+
+## 9. M3 — single supervised agent
+
+| Piece | Where |
+|---|---|
+| Binary XML reader (D8): UTF-8/UTF-16 string pools, resource map (attribute IDs win over tampered name strings), bounds-checked, size-capped | `droidreaver/assessment/axml.py` |
+| `apk.manifest`: package/version/SDK, debuggable/allowBackup/cleartext with explicit-vs-default source, permissions, components with exposure and the reason for it, package-vs-scope check; JSON + decoded XML artifacts | `droidreaver/assessment/adapters/apk_manifest.py` |
+| `artifact.read`: bounded slices of derived text artifacts only (not the APK, not transcripts) | `droidreaver/assessment/adapters/artifact_read.py` |
+| Redaction of secrets, credentials and e-mail addresses in every outgoing model message; redacted per-call transcripts stored as `transcript` artifacts | `droidreaver/assessment/redact.py`, `llm.py` |
+| Observations (immutable, evidence must resolve to successful tool work) and open questions; snapshot reads | `droidreaver/assessment/store.py` (schema v3) |
+| One-runner OS file lock | `droidreaver/assessment/runlock.py` |
+| `SupervisedAgent`: fixed tool allowlist, step / idle / repeat limits, budget with one closing-reserve call, cancellation, crash recovery, context compaction, resume from durable state (not chat history) | `droidreaver/assessment/agent.py` |
+| Deterministic Markdown/JSON report from records; counts computed, evidence resolved and hash-checked, model text labeled | `droidreaver/assessment/report.py` |
+| CLI: `session run`, `session stop`, `session report`; `session show` lists observations and questions | `droidreaver/session_cli.py` |
+| Tests (54): fixture APK with a real binary manifest built by `tests/axml_builder.py` | `tests/test_manifest.py`, `tests/test_agent.py` |
+
+Gate: bounded execution (steps, budget, idle, repeat, cancel all tested); repeatable evidence references (IDs resolve to invocations/artifacts with hashes; tampering is flagged in the report); no unsupported confirmed findings (there is no finding state at all yet, and observations without resolvable evidence are rejected). The decoder was also checked read-only against two real-world aapt2-compiled manifests (decoded cleanly, no warnings).
+
+### Known limitations
+
+- Only three read-only static tools; no code navigation (JADX) yet, so observations stay at manifest/package level.
+- Redaction is pattern-based. It catches common key/token shapes and e-mail addresses, not arbitrary high-entropy secrets or personal data in free text.
+- Depth guidance is one sentence in the prompt; real Basic/Extended/Deep profiles and coverage records are M4.
+- No streaming: Ctrl+C stops after the in-flight call (bounded by `timeout_s`).
+- The live Z.ai provider has not been run against this agent loop; behavior is verified with the scripted mock only.
+- `session stop` on a session that is running in another process sets it to stopping; the runner closes it as partial before its next step.
+
+### After the first live run (Z.ai GLM-4.6, own test app, 16 calls, $0.03)
+
+The agent finished on its own with 15 evidence-backed observations and two precise open questions (decompile the exported components; decode `resources.arsc`). Fixes from what the run showed:
+
+- Repeat detection now fills in documented parameter defaults (`ParamSpec.default`), so `{}` and `{"offset": 0}` are the same call.
+- `apk.manifest` returns one line per component (exported first), permissions, meta-data names and `<queries>`, so the agent rarely needs `artifact.read`. Oversized tool results shrink their longest lists instead of dropping all data; the cap is 10,000 characters.
+- Transcripts store only the messages that are new since the previous call (`continues` / `prefix_messages`); `llm.load_request_messages` rebuilds the full request.
+- `config show` no longer hides `[section]` headers (Rich markup).
+
