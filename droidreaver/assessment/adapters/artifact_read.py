@@ -31,7 +31,7 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
             ErrorCategory.POLICY_DENIED,
         )
     offset = params.get("offset", 0)
-    length = params.get("length", DEFAULT_CHARS)
+    length = params.get("length", DEFAULT_CHARS)  # keep in step with the ParamSpec defaults
     if offset < 0 or not 1 <= length <= MAX_CHARS:
         raise ToolFailure(f"offset must be >= 0 and length 1..{MAX_CHARS}", ErrorCategory.INVALID_PARAMS)
     text = ctx.state.artifact_path(ref).read_bytes().decode("utf-8", errors="replace")
@@ -53,8 +53,8 @@ SPEC = register(
         handler=_handler,
         params={
             "artifact": ParamSpec("artifact", description="ID of a tool-output artifact in this session"),
-            "offset": ParamSpec("int", required=False, description="Character offset to start at (default 0)"),
-            "length": ParamSpec("int", required=False, description=f"Characters to read (default {DEFAULT_CHARS})"),
+            "offset": ParamSpec("int", required=False, description="Character offset to start at (default 0)", default=0),
+            "length": ParamSpec("int", required=False, description=f"Characters to read (default {DEFAULT_CHARS})", default=DEFAULT_CHARS),
         },
         timeout_s=10.0,
     )

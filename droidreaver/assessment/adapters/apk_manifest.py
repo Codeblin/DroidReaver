@@ -32,6 +32,9 @@ MANIFEST = "AndroidManifest.xml"
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 COMPONENT_TAGS = ("activity", "activity-alias", "service", "receiver", "provider")
 _PROTECTION = {0: "normal", 1: "dangerous", 2: "signature", 3: "signatureOrSystem"}
+# Budget for the component list in the tool result the model sees; the full
+# record is always in the JSON artifact.
+COMPONENTS_DATA_CHARS = 3500
 
 
 def _bool(v: Any) -> bool | None:
@@ -185,6 +188,13 @@ def analyze(root: Element) -> tuple[dict[str, Any], list[str]]:
                 comp["grant_uri_permissions"] = _bool(c.attrs.get("android:grantUriPermissions"))
             components.append(comp)
 
+    queries: dict[str, list[str]] = {"packages": [], "intent_actions": [], "providers": []}
+    for q in root.find_all("queries"):
+        queries["packages"] += [str(p.attrs.get("android:name", "")) for p in q.find_all("package")]
+        for i in q.find_all("intent"):
+            queries["intent_actions"] += [str(a.attrs.get("android:name", "")) for a in i.find_all("action")]
+        queries["providers"] += [str(p.attrs.get("android:authorities", "")) for p in q.find_all("provider")]
+
     exposed = [
         c["name"]
         for c in components
@@ -204,8 +214,47 @@ def analyze(root: Element) -> tuple[dict[str, Any], list[str]]:
         "application": application,
         "components": components,
         "exported_without_permission": exposed,
+        "queries": {k: sorted(set(v))[:200] for k, v in queries.items()},
     }
     return record, warnings
+
+
+def _component_line(c: dict[str, Any]) -> str:
+    parts = [c["type"], c["name"], "exported" if c["exported"] else "not exported"]
+    perms = [p for p in (c.get("permission"), c.get("read_permission"), c.get("write_permission")) if p]
+    parts.append(f"perm={'/'.join(perms)}" if perms else "no permission")
+    if c.get("authorities"):
+        parts.append(f"authorities={c['authorities']}")
+    if c.get("grant_uri_permissions"):
+        parts.append("grantUriPermissions")
+    if c.get("target"):
+        parts.append(f"target={c['target']}")
+    for f in c["intent_filters"]:
+        data = ",".join(
+            f"{d.get('scheme', '')}://{d.get('host', '')}{d.get('path', d.get('pathPrefix', d.get('pathPattern', '')))}"
+            if d.get("scheme") else ",".join(f"{k}={v}" for k, v in d.items())
+            for d in f["data"]
+        )
+        parts.append(f"filter[{' '.join(a.rsplit('.', 1)[-1] for a in f['actions'])}"
+                     + (f" | {data}" if data else "") + "]")
+    return " ".join(parts)
+
+
+def compact_components(components: list[dict[str, Any]], budget: int = COMPONENTS_DATA_CHARS) -> tuple[list[str], int]:
+    """One line per component, exported ones first, within ``budget`` characters.
+
+    Returns the lines and how many components were left out.
+    """
+    ordered = sorted(components, key=lambda c: (not c["exported"], c["type"], c["name"]))
+    lines: list[str] = []
+    used = 0
+    for c in ordered:
+        line = _component_line(c)
+        if used + len(line) > budget:
+            break
+        lines.append(line)
+        used += len(line)
+    return lines, len(components) - len(lines)
 
 
 def _summary(rec: dict[str, Any], scope_pkg: str) -> str:
@@ -272,7 +321,15 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
         "uses_cleartext_traffic": rec["application"]["usesCleartextTraffic"]["value"],
         "network_security_config": rec["application"]["networkSecurityConfig"],
         "exported_without_permission": rec["exported_without_permission"][:50],
+        "uses_permissions": rec["uses_permissions"][:60],
+        "declared_permissions": [f"{p['name']} ({p['protection_level']})" for p in rec["declared_permissions"]][:30],
+        "meta_data_names": [m["name"] for m in rec["application"]["meta_data"]][:40],
+        "queries": {k: v[:30] for k, v in rec["queries"].items() if v},
     }
+    lines, omitted = compact_components(rec["components"])
+    data["components"] = lines
+    if omitted:
+        data["components_omitted"] = f"{omitted} more (non-exported first to be cut); full list in apk-manifest.json"
     return ToolOutcome(
         summary=_summary(rec, scope_pkg),
         data=data,

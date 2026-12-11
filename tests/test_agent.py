@@ -483,3 +483,60 @@ def test_cli_stop_before_any_run(cli_env) -> None:
     [sid] = store.list_ids()
     r = _cli("stop", sid)
     assert r.exit_code == 0 and "cancelled" in r.output
+
+
+# -- fixes from the first live run ---------------------------------------------------
+
+
+def test_omitted_defaults_count_as_the_same_call(state) -> None:
+    apk = _apk(state)
+    script = [
+        Reply(tool_calls=(_call("apk_manifest", 1, apk=apk),)),
+        lambda req: Reply(tool_calls=(_call("artifact_read", 2, artifact=_art(req, "apk-manifest")),)),
+        lambda req: Reply(tool_calls=(_call("artifact_read", 3, artifact=_art(req, "apk-manifest"), offset=0, length=4000),)),
+        Reply(tool_calls=(_call("finish", 4, summary="s"),)),
+    ]
+    agent, provider = _agent(state, script)
+    agent.run()
+    assert [r["tool"] for r in state.invocations()] == ["apk.manifest", "artifact.read"]
+    assert "identical call already made" in provider.requests[-1].messages[-1].content
+
+
+def test_manifest_result_carries_component_details(state) -> None:
+    agent, provider = _agent(state, [Reply(tool_calls=(_call("apk_manifest", 1, apk=_apk(state)),)),
+                                     Reply(tool_calls=(_call("finish", 2, summary="s"),))])
+    agent.run()
+    payload = _payloads(provider.requests[-1])[0]
+    lines = payload["data"]["components"]
+    assert lines[0].startswith("activity com.example.app.DeepLinkActivity exported no permission")
+    assert any("provider com.example.app.DataProvider exported" in l and "authorities=com.example.app.data" in l
+               for l in lines)
+    assert any("filter[VIEW | example://open]" in l for l in lines)
+    assert "com.google.android.geo.API_KEY" in payload["data"]["meta_data_names"]
+
+
+def test_oversized_results_shrink_lists_instead_of_dropping_data() -> None:
+    from droidreaver.assessment.agent import _fit
+
+    payload = {"invocation_id": "i-1", "summary": "s",
+               "data": {"components": [f"activity c{i} " + "x" * 80 for i in range(200)], "debuggable": True}}
+    out = json.loads(_fit(payload, 3000))
+    assert len(json.dumps(out)) <= 3000
+    assert out["data"]["debuggable"] is True and 0 < len(out["data"]["components"]) < 200
+    assert "components_truncated" in out["data"]
+
+
+def test_transcripts_store_deltas_that_rebuild_the_exact_request(state) -> None:
+    from droidreaver.assessment.llm import load_request_messages
+
+    agent, provider = _agent(state, _happy_script(_apk(state)))
+    agent.run()
+    transcripts = [e.data["transcript"] for e in state.events(action="model.call")]
+    assert len(transcripts) == len(provider.requests) == 4
+    last = json.loads(state.artifact_path(state.artifact(transcripts[-1])).read_text())
+    assert last["request"]["continues"] == transcripts[-2]
+    assert last["request"]["prefix_messages"] > 0
+    assert len(last["request"]["messages"]) < len(provider.requests[-1].messages)
+    for tid, req in zip(transcripts, provider.requests):
+        rebuilt = load_request_messages(state, tid)
+        assert [m["content"] for m in rebuilt] == [m.content for m in req.messages]

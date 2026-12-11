@@ -171,3 +171,12 @@ Gate: bounded execution (steps, budget, idle, repeat, cancel all tested); repeat
 - The live Z.ai provider has not been run against this agent loop; behavior is verified with the scripted mock only.
 - `session stop` on a session that is running in another process sets it to stopping; the runner closes it as partial before its next step.
 
+### After the first live run (Z.ai GLM-4.6, own test app, 16 calls, $0.03)
+
+The agent finished on its own with 15 evidence-backed observations and two precise open questions (decompile the exported components; decode `resources.arsc`). Fixes from what the run showed:
+
+- Repeat detection now fills in documented parameter defaults (`ParamSpec.default`), so `{}` and `{"offset": 0}` are the same call.
+- `apk.manifest` returns one line per component (exported first), permissions, meta-data names and `<queries>`, so the agent rarely needs `artifact.read`. Oversized tool results shrink their longest lists instead of dropping all data; the cap is 10,000 characters.
+- Transcripts store only the messages that are new since the previous call (`continues` / `prefix_messages`); `llm.load_request_messages` rebuilds the full request.
+- `config show` no longer hides `[section]` headers (Rich markup).
+

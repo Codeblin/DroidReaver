@@ -242,3 +242,24 @@ def test_ref_values_are_rendered_as_ids() -> None:
     el = ("manifest", {"package": PKG}, [("application", {"android:networkSecurityConfig": Ref(0x7F0F0001)}, [])])
     rec, _ = analyze(parse(encode(el)).root)
     assert rec["application"]["networkSecurityConfig"] == "@0x7f0f0001"
+
+
+def test_queries_are_reported() -> None:
+    el = ("manifest", {"package": PKG}, [
+        ("queries", {}, [("package", {"android:name": "com.topjohnwu.magisk"}, []),
+                         ("intent", {}, [("action", {"android:name": "android.intent.action.SEND"}, [])])]),
+        ("application", {}, []),
+    ])
+    rec, _ = analyze(parse(encode(el)).root)
+    assert rec["queries"] == {"packages": ["com.topjohnwu.magisk"],
+                              "intent_actions": ["android.intent.action.SEND"], "providers": []}
+
+
+def test_component_lines_respect_their_budget() -> None:
+    from droidreaver.assessment.adapters.apk_manifest import compact_components
+
+    comps = [{"type": "activity", "name": f"{PKG}.A{i}", "exported": i % 2 == 0, "permission": None,
+              "intent_filters": []} for i in range(100)]
+    lines, omitted = compact_components(comps, budget=500)
+    assert sum(len(l) for l in lines) <= 500 and omitted == 100 - len(lines)
+    assert all(" exported " in l for l in lines)  # exported components come first

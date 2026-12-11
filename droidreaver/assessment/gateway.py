@@ -48,6 +48,9 @@ class ParamSpec:
     type: str
     required: bool = True
     description: str = ""
+    # Value the handler uses when an optional parameter is omitted. Lets callers
+    # recognize that ``{}`` and ``{"offset": 0}`` are the same request.
+    default: Any = None
 
 
 @dataclass
@@ -101,6 +104,12 @@ class ToolSpec:
     # Registry tool names that must be installed (decision D3: never auto-installed).
     requires: tuple[str, ...] = ()
     timeout_s: float = 60.0
+
+    def normalized(self, params: dict[str, Any]) -> dict[str, Any]:
+        """``params`` with documented defaults filled in."""
+        out = {n: p.default for n, p in self.params.items() if p.default is not None}
+        out.update(params)
+        return out
 
     def describe(self) -> dict[str, Any]:
         return {

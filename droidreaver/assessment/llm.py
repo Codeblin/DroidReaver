@@ -9,7 +9,9 @@ Every outgoing message is redacted (secrets, credentials, e-mail addresses)
 before it reaches the provider. Prompt and response text are not written to the
 event log; each call's redacted request and response are stored as a
 ``transcript`` artifact instead, so the operator can see exactly what was sent
-to the third party.
+to the third party. A transcript holds only the messages that are new since
+the previous call and points to that call's transcript; ``load_request_messages``
+rebuilds the full request.
 """
 
 from __future__ import annotations
@@ -69,6 +71,8 @@ class AccountedModel:
         self.backoff_s = backoff_s
         self._sleep = sleep
         self.record_transcripts = record_transcripts
+        self._last_sent: list[dict[str, Any]] = []
+        self._last_transcript: str | None = None
         self.ledger = Ledger(state)
         self._session_id = state.session().id
 
@@ -169,6 +173,13 @@ class AccountedModel:
     ) -> str | None:
         if not self.record_transcripts:
             return None
+        messages = [_message_dict(m) for m in request.messages]
+        common = 0
+        if self._last_transcript is not None:
+            for prev, cur in zip(self._last_sent, messages):
+                if prev != cur:
+                    break
+                common += 1
         record: dict[str, Any] = {
             "reservation": reservation_id,
             "provider": self.provider.name,
@@ -176,7 +187,10 @@ class AccountedModel:
             "request": {
                 "max_output_tokens": request.max_output_tokens,
                 "tools": [t.name for t in request.tools],
-                "messages": [_message_dict(m) for m in request.messages],
+                # The request was the first `prefix_messages` messages of `continues`, then `messages`.
+                "continues": self._last_transcript if common else None,
+                "prefix_messages": common,
+                "messages": messages[common:],
             },
             "response": None,
             "error": error,
@@ -195,7 +209,30 @@ class AccountedModel:
             origin=reservation_id,
             session_id=self._session_id,
         )
+        self._last_sent = messages
+        self._last_transcript = ref.id
         return ref.id
+
+
+def load_request_messages(state: SessionState, transcript_id: str) -> list[dict[str, Any]]:
+    """Every message sent in the call recorded by ``transcript_id``, oldest first."""
+    chain: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    current: str | None = transcript_id
+    while current:
+        if current in seen:
+            raise ValueError(f"transcript chain loops at {current}")
+        seen.add(current)
+        ref = state.artifact(current)
+        if ref is None or ref.kind != "transcript":
+            raise ValueError(f"{current} is not a transcript of this session")
+        record = json.loads(state.artifact_path(ref).read_text(encoding="utf-8"))
+        chain.append(record["request"])
+        current = record["request"].get("continues")
+    messages: list[dict[str, Any]] = []
+    for req in reversed(chain):
+        messages = messages[: req.get("prefix_messages", 0)] + req["messages"]
+    return messages
 
 
 def _message_dict(m: Message) -> dict[str, Any]:

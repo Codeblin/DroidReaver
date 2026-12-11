@@ -64,7 +64,7 @@ class AgentLimits:
     max_output_tokens: int = 4096
     max_idle_turns: int = 3  # consecutive turns with no new evidence, observation or question
     max_repeat_calls: int = 1  # identical tool calls allowed before refusing
-    tool_result_chars: int = 6000
+    tool_result_chars: int = 10_000
     context_tool_chars: int = 60_000  # older tool results are elided past this
 
     def to_dict(self) -> dict[str, int]:
@@ -198,6 +198,33 @@ def _clip(value: Any, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _fit(payload: dict[str, Any], limit: int) -> str:
+    """JSON for ``payload`` within ``limit`` characters, shrinking the longest lists first.
+
+    Truncated lists are marked so the model knows to read the artifact for the rest.
+    """
+    text = json.dumps(payload, default=str, sort_keys=True)
+    if len(text) <= limit:
+        return text
+    payload = dict(payload)
+    data = payload.get("data")
+    if isinstance(data, dict):
+        data = dict(data)
+        payload["data"] = data
+        for _ in range(40):
+            lists = [(len(json.dumps(v, default=str)), k) for k, v in data.items() if isinstance(v, list) and len(v) > 1]
+            if not lists:
+                break
+            _, key = max(lists)
+            data[key] = data[key][: len(data[key]) // 2]
+            data[f"{key}_truncated"] = "list shortened for context; full data in the artifact"
+            text = json.dumps(payload, default=str, sort_keys=True)
+            if len(text) <= limit:
+                return text
+    payload["data"] = "[omitted: too large; use artifact_read on the listed artifacts]"
+    return json.dumps(payload, default=str, sort_keys=True)[:limit]
+
+
 class SupervisedAgent:
     def __init__(
         self,
@@ -255,12 +282,7 @@ class SupervisedAgent:
         return "\n".join(lines)
 
     def _tool_message(self, call: ToolCall, payload: dict[str, Any]) -> Message:
-        text = json.dumps(payload, default=str, sort_keys=True)
-        if len(text) > self.limits.tool_result_chars:
-            payload = dict(payload)
-            payload["data"] = "[omitted: too large; use artifact_read on the listed artifacts]"
-            text = json.dumps(payload, default=str, sort_keys=True)[: self.limits.tool_result_chars]
-        return Message(Role.TOOL, text, tool_call_id=call.id)
+        return Message(Role.TOOL, _fit(payload, self.limits.tool_result_chars), tool_call_id=call.id)
 
     def _compact(self, messages: list[Message]) -> None:
         total = sum(len(m.content) for m in messages if m.role is Role.TOOL)
@@ -327,7 +349,9 @@ class SupervisedAgent:
             self._event("agent.tool_refused", "refused", tool=name, reason=why)
             return {"status": "refused", "error": f"{name} is {why}"}, False
 
-        key = name + json.dumps(args, sort_keys=True, default=str)
+        spec = get_spec(tool)
+        normalized = spec.normalized(args) if spec else args
+        key = tool + json.dumps(normalized, sort_keys=True, default=str)
         count, previous = self._seen_calls.get(key, (0, ""))
         if count >= self.limits.max_repeat_calls:
             self._event("agent.tool_refused", "refused", tool=tool, reason="repeated call", previous=previous)
