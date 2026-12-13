@@ -1,0 +1,38 @@
+id = "app-flags"
+version = "1.0.0"
+title = "Application identity and security-relevant flags"
+summary = "Package identity against scope, SDK levels, and the debuggable, allowBackup and cleartext flags with their defaults."
+when = "When recording coverage for identity or app-flags."
+areas = ["identity", "app-flags"]
+tools = ["apk.manifest"]
+references = [
+  "OWASP MASVS v2.1.0: MASVS-CODE-1 (up-to-date platform version)",
+  "OWASP MASVS v2.1.0: MASVS-NETWORK-1 (secure network traffic)",
+  "OWASP MASVS v2.1.0: MASVS-STORAGE (backups as a data leakage path)",
+  "CWE-489: Active Debug Code",
+  "CWE-319: Cleartext Transmission of Sensitive Information",
+]
+evidence = [
+  "The apk.manifest invocation: package_matches_scope, SDK levels and each flag with its source (explicit or default).",
+]
+limitations = [
+  "Build-time or runtime overrides (for example a network security config that changes cleartext rules) are not visible here.",
+]
+safety = []
+guidance = """
+Identity: confirm package_matches_scope. A mismatch means the APK may not be the authorized target; record
+an observation and a question for the operator rather than continuing as if it matched.
+
+SDK levels: a low minSdk keeps old platform behavior available on old devices; targetSdk decides many
+defaults below. Report them as context.
+
+Flags (apk.manifest gives each value and whether it was explicit or a default):
+- debuggable=true in a release build is notable. It is false by default.
+- allowBackup defaults to true when not set. For apps targeting API 31+, adb backup no longer includes app
+  data, but device-to-device transfer still does. State the target SDK alongside it.
+- usesCleartextTraffic defaults to true for targetSdk 27 and lower and false for 28 and higher. A network
+  security config can override it per domain, so pair this with the network-config area.
+- networkSecurityConfig: note whether it is set. Its content is a separate area (network-config).
+
+Say whether each flag was explicit or a default; a default is weaker evidence of intent.
+"""

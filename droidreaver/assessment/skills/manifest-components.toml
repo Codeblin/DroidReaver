@@ -1,0 +1,43 @@
+id = "manifest-components"
+version = "1.0.0"
+title = "Exported components and permissions"
+summary = "Reviewing which components other apps can reach, what protects them, and the permissions the app requests and defines."
+when = "When recording coverage for exported-components or permissions."
+areas = ["exported-components", "permissions"]
+tools = ["apk.manifest", "artifact.read"]
+references = [
+  "OWASP MASVS v2.1.0: MASVS-PLATFORM-1 (secure use of IPC)",
+  "CWE-926: Improper Export of Android Application Components",
+]
+evidence = [
+  "The apk.manifest invocation, which lists each component with its exposure and the reason for it.",
+  "The decoded manifest XML artifact, for intent filters, authorities and permission attributes.",
+]
+limitations = [
+  "The manifest shows what is reachable, not what the code does with the input. That needs code review (component-code).",
+  "Permissions enforced in code (checkCallingPermission and similar) are invisible to manifest analysis.",
+  "Resource references (@0x...) are not resolved, so some labels and values appear as IDs.",
+]
+safety = [
+  "Do not suggest sending intents to the app or any device; dynamic testing is out of scope for this tool set.",
+]
+guidance = """
+Exposure:
+- A component is reachable by other apps when it is exported. Apps targeting API 31+ must declare
+  android:exported on components with intent filters; for older targets a component with an intent filter
+  is exported by default. apk.manifest already reports exposure and the reason; use it rather than
+  re-deriving it.
+- An exported component is protected when it requires a permission whose protection level is signature
+  (or signatureOrSystem). A normal or dangerous permission can be requested by any app.
+- Providers: note the authorities, grantUriPermissions, and separate readPermission / writePermission.
+- The launcher activity is exported by design; say so instead of reporting it as unusual.
+
+Permissions:
+- List custom permissions the app defines and their protection levels. A custom permission with
+  protection level normal protects little.
+- Note dangerous or sensitive requested permissions as context for later code review, not as issues.
+
+Record one observation per notable component or permission pattern, then record coverage for
+exported-components and permissions. If exported components exist, add a question asking for code review
+of how each one handles its input.
+"""

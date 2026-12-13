@@ -1,6 +1,6 @@
 # M0 — Repository audit and gap analysis
 
-Status: living document. Last updated 2026-12-10 against branch `test/increase-coverage` (v0.2.1, ~9.2k LOC in `droidreaver/`).
+Status: living document. Last updated 2026-12-13 against branch `feat/skills-and-depth` (v0.2.1; M1–M3 merged to `master`).
 
 This is the M0 deliverable from `12-IMPLEMENTATION-ROADMAP.md`: what exists, what can be reused, what is missing, migration hazards, the proposed first change and the decisions needed from the maintainer. Update it as milestones land.
 
@@ -89,8 +89,8 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M0 — Audit and alignment | Done; decisions D1–D5 accepted |
 | M1 — Contracts and assessment foundations | Merged (#9); gate met (see §7) |
 | M2 — Provider and accounting | Merged (#11); gate met (see §8) |
-| M3 — Single supervised agent | Landed on `feat/supervised-agent` (see §9); gate met |
-| M4 — Skills and depth | Not started |
+| M3 — Single supervised agent | Merged (#12); gate met (see §9) |
+| M4 — Skills and depth | Slice 1 (skills, depth profiles, coverage) on `feat/skills-and-depth` (see §10); gate not yet assessed |
 | M5 — Dynamic flat delegation | Not started |
 | M6 — Findings and controlled validation | Not started |
 | M7 — Reporting and terminal UX | Not started |
@@ -180,3 +180,27 @@ The agent finished on its own with 15 evidence-backed observations and two preci
 - Transcripts store only the messages that are new since the previous call (`continues` / `prefix_messages`); `llm.load_request_messages` rebuilds the full request.
 - `config show` no longer hides `[section]` headers (Rich markup).
 
+## 10. M4 slice 1 — skills, depth profiles and coverage
+
+No new tools and no new dependencies. Skills are TOML parsed with `tomllib` (`tomli` on 3.10, already a dependency).
+
+| Piece | Where |
+|---|---|
+| Coverage-area catalog (12 areas), coverage statuses (covered / partial / not_applicable / gap), Basic ⊂ Extended ⊂ Deep profiles (4 / 9 / 12 expected areas) replacing the one-sentence depth guidance | `droidreaver/assessment/depth.py` |
+| Skill format and validated loader: id, semver version, summary, when, areas, tools, references, evidence, limitations, safety, guidance; unknown keys, unknown areas, oversized text and file/id mismatches are refused | `droidreaver/assessment/skills.py` |
+| Six built-in skills (triage-method, app-flags, manifest-components, package-structure, network-config, code-level-areas); references pinned to OWASP MASVS v2.1.0 and CWE IDs | `droidreaver/assessment/skills/*.toml` |
+| Coverage records (schema v4): append-only, latest record per area wins; covered / partial / not_applicable need resolvable tool evidence, gap needs a reason | `droidreaver/assessment/store.py` |
+| Agent: briefing lists the depth intent, expected areas with current status and a short skill index; `load_skill` returns a skill as a tool result (never in the system message) and logs `skill.loaded` with its version; `record_coverage` (also allowed in the closing step) | `droidreaver/assessment/agent.py` |
+| Report format 2: coverage table for every expected area (including "not recorded"), coverage counts, skills used with versions, limitations for unrecorded areas and gaps | `droidreaver/assessment/report.py` |
+| CLI: `session skills [ID]`; `session show` has a coverage table; `session run` shows the depth and expected-area count | `droidreaver/session_cli.py` |
+| Tests (23) | `tests/test_skills.py` |
+
+Gate evidence so far (mock provider only): depth changes the briefing and the expected areas, while the tool list, system message and scope stay identical across depths; a skill that names an unavailable tool gets no new tool, the call is refused and the skill result says the tool is not available; coverage claims without evidence are rejected.
+
+### Known limitations
+
+- Not run against a live provider. It is not yet measured whether the model loads skills and records coverage reliably, or what this costs in tokens.
+- Skills are the built-in set only; there is no operator or community skill directory yet.
+- Context selection is limited to the on-demand skill load plus the existing compaction; no artifact indexing.
+- With the current tools, network-config can only reach partial or gap, and the code-level areas (component-code, data-storage, webviews, crypto) can only be gaps. Slice 2 (`resources.arsc`, then JADX) addresses this.
+- MASVS version v2.1.0 was checked against a release mirror listing, not the OWASP repository directly.

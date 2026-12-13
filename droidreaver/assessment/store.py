@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from droidreaver.assessment.depth import AREAS, EVIDENCE_REQUIRED, CoverageStatus
 from droidreaver.assessment.models import (
     STATUS_TRANSITIONS,
     ArtifactRef,
@@ -45,7 +46,7 @@ SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
 ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
 DB_NAME = "state.db"
 ARTIFACTS_DIR = "artifacts"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 OBSERVATION_ID_RE = re.compile(r"^o-\d{8}T\d{6}-[0-9a-f]{6}$")
 INVOCATION_ID_RE = re.compile(r"^i-\d{8}T\d{6}-[0-9a-f]{6}$")
 MAX_EVIDENCE_REFS = 20
@@ -154,6 +155,20 @@ CREATE TABLE IF NOT EXISTS questions (
     resolved_at TEXT,
     resolution TEXT
 );
+CREATE TABLE IF NOT EXISTS coverage (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    area TEXT NOT NULL,
+    status TEXT NOT NULL,
+    note TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS coverage_no_update BEFORE UPDATE ON coverage
+BEGIN SELECT RAISE(ABORT, 'coverage records are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS coverage_no_delete BEFORE DELETE ON coverage
+BEGIN SELECT RAISE(ABORT, 'coverage records are append-only'); END;
 """
 
 
@@ -606,6 +621,75 @@ class SessionState:
         else:
             rows = self._conn.execute("SELECT * FROM questions ORDER BY created_at, id")
         return [dict(r) for r in rows]
+
+    # -- coverage records --------------------------------------------------------
+
+    def add_coverage(
+        self,
+        *,
+        session_id: str,
+        actor: str,
+        area: str,
+        status: str,
+        note: str,
+        evidence: list[str],
+    ) -> str:
+        """Append a coverage record. The latest record for an area is its current status.
+
+        covered / partial / not_applicable are claims about the app and need
+        resolvable evidence; gap needs a note saying why the area was not examined.
+        """
+        if area not in AREAS:
+            raise StoreError(f"unknown coverage area {area!r}; known: {', '.join(AREAS)}")
+        try:
+            st = CoverageStatus(status)
+        except ValueError:
+            raise StoreError(
+                f"invalid coverage status {status!r}; use {', '.join(s.value for s in CoverageStatus)}"
+            ) from None
+        evidence = list(evidence or [])
+        if st in EVIDENCE_REQUIRED:
+            problem = self.check_evidence(evidence)
+            if problem:
+                raise StoreError(f"{st.value} needs evidence: {problem}")
+        else:
+            if not note.strip():
+                raise StoreError("a gap needs a note saying why the area was not examined")
+            if evidence:
+                problem = self.check_evidence(evidence)
+                if problem:
+                    raise StoreError(problem)
+        cid = new_id("c")
+        with self._tx() as c:
+            c.execute(
+                "INSERT INTO coverage VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (cid, session_id, actor, area, st.value, note, json.dumps(evidence), utc_now()),
+            )
+            self._append_event(
+                c,
+                Event(session_id=session_id, actor=actor, action="coverage.recorded", result=st.value,
+                      correlation_id=cid, data={"area": area, "evidence": evidence}),
+            )
+        return cid
+
+    def coverage_history(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM coverage ORDER BY created_at, rowid")
+        return [
+            {
+                "id": r["id"],
+                "actor": r["actor"],
+                "area": r["area"],
+                "status": r["status"],
+                "note": r["note"],
+                "evidence": json.loads(r["evidence_json"]),
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    def coverage(self) -> dict[str, dict[str, Any]]:
+        """Current coverage: the latest record per area."""
+        return {r["area"]: r for r in self.coverage_history()}
 
     @contextmanager
     def snapshot(self) -> Iterator[None]:

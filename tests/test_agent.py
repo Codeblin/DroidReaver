@@ -124,7 +124,8 @@ def test_full_run_records_evidence_backed_observations(state) -> None:
     assert first.messages[0].role is Role.SYSTEM and "untrusted DATA" in first.messages[0].content
     assert PKG in first.messages[1].content and _apk(state) in first.messages[1].content
     assert {t.name for t in first.tools} == {
-        "apk_inventory", "apk_manifest", "artifact_read", "record_observation", "add_question", "finish"
+        "apk_inventory", "apk_manifest", "artifact_read", "record_observation", "add_question", "finish",
+        "load_skill", "record_coverage",
     }
 
     actions = [e.action for e in state.events()]
@@ -242,7 +243,7 @@ def test_budget_exhaustion_uses_one_closing_call(state) -> None:
     result = agent.run()
     assert result.reason is StopReason.BUDGET and result.status is SessionStatus.PAUSED
     assert len(provider.requests) == 1  # only the closing call reached the provider
-    assert {t.name for t in provider.requests[0].tools} == {"record_observation", "add_question", "finish"}
+    assert {t.name for t in provider.requests[0].tools} == {"record_observation", "add_question", "record_coverage", "finish"}
     entries = Ledger(state).entries()
     assert [e["purpose"] for e in entries] == ["closing"]
     assert len(state.questions()) == 1

@@ -1,0 +1,35 @@
+id = "package-structure"
+version = "1.0.0"
+title = "Package structure, signing and native code inventory"
+summary = "What the package layout shows: DEX files, assets, nested archives, frameworks, signature schemes and native libraries per ABI."
+when = "When recording coverage for package-structure, signing or native-code."
+areas = ["package-structure", "signing", "native-code"]
+tools = ["apk.inventory", "artifact.read"]
+references = [
+  "OWASP MASVS v2.1.0: MASVS-RESILIENCE (integrity and tampering)",
+  "OWASP MASVS v2.1.0: MASVS-CODE-3 (third-party components)",
+]
+evidence = [
+  "The apk.inventory invocation and its JSON artifact.",
+]
+limitations = [
+  "Signature presence is reported, not verified cryptographically, and certificates are not inspected.",
+  "Native libraries are listed, not disassembled; their behavior is out of reach of these tools.",
+  "Framework hints come from file names and can be wrong.",
+]
+safety = []
+guidance = """
+Package structure: report the DEX count, notable assets (configuration files, certificates, databases,
+scripts) and nested archives. Framework hints (Flutter, React Native, Xamarin, Unity and similar) change
+where the app logic lives and therefore what later code review needs; say so.
+
+Suspicious paths reported by the inventory are leads, not findings. Name them and add a question if
+their content matters.
+
+Signing: report which schemes are present (v1 files, v2+ signing block). An APK with only v1 signing is
+notable for apps that support old devices; an APK with no signature cannot be installed as-is.
+
+Native code: list ABIs and library names. If there are none, record native-code as not_applicable with
+the inventory as evidence. If there are, record covered for the inventory itself and add a question for
+native review; do not speculate about what the libraries do from their names alone.
+"""

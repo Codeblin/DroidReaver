@@ -11,10 +11,11 @@ from __future__ import annotations
 from typing import Any
 
 from droidreaver.assessment.budget import Ledger
+from droidreaver.assessment.depth import AREAS, profile_for
 from droidreaver.assessment.models import SessionStatus, ToolStatus, utc_now
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "1"
+REPORT_FORMAT_VERSION = "2"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
@@ -56,6 +57,37 @@ def _manifest_facts(invocations: list[dict[str, Any]]) -> dict[str, Any] | None:
     return {"invocation_id": last["invocation_id"], **last.get("data", {})}
 
 
+def _skills_used(state: SessionState) -> list[dict[str, Any]]:
+    seen: dict[str, dict[str, Any]] = {}
+    for e in state.events(action="skill.loaded"):
+        key = f"{e.data.get('skill')}@{e.data.get('version')}"
+        seen.setdefault(key, {"id": e.data.get("skill"), "version": e.data.get("version"), "first_loaded": e.ts})
+    return list(seen.values())
+
+
+def _coverage(state: SessionState, depth) -> list[dict[str, Any]]:
+    """Every expected area (recorded or not), then any other recorded area."""
+    current = state.coverage()
+    expected = profile_for(depth).areas
+    out = []
+    for area_id in list(expected) + [a for a in current if a not in expected]:
+        rec = current.get(area_id)
+        row: dict[str, Any] = {
+            "area": area_id,
+            "title": AREAS[area_id].title if area_id in AREAS else area_id,
+            "expected": area_id in expected,
+            "status": rec["status"] if rec else "not_recorded",
+            "note": rec["note"] if rec else "",
+            "evidence": [_resolve_evidence(state, r) for r in rec["evidence"]] if rec else [],
+            "recorded_at": rec["created_at"] if rec else None,
+            "evidence_valid": True,
+        }
+        if rec and rec["evidence"]:
+            row["evidence_valid"] = state.check_evidence(rec["evidence"]) is None
+        out.append(row)
+    return out
+
+
 def build_report(state: SessionState, *, generated_at: str | None = None) -> dict[str, Any]:
     with state.snapshot():
         s = state.session()
@@ -70,6 +102,8 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
             obs_out.append({**o, "evidence": [_resolve_evidence(state, r) for r in o["evidence"]],
                             "evidence_valid": problem is None, "evidence_problem": problem})
         apk = [a.to_dict() for a in state.artifacts(kind="apk")]
+        coverage = _coverage(state, s.depth)
+        skills_used = _skills_used(state)
 
     by_status: dict[str, int] = {}
     tools_used: dict[str, str] = {}
@@ -88,6 +122,23 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
     invalid = [o["id"] for o in obs_out if not o["evidence_valid"]]
     if invalid:
         limitations.append(f"{len(invalid)} observation(s) have evidence that no longer resolves: {', '.join(invalid)}.")
+
+    not_recorded = [c["area"] for c in coverage if c["expected"] and c["status"] == "not_recorded"]
+    if not_recorded:
+        limitations.append(
+            f"{len(not_recorded)} coverage area(s) expected at {s.depth.value} depth have no status: "
+            f"{', '.join(not_recorded)}."
+        )
+    gaps = [c["area"] for c in coverage if c["status"] == "gap"]
+    if gaps:
+        limitations.append(f"Coverage gaps (not examined): {', '.join(gaps)}.")
+    bad_cov = [c["area"] for c in coverage if not c["evidence_valid"]]
+    if bad_cov:
+        limitations.append(f"Coverage evidence no longer resolves for: {', '.join(bad_cov)}.")
+    cov_counts: dict[str, int] = {}
+    for c in coverage:
+        if c["expected"]:
+            cov_counts[c["status"]] = cov_counts.get(c["status"], 0) + 1
 
     open_q = [q for q in questions if q["status"] == "open"]
     return {
@@ -110,7 +161,11 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
             "tool_invocations": len(invocations),
             "tool_invocations_by_status": dict(sorted(by_status.items())),
             "agent_runs": len(runs),
+            "coverage_expected": len(profile_for(s.depth).areas),
+            "coverage_by_status": dict(sorted(cov_counts.items())),
         },
+        "coverage": coverage,
+        "skills_used": skills_used,
         "tools_used": dict(sorted(tools_used.items())),
         "runs": runs,
         "observations": obs_out,
@@ -186,12 +241,35 @@ def render_markdown(report: dict[str, Any]) -> str:
     else:
         w("No tool completed successfully.")
     w("")
+    if report["skills_used"]:
+        w("Skills loaded: " + ", ".join(f"`{k['id']}` v{k['version']}" for k in report["skills_used"]) + ".")
+        w("")
     if report["runs"]:
         w("| Agent run started | Model | Steps | Stopped because |")
         w("|---|---|---|---|")
         for r in report["runs"]:
             w(f"| {r['started_at']} | {_md_escape(r['provider'])}/{_md_escape(r['model'])} | "
               f"{r['steps'] if r['steps'] is not None else '-'} | {_md_escape(r['reason'])} |")
+        w("")
+
+    w("## Coverage")
+    w("")
+    exp = [cv for cv in report["coverage"] if cv["expected"]]
+    w(f"Areas expected at {s['depth']} depth: {c['coverage_expected']}. "
+      + (", ".join(f"{k} {v}" for k, v in c["coverage_by_status"].items()) or "none recorded") + ".")
+    w("")
+    if report["coverage"]:
+        w("| Area | Expected | Status | Note *(model-written)* | Evidence |")
+        w("|---|---|---|---|---|")
+        for cv in report["coverage"]:
+            ev = ", ".join(f"`{e['id']}`" for e in cv["evidence"]) or "-"
+            if not cv["evidence_valid"]:
+                ev += " (DOES NOT RESOLVE)"
+            w(f"| {_md_escape(cv['title'])} (`{cv['area']}`) | {'yes' if cv['expected'] else 'no'} | "
+              f"{cv['status'].replace('_', ' ')} | {_md_escape(cv['note']) or '-'} | {ev} |")
+        w("")
+    if not exp:
+        w("No coverage areas are defined for this depth.")
         w("")
 
     w("## Findings")
