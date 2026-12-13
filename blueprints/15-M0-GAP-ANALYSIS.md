@@ -77,7 +77,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | D3 | Agent installing missing tools | Not allowed in the first version. The environment must be ready (`droidreaver up`) before a session starts; missing tools are reported as unavailable |
 | D4 | First real provider | Z.ai via its OpenAI-compatible API, behind a provider abstraction, with a mock provider for tests |
 | D5 | Branching | Coverage work committed on `test/increase-coverage`; pivot work on `feat/assessment-foundations` |
-| D6 | Model pricing source | Entered by the operator under `[agent.pricing."<model>"]`; no built-in price table. A money limit without pricing is refused |
+| D6 | Model pricing source | Entered by the operator under `[agent.pricing."<model>"]`. A money limit without pricing is refused. Revised 2026-12-13: `agent setup` fills in known Z.ai prices (dated, with source) as suggestions; they are copied into the config, which stays the only source accounting reads |
 | D7 | API key location | Environment only (`DROIDREAVER_ZAI_API_KEY`); a credential-looking key in `[agent]` is rejected |
 | D8 | Manifest parsing (resolves D2) | Stdlib binary-XML reader in `assessment/axml.py`; no apktool/aapt dependency. Resource references stay as IDs until `resources.arsc` support is needed |
 | D10 | Code navigation | The operator's installed JADX (registry tool `jadx`) is run as a subprocess on the session's APK copy; sources are stored as one ZIP artifact and read by bounded list/search/read tools. Never installed by the agent (D3). Tools whose prerequisites are missing are not offered to the agent |
@@ -291,3 +291,23 @@ Gate (mock provider only): follow-up delegation works on fixture data (a second 
 - Tool invocations are recorded with actor `system`; which worker ran a tool is visible from the agent events and transcripts, not from the invocation row.
 - Allocations are a share of what is left, so later workers get less. There is no per-worker money floor; a worker whose allocation is smaller than one call stops immediately as budget-exhausted.
 - `code.decompile` is a single session-wide artifact; a worker reuses the root's decompile through call reuse only when the arguments are identical.
+
+## 13. One-command flow (built with M5, at the maintainer's request)
+
+No new dependencies. The step-by-step `session` commands are unchanged apart from the optional ID.
+
+| Piece | Where |
+|---|---|
+| `droidreaver assess APK --package --authorized-by (--budget-usd \| --max-tokens) [--depth] [--workers] [--max-steps] [-o]`: checks the provider (config, API key, pricing for a money budget) before creating anything, then runs `session init`, `session run` and `session report` with their own confirmations. A run that stops early still gets a report; a refused run leaves the session for `session run` | `droidreaver/assess_cli.py` |
+| `droidreaver agent setup`: writes `[agent]` (provider, model, base URL, prices: suggested for GLM-4.6 / 4.7 / 4.5 / 4.5-Air from docs.z.ai, checked 2026-12-13, or entered by the operator; D6 revised), refuses `http://` base URLs, asks before replacing an existing section, keeps other config, names the key variable with PowerShell and bash commands, never writes a key | `droidreaver/assess_cli.py` |
+| `session show / run / budget / model-check / report / stop` default to the latest session (noted on stderr); `stop` without an ID needs confirmation or `--yes`. `session tool` still needs an ID | `droidreaver/session_cli.py` |
+| `assess` and `agent` reserved so tool aliases cannot shadow them; listed under Assessment in help; README section | `droidreaver/runtime.py`, `droidreaver/help_fmt.py`, `README.md` |
+| Tests (16) | `tests/test_assess_cli.py` |
+
+### Known limitations
+
+- `agent setup` rewrites `droidreaver.toml` through `save_config`, which drops comments in the file (same as `config set`).
+- Not run on Windows yet; the PowerShell key instructions are printed, not tested.
+- Suggested prices are a dated snapshot and go stale; existing configs are never changed by an update.
+- `assess` uses only the default scope options (no devices, lab hosts or exclusions); use `session init` for those.
+
