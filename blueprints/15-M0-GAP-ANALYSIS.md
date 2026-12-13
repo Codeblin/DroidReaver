@@ -235,13 +235,14 @@ No new Python dependencies. JADX is an existing registry tool installed by the o
 | Gateway: large outputs stored from a file path; `available()`; prerequisite check also finds DroidReaver-managed installs | `droidreaver/assessment/gateway.py` |
 | Agent: new tools in the default set; tools with missing prerequisites are not offered and are named in the briefing and run event; skill index limited to the depth's areas; rules for decompiled code as untrusted data | `droidreaver/assessment/agent.py` |
 | Report: limitations for missing tools and decompiled-code caveats; the old "references not resolved" limitation removed | `droidreaver/assessment/report.py` |
-| Tests (26) with a `resources.arsc` builder and a fake JADX | `tests/test_code_and_resources.py`, `tests/arsc_builder.py` |
+| Skills: triage-method 1.1.0 and network-config 2.0.0 updated for the new tools; code-navigation, component-code, data-storage, webviews, crypto and hardcoded-secrets added (1.0.0); code-level-areas removed. A test checks that every tool a skill names is registered | `droidreaver/assessment/skills/*.toml` |
+| Tests (27) with a `resources.arsc` builder and a fake JADX | `tests/test_code_and_resources.py`, `tests/arsc_builder.py` |
 
 Checked against real APKs (public practice apps AndroGoat, InsecureBankv2, UnCrackable L1): `resources.arsc` decoded in all three; AndroGoat's network security config resolved and decoded; JADX 1.5.3 decompiled AndroGoat (1,371 files, 7 s, 3 JADX errors, exit status 1) and list, search and read worked on the result.
 
 ### Known limitations
 
-- Skills do not yet describe the new tools (being written separately); until they land, the agent sees the tools but the skills still treat code-level areas as gaps.
+- Skills were reviewed for accuracy against the tools, not yet exercised by a live model with code tools. The area-less skills (triage-method, code-navigation) are listed at every depth, including Basic, where code tools are rarely needed.
 - No live model run with the code tools yet: token cost of code reading is unmeasured.
 - On Windows, JADX runs through `jadx.bat`; the timeout kills the tree with `taskkill /T`. Not yet run on Windows.
 - `code.search` regexes come from the model; lines are capped at 2,000 characters and the search at 30 s, but Python's `re` has no per-match timeout.

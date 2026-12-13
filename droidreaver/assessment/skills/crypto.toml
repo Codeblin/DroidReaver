@@ -1,0 +1,75 @@
+id = "crypto"
+version = "1.0.0"
+title = "Cryptography, randomness and Android Keystore"
+summary = "Reviewing algorithms, modes, IVs, key sources, random number generation, Keystore use and biometric binding in app code."
+when = "When recording coverage for crypto, or when data-storage shows custom encryption."
+areas = ["crypto"]
+tools = ["code.search", "code.read", "code.list"]
+references = [
+  "OWASP MASVS v2.1.0: MASVS-CRYPTO-1 (strong, current cryptography)",
+  "OWASP MASVS v2.1.0: MASVS-CRYPTO-2 (key management)",
+  "OWASP MASVS v2.1.0: MASVS-AUTH-2 (local authentication, biometric binding)",
+  "OWASP MASTG: Android cryptographic APIs and local authentication tests",
+  "CWE-327: Use of a Broken or Risky Cryptographic Algorithm",
+  "CWE-321: Use of Hard-coded Cryptographic Key",
+  "CWE-329: Generation of Predictable IV with CBC Mode",
+  "CWE-330: Use of Insufficiently Random Values",
+  "CWE-916: Use of Password Hash With Insufficient Computational Effort",
+]
+evidence = [
+  "code.search invocations for the crypto APIs below and code.read invocations showing the transformation string, key source and IV source, with class and method.",
+]
+limitations = [
+  "Purpose matters: MD5 or SHA-1 used for a cache key or checksum is not a security issue. Static review may not show the purpose; say so.",
+  "Crypto in native libraries or third-party SDKs is outside the decompiled app code.",
+  "Whether a Keystore key is hardware-backed is a runtime property.",
+]
+safety = [
+  "Report hardcoded keys redacted: type, length and location, never the value.",
+  "Do not attempt to decrypt app data or derive keys.",
+]
+guidance = """
+Search app code for these APIs, then read each hit to get the algorithm, mode, key and IV source:
+
+Ciphers:
+- Cipher.getInstance: record the transformation string. Note "AES/ECB/...", "AES" alone (provider
+  default is ECB), DES, 3DES/DESede, RC4 and Blowfish. Prefer AES/GCM or ChaCha20-Poly1305;
+  AES/CBC without a MAC gives no integrity.
+- IV / nonce: IvParameterSpec or GCMParameterSpec built from a constant, a zero array or a value derived
+  from the key. A GCM nonce reused with the same key is serious; say if the code shows reuse.
+- RSA: "RSA/ECB/NoPadding" or PKCS1 for encryption where OAEP is expected; key sizes below 2048.
+
+Keys:
+- SecretKeySpec built from a string literal, a byte array constant, a BuildConfig field or a resource:
+  a hardcoded key (CWE-321). Trace one hop to its source.
+- Password-based keys: PBEKeySpec / SecretKeyFactory with iteration count, salt source (constant salt is
+  weak) and algorithm. Low iteration counts are notable; give the number.
+- Android Keystore: KeyGenerator / KeyPairGenerator with "AndroidKeyStore", KeyGenParameterSpec. Note
+  setUserAuthenticationRequired, setUserAuthenticationParameters, setInvalidatedByBiometricEnrollment,
+  setUnlockedDeviceRequired and setIsStrongBoxBacked. Keys stored outside the Keystore (in preferences or
+  files) are a key management observation.
+
+Hashing and MACs:
+- MessageDigest with MD5 or SHA-1: report with the apparent purpose. Password hashing with a plain digest
+  (no salt, no work factor) is notable; bcrypt, scrypt, Argon2 or PBKDF2 with a high count is expected.
+- Mac.getInstance: HmacSHA256 or stronger is expected.
+
+Randomness:
+- java.util.Random or Math.random used for tokens, keys, IVs, nonces or OTPs (CWE-330). SecureRandom
+  with setSeed(constant) before first use makes output predictable on some providers.
+
+Biometrics and local auth:
+- BiometricPrompt.authenticate without a CryptoObject, or a FingerprintManager callback that only
+  sets a flag, means the check is not bound to a key. Report as "authentication result not bound to
+  a cryptographic operation".
+
+Libraries: Tink, Conscrypt, Bouncy Castle, Jetpack Security and SQLCipher are context; report how the
+app configures them, not their internals.
+
+Reporting: one observation per pattern and location, with the transformation or algorithm, the key and
+IV source, and the likely purpose. Never quote key material.
+
+Coverage: covered when the API searches were done and hits in app code were read; not_applicable when
+searches find no crypto use in app code (cite them, and note crypto may live in SDKs); partial when key
+sources could not be traced; gap when code tools are unavailable.
+"""

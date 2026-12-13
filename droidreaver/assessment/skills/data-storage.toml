@@ -1,0 +1,68 @@
+id = "data-storage"
+version = "1.0.0"
+title = "Local data storage and data leakage"
+summary = "Where the app stores data (preferences, databases, files, external storage, cache) and whether sensitive data is protected or leaked through logs, backups or clipboard."
+when = "When recording coverage for data-storage."
+areas = ["data-storage"]
+tools = ["code.search", "code.read", "apk.manifest", "apk.inventory", "artifact.read"]
+references = [
+  "OWASP MASVS v2.1.0: MASVS-STORAGE-1 (securely store sensitive data)",
+  "OWASP MASVS v2.1.0: MASVS-STORAGE-2 (prevent leakage of sensitive data)",
+  "OWASP MASTG: Android data storage tests (shared preferences, databases, external storage, logs, backups)",
+  "CWE-312: Cleartext Storage of Sensitive Information",
+  "CWE-532: Insertion of Sensitive Information into Log File",
+  "CWE-922: Insecure Storage of Sensitive Information",
+  "CWE-200: Exposure of Sensitive Information to an Unauthorized Actor",
+]
+evidence = [
+  "code.search invocations for each storage API, and code.read invocations showing what is written (key names, data types) and where.",
+  "apk.manifest for allowBackup, fullBackupContent and dataExtractionRules; apk.inventory for databases or data files bundled in assets.",
+]
+limitations = [
+  "What actually ends up on disk at runtime, and whether it is sensitive, often depends on runtime values; static review shows intent, not content.",
+  "Encryption done in native code or a library may hide what is stored; say so.",
+]
+safety = [
+  "Do not read data from a device or backup. Describe what a tester should check as a question.",
+  "If code or assets contain real-looking credentials, report them redacted (see hardcoded-secrets).",
+]
+guidance = """
+Work from sinks to data: find each storage API in app code, then read what is written.
+
+Storage APIs to search:
+- SharedPreferences: getSharedPreferences, edit().putString, PreferenceManager. Note key names that
+  suggest tokens, passwords, PINs, session or personal data. EncryptedSharedPreferences or a wrapper
+  that encrypts with a Keystore key is the protected form; note which is used.
+- Databases: SQLiteDatabase, SQLiteOpenHelper, Room (@Database, @Entity), Realm. Note table or entity
+  names holding sensitive data, and whether SQLCipher or similar is used.
+- Files: openFileOutput, FileOutputStream, getFilesDir, getCacheDir, File(...) writes.
+- External or shared storage: getExternalStorageDirectory, getExternalFilesDir,
+  Environment.getExternalStoragePublicDirectory, MediaStore. Data here is readable by other apps on
+  older Android versions or by the user; flag sensitive writes.
+- World-readable modes: MODE_WORLD_READABLE / MODE_WORLD_WRITEABLE (deprecated, throw on API 24+;
+  presence in code is still notable).
+- DataStore (androidx.datastore) and Jetpack Security (androidx.security.crypto).
+
+Leakage paths:
+- Logging: Log.d/v/i/w/e, println, Timber. Report log calls that include tokens, credentials, personal
+  data or full request/response bodies. Check whether they sit behind BuildConfig.DEBUG; R8 can strip
+  Log calls only if configured, so do not assume it.
+- Clipboard: ClipboardManager.setPrimaryClip with sensitive values.
+- Screenshots and recents: FLAG_SECURE on screens showing sensitive data (absence is context, not an issue
+  for every screen).
+- Keyboard caching: inputType on password fields (textPassword / textNoSuggestions); only read layout XML
+  if code points to it.
+- Backups: from apk.manifest, allowBackup and any fullBackupContent or dataExtractionRules resource
+  (resolved to its res/xml file name). The current tools do not decode those rule files; if rules exist,
+  add a question asking whether sensitive files and preferences are excluded.
+- Bundled data: databases, JSON or config files in assets found by apk.inventory. Read only if they may
+  hold credentials or personal data.
+
+Reporting: name the API, the file or preference name, the key or field, and whether it is encrypted.
+Phrase as "the app stores X in Y without visible encryption", with context (debug-only, cleared on
+logout, non-sensitive). Do not claim exposure without saying who could read it and on which Android
+versions.
+
+Coverage: covered when the storage APIs above were searched in app code and the relevant writes read;
+partial when obfuscation or a hybrid framework hides storage logic; gap when code tools are unavailable.
+"""

@@ -1,0 +1,63 @@
+id = "webviews"
+version = "1.0.0"
+title = "WebView configuration, JavaScript bridges and loaded content"
+summary = "Reviewing WebView settings, JavaScript interfaces, file and content access, URL sources and SSL error handling."
+when = "When recording coverage for webviews, or when code search shows WebView use or the app is Cordova, Capacitor or another WebView-based framework."
+areas = ["webviews"]
+tools = ["code.search", "code.read", "apk.inventory", "apk.manifest", "artifact.read"]
+references = [
+  "OWASP MASVS v2.1.0: MASVS-PLATFORM-2 (secure use of WebViews)",
+  "OWASP MASTG: Android WebView tests (JavaScript, local file access, JavaScript bridges, URL loading)",
+  "CWE-749: Exposed Dangerous Method or Function (JavaScript interfaces)",
+  "CWE-79: Cross-site Scripting (content loaded into a WebView)",
+  "CWE-295: Improper Certificate Validation (onReceivedSslError)",
+  "CWE-939: Improper Authorization in Handler for Custom URL Scheme",
+]
+evidence = [
+  "code.search invocations for WebView APIs and code.read invocations for each WebView setup and its WebViewClient, citing class and method.",
+  "apk.inventory for bundled HTML/JS assets and framework hints (Cordova, Capacitor, Ionic).",
+]
+limitations = [
+  "The remote pages a WebView loads, and their content security, cannot be inspected without network access.",
+  "Bridges added by third-party SDKs may be configured outside app code; name the SDK when that is the case.",
+]
+safety = [
+  "Do not write JavaScript payloads or test pages. Describe the exposed surface and what a tester should check.",
+  "Do not load any URL found in the app.",
+]
+guidance = """
+Find WebViews: search for "WebView", "loadUrl", "loadData", "evaluateJavascript" and "WebSettings" in app
+code. If none are found and inventory shows no WebView framework, record not_applicable citing the
+searches; note that obfuscation does not rename these framework calls.
+
+For each WebView setup, read and report:
+- JavaScript: setJavaScriptEnabled(true). Common and not an issue alone; it matters combined with the
+  items below.
+- Bridges: addJavascriptInterface(object, name). Read the bridged class and list methods annotated
+  @JavascriptInterface and what they do (token access, file access, starting intents, payments). A
+  bridge exposed to pages from untrusted or arbitrary origins is the main concern. On targetSdk below 17
+  every public method is reachable; note the target SDK.
+- File and content access: setAllowFileAccess, setAllowFileAccessFromFileURLs,
+  setAllowUniversalAccessFromFileURLs, setAllowContentAccess. Defaults changed across API levels
+  (file access default false from API 30); say whether the value is explicit or a default.
+- Mixed content: setMixedContentMode(MIXED_CONTENT_ALWAYS_ALLOW).
+- Debugging: WebView.setWebContentsDebuggingEnabled(true) outside a debug check.
+- SSL: WebViewClient.onReceivedSslError calling handler.proceed() without validation accepts invalid
+  certificates.
+- Navigation: shouldOverrideUrlLoading and shouldInterceptRequest. Note whether they restrict hosts or
+  schemes, and how they handle intent:// and custom schemes (Intent.parseUri then startActivity).
+
+URL sources: trace where loadUrl gets its URL. A URL from an intent extra, deep link parameter or
+other untrusted input, loaded without an allowlist of hosts, is the key pattern; link it to the
+component-code observation. Note loading of file:// assets and how host checks are written (startsWith
+or contains checks on a URL string are weak; parsed host equality is stronger).
+
+Hybrid apps: for Cordova/Capacitor, read config.xml or capacitor.config.json from assets if present (allow-
+navigation, allow-intent, server.url) and list the native plugins the bridge exposes.
+
+Reporting: one observation per WebView configuration pattern, naming the class, the settings, the bridge
+methods and the URL source. State what limits the exposure (fixed first-party URL, host allowlist).
+
+Coverage: covered when every WebView setup in app code was read; partial when some are in obfuscated or
+SDK code; gap when code tools are unavailable.
+"""

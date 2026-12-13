@@ -1,0 +1,66 @@
+id = "component-code"
+version = "1.0.0"
+title = "Code behind exported components and deep links"
+summary = "How exported activities, services, receivers and providers handle intents, extras, URIs and caller identity, and where untrusted input flows."
+when = "When recording coverage for component-code, after apk.manifest has listed the exported components."
+areas = ["component-code"]
+tools = ["apk.manifest", "artifact.read", "code.search", "code.read", "code.list"]
+references = [
+  "OWASP MASVS v2.1.0: MASVS-PLATFORM-1 (secure use of IPC)",
+  "OWASP MASVS v2.1.0: MASVS-CODE-4 (validate and sanitize untrusted input)",
+  "OWASP MASTG: Android platform APIs tests (exported components, deep links, content providers, pending intents)",
+  "CWE-926: Improper Export of Android Application Components",
+  "CWE-927: Use of Implicit Intent for Sensitive Communication",
+  "CWE-89: SQL Injection (content provider queries)",
+  "CWE-22: Path Traversal (file-serving providers)",
+  "CWE-940: Improper Verification of Source of a Communication Channel",
+]
+evidence = [
+  "The apk.manifest invocation naming each exported component, its intent filters and any permission.",
+  "code.read invocations for each component class reviewed, citing the entry method and the sink the input reaches.",
+]
+limitations = [
+  "Whether a flow is reachable at runtime, and what the server does with forwarded data, cannot be confirmed statically.",
+  "Checks enforced in another class, a base class or native code may be missed; say which class you stopped at.",
+]
+safety = [
+  "Do not send intents, call providers or run adb. Describe what a tester should check instead, as a question.",
+  "Do not write exploit apps, adb commands or payloads; describe the input path and the concern.",
+]
+guidance = """
+Scope: start from the manifest. Review exported components without a signature-level permission first,
+then deep-link activities (VIEW + BROWSABLE filters), then providers. Read the class named in the
+manifest; follow input one or two hops.
+
+Entry points to read:
+- Activity: onCreate, onNewIntent, and wherever getIntent() is used.
+- Service: onStartCommand, onBind / the Binder or Messenger handler, AIDL stubs.
+- Receiver: onReceive. Also search registerReceiver for dynamic receivers and note RECEIVER_EXPORTED or
+  missing flags on targetSdk 34+.
+- Provider: query, insert, update, delete, openFile, call.
+
+What to look for:
+- Intent extras and data used without validation in a sensitive sink: startActivity with a nested
+  Intent from extras (intent redirection), loading a URL into a WebView, file paths, SQL, reflection or
+  class loading, sending data out, or changing auth state.
+- Deep links: which parameters are read from getData(), whether host/scheme are checked, and whether a
+  link can trigger an authenticated action without confirmation. Note android:autoVerify on http(s)
+  links; unverified links can be claimed by other apps.
+- Providers: SQL built by string concatenation from selection or projection (prefer selectionArgs);
+  openFile using getLastPathSegment or a URI path without canonicalization; grantUriPermissions combined
+  with FLAG_GRANT_*_URI_PERMISSION on intents returned via setResult.
+- Caller identity: checkCallingPermission, Binder.getCallingUid, getCallingActivity, or signature checks.
+  Note when an exported component performs a sensitive action without any.
+- PendingIntent: mutable (FLAG_MUTABLE or no immutability flag below API 31) with an implicit base
+  intent can be modified by the receiver.
+- Implicit intents and sendBroadcast without a permission that carry sensitive data.
+- setResult returning data to an unknown caller.
+
+Reporting: one observation per component and pattern, naming the component, the input (extra key, URI
+parameter), the sink, and what would make it benign (validation elsewhere, a permission, dead code).
+Phrase it as "input from X reaches Y without a visible check", never as a confirmed vulnerability.
+
+Coverage: covered when every exported, unprotected component was read; partial when some were not (list
+them); not_applicable when the manifest shows no exported components beyond the launcher with no
+handled data (cite apk.manifest); gap when code tools are unavailable.
+"""

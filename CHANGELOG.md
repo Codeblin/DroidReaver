@@ -11,6 +11,7 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 - A versioned skill library loaded on demand by the agent (`droidreaver session skills`), and coverage records shown in `session show` and in the report (report format 2).
 - `resources.arsc` decoding: `apk.manifest` resolves resource references, and the new `apk.network_config` tool decodes the network security config.
 - Code navigation through the installed JADX: `code.decompile`, `code.list`, `code.search` and `code.read`. Tools whose prerequisites are not installed are not offered to the agent.
+- Skills for code-level review (code navigation, exported component code, data storage, WebViews, cryptography, hardcoded secrets) and updated triage and network-config skills.
 
 ## [0.2.1] - 2026-10-30
 

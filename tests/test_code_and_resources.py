@@ -327,3 +327,11 @@ def test_agent_offers_code_tools_when_installed(state, fake_jadx) -> None:
     SupervisedAgent(state, model, gateway=_gw(state, installed=True)).run()
     assert {"code_decompile", "code_search", "code_read", "code_list"} <= {t.name for t in provider.requests[0].tools}
     assert any(r["tool"] == "code.decompile" and r["status"] == "ok" for r in state.invocations())
+
+
+def test_builtin_skills_name_only_registered_tools() -> None:
+    from droidreaver.assessment.gateway import get_spec
+    from droidreaver.assessment.skills import builtin_library
+
+    for sk in builtin_library().list():
+        assert all(get_spec(t) is not None for t in sk.tools), (sk.id, sk.tools)
