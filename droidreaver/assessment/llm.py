@@ -76,10 +76,14 @@ class AccountedModel:
         self.ledger = Ledger(state)
         self._session_id = state.session().id
 
-    def for_actor(self, actor: str) -> AccountedModel:
-        """Same provider, pricing and retry policy, accounted under another actor (a worker ID)."""
+    def for_actor(self, actor: str, state: SessionState | None = None) -> AccountedModel:
+        """Same provider, pricing and retry policy, accounted under another actor (a worker ID).
+
+        ``state`` is the worker's own connection to the session when it runs in another thread.
+        The provider object is shared, so it must be safe to call from several threads.
+        """
         return AccountedModel(
-            self.state, self.provider, pricing=self.pricing, actor=actor, max_retries=self.max_retries,
+            state or self.state, self.provider, pricing=self.pricing, actor=actor, max_retries=self.max_retries,
             backoff_s=self.backoff_s, sleep=self._sleep, record_transcripts=self.record_transcripts,
         )
 

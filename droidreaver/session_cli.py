@@ -561,9 +561,12 @@ def _agent_tools(state) -> list[str]:
 @click.option("--max-steps", type=click.IntRange(1, 200), default=25, show_default=True,
               help="Maximum model calls in this run")
 @click.option("--workers", "max_workers", type=click.IntRange(0, 8), default=0, show_default=True,
-              help="Workers the agent may delegate tasks to in this run (run one at a time); 0 disables delegation")
+              help="Workers the agent may delegate tasks to in this run; 0 disables delegation")
+@click.option("--parallel", "max_parallel", type=click.IntRange(1, 4), default=1, show_default=True,
+              help="Workers that may run at the same time (with --workers); 1 runs them one after another")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Start without the confirmation prompt")
-def session_run(session_id: str | None, max_steps: int, max_workers: int, assume_yes: bool) -> None:
+def session_run(session_id: str | None, max_steps: int, max_workers: int, assume_yes: bool,
+                max_parallel: int) -> None:
     """Run the supervised analysis agent on a session (read-only static tools).
 
     Tool results about the APK, redacted for secrets, are sent to the configured
@@ -572,6 +575,8 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
 
     With --workers, the agent may hand bounded tasks to workers. Each worker gets
     a share of the remaining budget, the same read-only tools and no delegation.
+    With --parallel N, up to N workers run at the same time. `session pause` or
+    `session stop` from another terminal, or Ctrl+C, also stops running workers.
     """
     import signal
 
@@ -606,8 +611,10 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                 + (f"  [dim]{settings.base_url}[/]" if settings.base_url else ""),
                 f"[bold]Budget[/]    {_limits_text(limits)}",
                 f"[bold]Steps[/]     at most {max_steps} model calls"
-                + (f" by the agent, plus up to {max_workers} worker(s), one at a time, each within its own "
-                   f"step limit and budget share" if max_workers else ""),
+                + (f" by the agent, plus up to {max_workers} worker(s), "
+                   + ("one at a time" if min(max_parallel, max_workers) <= 1
+                      else f"up to {min(max_parallel, max_workers)} at a time")
+                   + ", each within its own step limit and budget share" if max_workers else ""),
                 f"[bold]Depth[/]     {state.session().depth.value} "
                 f"({len(profile_for(state.session().depth).areas)} coverage areas expected)",
                 "[bold]Sent[/]      tool results about this APK (manifest, resources, inventory, decompiled code "
@@ -638,8 +645,8 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
         signal.signal(signal.SIGINT, on_interrupt)
         try:
             model = AccountedModel(state, provider, pricing=settings.pricing)
-            agent = SupervisedAgent(state, model, limits=AgentLimits(max_steps=max_steps, max_workers=max_workers),
-                                    cancel=cancel)
+            agent = SupervisedAgent(state, model, cancel=cancel, limits=AgentLimits(
+                max_steps=max_steps, max_workers=max_workers, max_parallel_workers=max_parallel))
             with console.status("[cyan]Agent working…[/]"):
                 result = agent.run()
         except RunnerBusy as e:
@@ -662,6 +669,34 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
         console.print(f"Resume with [cyan]droidreaver session run {session_id}[/] or end it with "
                       f"[cyan]droidreaver session stop {session_id}[/].")
     console.print(f"Report: [cyan]droidreaver session report {session_id}[/]")
+
+
+@session_group.command("pause")
+@click.argument("session_id", required=False)
+@click.option("--reason", default="paused by operator", help="Recorded in the event log")
+def session_pause(session_id: str | None, reason: str) -> None:
+    """Pause a running session from another terminal; resume it with `session run`.
+
+    The agent and its workers stop at their next step (a model call or tool run
+    already in progress finishes first). Recorded work is kept.
+    """
+    from droidreaver.assessment.models import SessionStatus
+    from droidreaver.assessment.store import TransitionError
+
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        status = state.session().status
+        if status is not SessionStatus.RUNNING:
+            console.print(f"[red]Only a running session can be paused; {session_id} is {status.value}.[/]")
+            sys.exit(1)
+        try:
+            state.set_status(SessionStatus.PAUSED, reason=reason)
+        except TransitionError as e:  # changed by the runner meanwhile
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(1)
+        console.print(f"Session {session_id} is now [bold]paused[/]. Resume with "
+                      f"[cyan]droidreaver session run {session_id}[/].")
 
 
 @session_group.command("stop")
