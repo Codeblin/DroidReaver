@@ -12,12 +12,17 @@ look like instructions; the agent's rules treat it as data.
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
+import sys
 import time
 import zipfile
+from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import Any
 
+from droidreaver.assessment.adapters import _codescan
 from droidreaver.assessment.adapters._apkzip import require_apk
 from droidreaver.assessment.gateway import (
     OutputFile,
@@ -38,8 +43,10 @@ MAX_SOURCE_FILES = 200_000
 MAX_SOURCES_BYTES = 768 * 1024 * 1024
 RESULT_CHARS = 7000
 MAX_LINE_SCAN = 2000  # characters of a line considered by search
-SEARCH_TIME_S = 30.0
+SEARCH_TIME_S = 30.0  # soft limit, checked between lines
+SEARCH_KILL_GRACE_S = 5.0  # a regex search still running this long after the soft limit is killed
 PATTERN_MAX = 200
+REPEAT_SMALL = 16  # quantifier bound up to which nesting is allowed, e.g. (\d{1,3}\.){3}
 
 _ERRORS_RE = re.compile(r"finished with errors,? count:? *(\d+)", re.IGNORECASE)
 
@@ -182,6 +189,209 @@ def _list(ctx: ToolContext, params: dict) -> ToolOutcome:
     )
 
 
+# -- regex guard ------------------------------------------------------------------------
+#
+# Python's ``re`` backtracks and has no per-match timeout, and code.search
+# patterns come from the model (and so, indirectly, from target content). Two
+# layers keep a bad pattern from hanging a run:
+#
+# 1. ``check_regex`` rejects, before compiling, the shapes that backtrack
+#    exponentially or heavily, with a message the model can act on:
+#    backreferences and conditionals, nested quantifiers such as (a+)+,
+#    repeated alternations whose branches can start with the same character
+#    such as (a|ab)*, and adjacent open-ended (or long, over REPEAT_SMALL)
+#    quantifiers over overlapping characters such as \w+\w*.
+# 2. Regex searches run in a child process with a hard deadline, because no
+#    static check catches every slow pattern (.*foo.*bar is legal and can still
+#    take seconds on one adversarial line). Literal searches stay in process.
+
+try:  # Python 3.11+
+    from re import _constants as _sre_c  # type: ignore[attr-defined]
+    from re import _parser as _sre_p  # type: ignore[attr-defined]
+except ImportError:  # Python 3.10
+    import sre_constants as _sre_c  # type: ignore[no-redef]
+    import sre_parse as _sre_p  # type: ignore[no-redef]
+
+_UNBOUNDED = _sre_c.MAXREPEAT
+_REPEATS = {"MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"}
+_ZERO_WIDTH = {"AT", "ASSERT", "ASSERT_NOT"}
+# Characters used to decide whether two single-character matchers overlap.
+_PROBES = [chr(c) for c in range(128)] + list(" éßЖ٣ 　１")
+_CATEGORIES: dict[str, Callable[[str], bool]] = {
+    "CATEGORY_DIGIT": str.isdecimal,
+    "CATEGORY_NOT_DIGIT": lambda c: not c.isdecimal(),
+    "CATEGORY_SPACE": str.isspace,
+    "CATEGORY_NOT_SPACE": lambda c: not c.isspace(),
+    "CATEGORY_WORD": lambda c: c.isalnum() or c == "_",
+    "CATEGORY_NOT_WORD": lambda c: not (c.isalnum() or c == "_"),
+}
+
+_Pred = Callable[[str], bool]
+
+
+class UnsafeRegex(ValueError):
+    """The pattern has a shape that can backtrack for a very long time."""
+
+
+def _name(x: Any) -> str:
+    return getattr(x, "name", None) or str(x)
+
+
+def _any_char(_c: str) -> bool:
+    return True
+
+
+def _set_pred(items: Iterable[tuple[Any, Any]]) -> _Pred:
+    tests: list[_Pred] = []
+    negate = False
+    for op, av in items:
+        name = _name(op)
+        if name == "NEGATE":
+            negate = True
+        elif name == "LITERAL":
+            tests.append(lambda c, ch=chr(av): c == ch)
+        elif name == "RANGE":
+            tests.append(lambda c, lo=av[0], hi=av[1]: lo <= ord(c) <= hi)
+        elif name == "CATEGORY":
+            tests.append(_CATEGORIES.get(_name(av), _any_char))
+        else:
+            return _any_char  # unknown member: assume it can match anything
+    if negate:
+        return lambda c: not any(t(c) for t in tests)
+    return lambda c: any(t(c) for t in tests)
+
+
+def _char_pred(seq: Any) -> _Pred | None:
+    """Predicate for a sub-pattern that matches exactly one character, else None."""
+    items = list(seq)
+    if len(items) != 1:
+        return None
+    op, av = items[0]
+    name = _name(op)
+    if name == "LITERAL":
+        return lambda c, ch=chr(av): c == ch
+    if name == "NOT_LITERAL":
+        return lambda c, ch=chr(av): c != ch
+    if name == "ANY":
+        return _any_char
+    if name == "IN":
+        return _set_pred(av)
+    if name == "SUBPATTERN":
+        return _char_pred(av[3])
+    return None
+
+
+def _overlap(a: _Pred, b: _Pred, ignore_case: bool) -> bool:
+    for c in _PROBES:
+        variants = {c, c.lower(), c.upper()} if ignore_case else {c}
+        if any(a(v) for v in variants) and any(b(v) for v in variants):
+            return True
+    return False
+
+
+def _first_char(seq: Any) -> _Pred | None:
+    """Predicate for the first character a branch must consume, if it surely consumes one."""
+    for op, av in seq:
+        name = _name(op)
+        if name in _ZERO_WIDTH:
+            continue
+        if name in ("LITERAL", "NOT_LITERAL", "ANY", "IN"):
+            return _char_pred([(op, av)])
+        if name == "SUBPATTERN":
+            return _first_char(av[3])
+        if name in _REPEATS and av[0] >= 1:
+            return _first_char(av[2])
+        return None
+    return None
+
+
+def _big(n: int) -> bool:
+    return n == _UNBOUNDED or n > REPEAT_SMALL
+
+
+def _walk(seq: Any, ignore_case: bool, outer_max: int | None) -> None:
+    open_runs: list[_Pred] = []  # long single-character runs not yet closed by a mandatory item
+    for op, av in seq:
+        name = _name(op)
+        if name in ("GROUPREF", "GROUPREF_EXISTS"):
+            raise UnsafeRegex("backreferences and conditional groups are not supported")
+        if name in _REPEATS:
+            lo, hi, body = av
+            if outer_max is not None and hi > 1 and (_big(hi) or _big(outer_max)):
+                raise UnsafeRegex("nested quantifiers such as (a+)+ or (\\w+\\s?)* are not supported; "
+                                  "use one character class instead, e.g. [\\w\\s]+")
+            if _big(hi):
+                pred = _char_pred(body) or _any_char
+                if any(_overlap(pred, prev, ignore_case) for prev in open_runs):
+                    raise UnsafeRegex("adjacent open-ended or long quantifiers over overlapping characters, such "
+                                      "as \\w+\\w* or .*.*, are not supported; merge them into one")
+                open_runs.append(pred)
+            elif lo > 0:
+                open_runs.clear()
+            _walk(body, ignore_case, hi if hi > 1 else outer_max)
+            continue
+        if name == "BRANCH":
+            branches = av[1]
+            if outer_max is not None:
+                firsts = [_first_char(b) for b in branches]
+                if any(f is None for f in firsts) or any(
+                    _overlap(a, b, ignore_case) for i, a in enumerate(firsts) for b in firsts[i + 1:]  # type: ignore[arg-type]
+                ):
+                    raise UnsafeRegex("repeated alternatives that can start with the same character, such as "
+                                      "(a|ab)*, are not supported; make each alternative start differently")
+            for b in branches:
+                _walk(b, ignore_case, outer_max)
+            open_runs.clear()
+        elif name == "SUBPATTERN":
+            _walk(av[3], ignore_case, outer_max)
+            open_runs.clear()
+        elif name in ("ASSERT", "ASSERT_NOT"):
+            _walk(av[1], ignore_case, outer_max)
+        elif name == "ATOMIC_GROUP":
+            _walk(av, ignore_case, outer_max)
+            open_runs.clear()
+        elif name != "AT":
+            open_runs.clear()  # a mandatory character ends the run of adjacent quantifiers
+
+
+def check_regex(pattern: str, flags: int = 0) -> None:
+    """Raise ``UnsafeRegex``, ``re.error`` or ``OverflowError`` for a pattern code.search will not run."""
+    if len(pattern) > PATTERN_MAX:
+        raise UnsafeRegex(f"pattern longer than {PATTERN_MAX} characters")
+    parsed = _sre_p.parse(pattern, flags)
+    _walk(parsed, bool(parsed.state.flags & re.IGNORECASE), None)  # includes inline (?i)
+
+
+# -- code.search -------------------------------------------------------------------------
+
+
+def _scan_in_child(zip_path: Path, pattern: str, flags: int, prefix: str, max_results: int) -> dict[str, Any]:
+    job = {
+        "zip": str(zip_path), "pattern": pattern, "flags": flags, "prefix": prefix, "max_results": max_results,
+        "result_chars": RESULT_CHARS, "max_line_scan": MAX_LINE_SCAN, "soft_s": SEARCH_TIME_S,
+    }
+    proc = run_argv([sys.executable, "-I", _codescan.__file__, json.dumps(job)],
+                    timeout_s=SEARCH_TIME_S + SEARCH_KILL_GRACE_S, max_output_chars=8 * RESULT_CHARS + 8000)
+    hits: list[str] = []
+    done: dict[str, Any] | None = None
+    for line in proc.stdout.splitlines():
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if "hit" in msg:
+            hits.append(str(msg["hit"]))
+        elif "done" in msg:
+            done = msg["done"]
+    if done is not None:
+        return {**done, "results": hits}
+    if proc.timed_out:
+        return {"results": hits, "matches": len(hits), "files": len({h.split(":", 1)[0] for h in hits}),
+                "stopped": True, "killed": True}
+    tail = " | ".join(proc.stderr.strip().splitlines()[-2:])[:300]
+    raise ToolFailure(f"regex search failed (exit {proc.returncode}): {tail}")
+
+
 def _search(ctx: ToolContext, params: dict) -> ToolOutcome:
     pattern = params["pattern"]
     if len(pattern) > PATTERN_MAX:
@@ -190,46 +400,44 @@ def _search(ctx: ToolContext, params: dict) -> ToolOutcome:
     if not 1 <= max_results <= 200:
         raise ToolFailure("max_results must be 1..200", ErrorCategory.INVALID_PARAMS)
     flags = re.IGNORECASE if params.get("ignore_case", True) else 0
+    use_regex = bool(params.get("regex", False))
     try:
-        rx = re.compile(pattern if params.get("regex", False) else re.escape(pattern), flags)
-    except re.error as e:
+        if use_regex:
+            check_regex(pattern, flags)
+        rx = re.compile(pattern if use_regex else re.escape(pattern), flags)
+    except UnsafeRegex as e:
+        raise ToolFailure(f"regular expression rejected: {e}", ErrorCategory.INVALID_PARAMS) from None
+    except (re.error, OverflowError) as e:  # OverflowError: a{99999999999}
         raise ToolFailure(f"invalid regular expression: {e}", ErrorCategory.INVALID_PARAMS) from None
     prefix = _norm_prefix(params.get("prefix", ""))
     ref, zf = _open_sources(ctx)
-    hits: list[str] = []
-    total = 0
-    files_with_hits = 0
-    used = 0
-    stopped = ""
-    deadline = time.monotonic() + SEARCH_TIME_S
-    with zf:
-        for name in zf.namelist():
-            if not name.startswith(prefix) or not name.endswith(".java"):
-                continue
-            if time.monotonic() > deadline:
-                stopped = f"search stopped after {SEARCH_TIME_S:.0f}s; narrow it with prefix"
-                break
-            text = zf.read(name).decode("utf-8", errors="replace")
-            found = False
-            for i, line in enumerate(text.splitlines(), 1):
-                if rx.search(line[:MAX_LINE_SCAN]):
-                    total += 1
-                    found = True
-                    if len(hits) < max_results:
-                        hit = f"{name}:{i}: {line.strip()[:200]}"
-                        if used + len(hit) <= RESULT_CHARS:
-                            hits.append(hit)
-                            used += len(hit) + 4
-            files_with_hits += found
+    zf.close()  # opened to validate the artifact; the scanner reopens it
+    zip_path = ctx.state.artifact_path(ref)
+    if use_regex:
+        res = _scan_in_child(zip_path, pattern, flags, prefix, max_results)
+    else:
+        res = _codescan.scan(str(zip_path), rx, prefix=prefix, max_results=max_results, result_chars=RESULT_CHARS,
+                             max_line_scan=MAX_LINE_SCAN, deadline=time.monotonic() + SEARCH_TIME_S)
+    hits, total, files_with_hits = res["results"], res["matches"], res["files"]
+    warnings = []
+    if res.get("killed"):
+        warnings.append(f"regex search killed after {SEARCH_TIME_S + SEARCH_KILL_GRACE_S:.0f}s (the pattern "
+                        "backtracks heavily); match counts are incomplete. Simplify the pattern or use a literal "
+                        "search")
+    elif res["stopped"]:
+        warnings.append(f"search stopped after {SEARCH_TIME_S:.0f}s; narrow it with prefix")
     data: dict[str, Any] = {"pattern": pattern, "prefix": prefix, "matches": total, "files": files_with_hits,
                             "results": hits}
     if total > len(hits):
         data["more"] = f"{total - len(hits)} more match(es) not shown; narrow the pattern or prefix"
+    if res["stopped"]:
+        data["incomplete"] = True
     return ToolOutcome(
         summary=f"{total} match(es) in {files_with_hits} file(s) for {pattern!r}"
-        + (f" under {prefix}" if prefix else "") + f" in {ref.id}.",
+        + (f" under {prefix}" if prefix else "") + f" in {ref.id}"
+        + (" (incomplete, search stopped early)." if res["stopped"] else "."),
         data=data,
-        warnings=[stopped] if stopped else [],
+        warnings=warnings,
     )
 
 
