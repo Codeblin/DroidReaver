@@ -76,6 +76,13 @@ class AccountedModel:
         self.ledger = Ledger(state)
         self._session_id = state.session().id
 
+    def for_actor(self, actor: str) -> AccountedModel:
+        """Same provider, pricing and retry policy, accounted under another actor (a worker ID)."""
+        return AccountedModel(
+            self.state, self.provider, pricing=self.pricing, actor=actor, max_retries=self.max_retries,
+            backoff_s=self.backoff_s, sleep=self._sleep, record_transcripts=self.record_transcripts,
+        )
+
     def _event(self, action: str, result: str, correlation: str, **data: object) -> None:
         self.state.add_event(
             Event(

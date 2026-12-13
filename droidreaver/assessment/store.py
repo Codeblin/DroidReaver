@@ -28,6 +28,7 @@ from typing import Any, Iterator
 from droidreaver.assessment.depth import AREAS, EVIDENCE_REQUIRED, CoverageStatus
 from droidreaver.assessment.models import (
     STATUS_TRANSITIONS,
+    WORKER_ACTIVE,
     ArtifactRef,
     Depth,
     Event,
@@ -37,6 +38,7 @@ from droidreaver.assessment.models import (
     SessionStatus,
     ToolResult,
     ToolStatus,
+    WorkerStatus,
     new_id,
     utc_now,
 )
@@ -46,7 +48,7 @@ SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
 ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
 DB_NAME = "state.db"
 ARTIFACTS_DIR = "artifacts"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 OBSERVATION_ID_RE = re.compile(r"^o-\d{8}T\d{6}-[0-9a-f]{6}$")
 INVOCATION_ID_RE = re.compile(r"^i-\d{8}T\d{6}-[0-9a-f]{6}$")
 MAX_EVIDENCE_REFS = 20
@@ -169,6 +171,27 @@ CREATE TRIGGER IF NOT EXISTS coverage_no_update BEFORE UPDATE ON coverage
 BEGIN SELECT RAISE(ABORT, 'coverage records are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS coverage_no_delete BEFORE DELETE ON coverage
 BEGIN SELECT RAISE(ABORT, 'coverage records are append-only'); END;
+CREATE TABLE IF NOT EXISTS workers (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    objective TEXT NOT NULL,
+    areas_json TEXT NOT NULL,
+    skills_json TEXT NOT NULL,
+    context_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    max_steps INTEGER NOT NULL,
+    alloc_cost_micros INTEGER,
+    alloc_tokens INTEGER,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    ended_at TEXT,
+    steps INTEGER NOT NULL DEFAULT 0,
+    stop_reason TEXT,
+    summary TEXT,
+    result_json TEXT
+);
+CREATE TRIGGER IF NOT EXISTS workers_no_delete BEFORE DELETE ON workers
+BEGIN SELECT RAISE(ABORT, 'worker records are kept'); END;
 """
 
 
@@ -692,6 +715,74 @@ class SessionState:
     def coverage(self) -> dict[str, dict[str, Any]]:
         """Current coverage: the latest record per area."""
         return {r["area"]: r for r in self.coverage_history()}
+
+    # -- delegated workers (M5) ---------------------------------------------------
+    # Workers are created by ``Ledger.create_worker`` so that the allocation check
+    # and the insert happen in one transaction.
+
+    @staticmethod
+    def _worker_from_row(r: sqlite3.Row) -> dict[str, Any]:
+        out = dict(r)
+        for key in ("areas", "skills", "context"):
+            out[key] = json.loads(out.pop(f"{key}_json"))
+        out["result"] = json.loads(out.pop("result_json") or "{}")
+        return out
+
+    def worker(self, worker_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM workers WHERE id = ?", (worker_id,)).fetchone()
+        return self._worker_from_row(row) if row else None
+
+    def workers(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM workers ORDER BY created_at, rowid")
+        return [self._worker_from_row(r) for r in rows]
+
+    def start_worker(self, worker_id: str, *, actor: str) -> None:
+        with self._tx() as c:
+            cur = c.execute(
+                "UPDATE workers SET status = ?, started_at = ? WHERE id = ? AND status = ?",
+                (WorkerStatus.RUNNING.value, utc_now(), worker_id, WorkerStatus.QUEUED.value),
+            )
+            if cur.rowcount != 1:
+                raise StoreError(f"worker {worker_id} is not queued")
+            row = c.execute("SELECT session_id FROM workers WHERE id = ?", (worker_id,)).fetchone()
+            self._append_event(c, Event(session_id=row["session_id"], actor=actor, action="worker.started",
+                                        result="running", correlation_id=worker_id, data={}))
+
+    def end_worker(
+        self,
+        worker_id: str,
+        *,
+        actor: str,
+        status: WorkerStatus,
+        stop_reason: str,
+        steps: int,
+        summary: str,
+        result: dict[str, Any],
+    ) -> None:
+        """Close an active worker. Its observations and coverage are already durable."""
+        if status in WORKER_ACTIVE:
+            raise StoreError(f"{status.value} is not an end state")
+        with self._tx() as c:
+            cur = c.execute(
+                "UPDATE workers SET status = ?, ended_at = ?, steps = ?, stop_reason = ?, summary = ?,"
+                " result_json = ? WHERE id = ? AND status IN (?, ?)",
+                (status.value, utc_now(), steps, stop_reason, summary, json.dumps(result, default=str),
+                 worker_id, WorkerStatus.QUEUED.value, WorkerStatus.RUNNING.value),
+            )
+            if cur.rowcount != 1:
+                raise StoreError(f"worker {worker_id} is not active")
+            row = c.execute("SELECT session_id FROM workers WHERE id = ?", (worker_id,)).fetchone()
+            self._append_event(c, Event(session_id=row["session_id"], actor=actor, action="worker.ended",
+                                        result=status.value, correlation_id=worker_id,
+                                        data={"stop_reason": stop_reason, "steps": steps}))
+
+    def fail_stale_workers(self, *, actor: str) -> list[str]:
+        """Workers left active by a crashed run. Their records stay; they are not resumed."""
+        stale = [w["id"] for w in self.workers() if WorkerStatus(w["status"]) in WORKER_ACTIVE]
+        for wid in stale:
+            self.end_worker(wid, actor=actor, status=WorkerStatus.FAILED, stop_reason="interrupted",
+                            steps=self.worker(wid)["steps"], summary="", result={})
+        return stale
 
     @contextmanager
     def snapshot(self) -> Iterator[None]:

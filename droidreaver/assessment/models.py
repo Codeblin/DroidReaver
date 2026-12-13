@@ -78,6 +78,21 @@ STATUS_TRANSITIONS: dict[SessionStatus, frozenset[SessionStatus]] = {
 }
 
 
+class WorkerStatus(str, Enum):
+    """Lifecycle of a delegated worker task (blueprint 03, M5)."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    INCOMPLETE = "incomplete"  # step or no-progress limit reached before finish
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    BUDGET_EXHAUSTED = "budget-exhausted"
+
+
+WORKER_ACTIVE = frozenset({WorkerStatus.QUEUED, WorkerStatus.RUNNING})
+
+
 class Depth(str, Enum):
     """Thoroughness intent (blueprint 05). Never changes authorization.
 

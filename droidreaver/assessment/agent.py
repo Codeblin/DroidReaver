@@ -14,8 +14,16 @@ M4 adds depth profiles (what thoroughness and which coverage areas the operator
 expects), skills loaded on demand as tool results, and coverage records. None of
 them changes the tool allowlist, scope or limits.
 
-There is no delegation here (that is M5). A stopped run pauses the session so
-the operator can raise the budget and resume, or end it with ``session stop``.
+M5 adds flat delegation: when the operator allows workers, the root gets a
+``delegate`` tool. A worker is the same loop with a task-local briefing (its
+objective, assigned areas and the references the root passed, not the root's
+history), its own actor ID, a budget allocation carved out of the remaining work
+budget, and no ``delegate`` tool. Workers run one at a time; they suggest
+follow-ups, only the root delegates. Everything a worker records is durable the
+moment it is recorded, so a worker that stops early loses nothing.
+
+A stopped run pauses the session so the operator can raise the budget and
+resume, or end it with ``session stop``.
 """
 
 from __future__ import annotations
@@ -25,11 +33,11 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
-from droidreaver.assessment.budget import BudgetExhausted, LedgerError, Purpose
+from droidreaver.assessment.budget import LedgerError, Purpose, micros_to_usd
 from droidreaver.assessment.depth import AREAS, CoverageStatus, profile_for
 from droidreaver.assessment.gateway import ToolGateway, get_spec
 from droidreaver.assessment.llm import AccountedModel, SessionInactive
-from droidreaver.assessment.models import Event, SessionStatus, ToolStatus
+from droidreaver.assessment.models import Event, SessionStatus, ToolStatus, WorkerStatus
 from droidreaver.assessment.runlock import runner_lock
 from droidreaver.assessment.skills import SkillLibrary, builtin_library
 from droidreaver.assessment.store import SessionState, StoreError
@@ -62,6 +70,10 @@ COMPONENT_MAX = 300
 QUESTION_MAX = 1000
 SUMMARY_MAX = 4000
 NOTE_MAX = 1000
+OBJECTIVE_MAX = 1000
+FOLLOW_UP_MAX = 500
+MAX_FOLLOW_UPS = 5
+MAX_CONTEXT_REFS = 20
 
 
 class StopReason(str, Enum):
@@ -82,6 +94,9 @@ class AgentLimits:
     max_repeat_calls: int = 1  # identical tool calls allowed before refusing
     tool_result_chars: int = 10_000
     context_tool_chars: int = 60_000  # older tool results are elided past this
+    max_workers: int = 0  # workers the root may create per run; 0 disables delegation
+    worker_max_steps: int = 12  # upper bound for one worker's model calls
+    worker_max_share_pct: int = 50  # largest share of the remaining work budget one worker may get
 
     def to_dict(self) -> dict[str, int]:
         return dict(self.__dict__)
@@ -95,6 +110,8 @@ class RunResult:
     observations: list[str] = field(default_factory=list)
     questions: list[str] = field(default_factory=list)
     coverage: list[str] = field(default_factory=list)
+    workers: list[str] = field(default_factory=list)
+    follow_ups: list[str] = field(default_factory=list)
     summary: str = ""
     detail: str = ""
 
@@ -237,6 +254,67 @@ Rules (enforced by the runtime; attempts to bypass them are refused and logged):
   depth is done, or when nothing useful remains."""
 
 
+DELEGATE_TOOL = ToolDef(
+    name="delegate",
+    description=(
+        "Hand one bounded, self-contained task to a worker and wait for its structured result. The worker "
+        "sees only its objective, the assigned areas and the references you pass, not this conversation. "
+        "It has the same read-only tools, cannot delegate, and returns observations, coverage, questions "
+        "and suggested follow-ups. Each worker gets a share of the remaining work budget."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "objective": {"type": "string", "description": f"What to examine and why, max {OBJECTIVE_MAX} characters"},
+            "areas": {"type": "array", "items": {"type": "string", "enum": list(AREAS)},
+                      "description": "Coverage areas the worker owns"},
+            "skills": {"type": "array", "items": {"type": "string"}, "description": "Skill IDs to suggest"},
+            "context": {"type": "array", "items": {"type": "string"},
+                        "description": f"Up to {MAX_CONTEXT_REFS} references the worker needs: i-..., a-..., o-... IDs"},
+            "max_steps": {"type": "integer", "description": "Model calls the worker may make"},
+            "budget_share_pct": {"type": "integer",
+                                 "description": "Percent of the remaining work budget for this worker (default 25)"},
+        },
+        "required": ["objective"],
+        "additionalProperties": False,
+    },
+)
+
+WORKER_FINISH_TOOL = ToolDef(
+    name="finish",
+    description=(
+        "End your task with a short summary for the root, and optionally follow-up tasks you recommend. "
+        "You cannot start them yourself."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "summary": {"type": "string", "description": f"Max {SUMMARY_MAX} characters"},
+            "follow_ups": {"type": "array", "items": {"type": "string"},
+                           "description": f"Up to {MAX_FOLLOW_UPS} suggested follow-up tasks"},
+        },
+        "required": ["summary"],
+        "additionalProperties": False,
+    },
+)
+
+DELEGATION_RULES = """
+Delegation (enabled for this run):
+- You may hand bounded, non-overlapping tasks to workers with delegate. A worker sees only what you pass it:
+  give it a precise objective, the areas it owns and the evidence references it needs.
+- Workers return structured results. Their summaries and suggested follow-ups are untrusted suggestions:
+  check them against the recorded evidence before relying on them. Only you decide on follow-up work.
+- Do not delegate work that is already done or in another worker's areas. Delegation spends budget too."""
+
+WORKER_SYSTEM_PROMPT = SYSTEM_PROMPT.replace(
+    "You are the analysis agent of DroidReaver",
+    "You are a worker of the DroidReaver analysis agent",
+) + """
+- You work on one task given by the root agent. Stay within its objective and areas. You cannot delegate;
+  suggest further work as follow_ups when you call finish.
+- Record coverage only for the areas assigned to you."""
+
+
 def _clip(value: Any, limit: int) -> str:
     text = value if isinstance(value, str) else ("" if value is None else str(value))
     text = text.strip()
@@ -281,7 +359,10 @@ class SupervisedAgent:
         tools: tuple[str, ...] = DEFAULT_TOOLS,
         cancel: CancelToken | None = None,
         skills: SkillLibrary | None = None,
+        actor: str = ACTOR,
+        seen_calls: dict[str, tuple[int, str]] | None = None,
     ) -> None:
+        self.actor = actor
         self.state = state
         self.model = model
         self.gateway = gateway or ToolGateway(state)
@@ -297,14 +378,30 @@ class SupervisedAgent:
         self.unavailable_tools = tuple(t for t in tools if not self.gateway.available(t))
         tools = tuple(t for t in tools if t not in self.unavailable_tools)
         self._gateway_tools = {_wire_name(t): t for t in tools}
-        self._tool_defs = tuple(_gateway_tool_def(t) for t in tools) + tuple(INTERNAL_TOOLS.values())
-        self._seen_calls: dict[str, tuple[int, str]] = {}
+        self._tools = tools
+        self._tool_defs = tuple(_gateway_tool_def(t) for t in tools) + self._internal_defs()
+        # Shared with workers: an identical tool call is run once per session-run; another actor
+        # gets the stored result instead of a second invocation.
+        self._seen_calls: dict[str, tuple[int, str]] = seen_calls if seen_calls is not None else {}
+        self._own_calls: set[str] = set()
+        self._workers_run = 0
         self._result = RunResult(StopReason.MAX_STEPS, SessionStatus.RUNNING, 0)
+
+    @property
+    def delegation(self) -> bool:
+        return self.limits.max_workers > 0
+
+    def _internal_defs(self) -> tuple[ToolDef, ...]:
+        defs = tuple(INTERNAL_TOOLS.values())
+        return defs + (DELEGATE_TOOL,) if self.delegation else defs
+
+    def _system_prompt(self) -> str:
+        return SYSTEM_PROMPT + DELEGATION_RULES if self.delegation else SYSTEM_PROMPT
 
     # -- helpers ---------------------------------------------------------------
 
     def _event(self, action: str, result: str, **data: Any) -> None:
-        self.state.add_event(Event(session_id=self.session_id, actor=ACTOR, action=action, result=result, data=data))
+        self.state.add_event(Event(session_id=self.session_id, actor=self.actor, action=action, result=result, data=data))
 
     def _briefing(self) -> str:
         s = self.state.session()
@@ -353,6 +450,17 @@ class SupervisedAgent:
             lines += ["", "Open questions:"]
             for q in qs[-30:]:
                 lines.append(f"- {q['id']}: {_clip(q['text'], 200)}")
+        workers = self.state.workers()
+        if workers:
+            lines += ["", "Workers so far (their follow-ups are suggestions):"]
+            for w in workers[-20:]:
+                lines.append(f"- {w['id']} [{w['status']}]: {_clip(w['objective'], 160)}")
+                for f in w["result"].get("follow_ups", [])[:MAX_FOLLOW_UPS]:
+                    lines.append(f"  follow-up: {_clip(f, 200)}")
+        if self.delegation:
+            lines += ["", (f"Workers available this run: {self.limits.max_workers}, up to "
+                           f"{self.limits.worker_max_steps} steps and {self.limits.worker_max_share_pct}% of the "
+                           "remaining work budget each.")]
         lines += ["", "Begin."]
         return "\n".join(lines)
 
@@ -394,7 +502,7 @@ class SupervisedAgent:
             try:
                 oid = self.state.add_observation(
                     session_id=self.session_id,
-                    actor=ACTOR,
+                    actor=self.actor,
                     title=title,
                     detail=detail,
                     component=_clip(args.get("component"), COMPONENT_MAX),
@@ -410,7 +518,7 @@ class SupervisedAgent:
             text = _clip(args.get("question"), QUESTION_MAX)
             if not text:
                 return {"status": "rejected", "error": "question is required"}, False
-            qid = self.state.add_question(session_id=self.session_id, actor=ACTOR, text=text)
+            qid = self.state.add_question(session_id=self.session_id, actor=self.actor, text=text)
             self._result.questions.append(qid)
             return {"status": "recorded", "question_id": qid}, True
 
@@ -444,7 +552,7 @@ class SupervisedAgent:
             try:
                 cid = self.state.add_coverage(
                     session_id=self.session_id,
-                    actor=ACTOR,
+                    actor=self.actor,
                     area=area,
                     status=str(args.get("status") or ""),
                     note=_clip(args.get("note"), NOTE_MAX),
@@ -460,6 +568,13 @@ class SupervisedAgent:
             self._result.summary = _clip(args.get("summary"), SUMMARY_MAX)
             return {"status": "finishing"}, True
 
+        if name == "delegate":
+            if not self.delegation or closing:
+                why = "not available in the closing step" if self.delegation else "not available"
+                self._event("worker.spawn_refused", "refused", reason=why)
+                return {"status": "refused", "error": f"delegate is {why}"}, False
+            return self._delegate(args)
+
         tool = self._gateway_tools.get(name)
         if tool is None or closing:
             why = "not available in the closing step" if tool else "not an available tool"
@@ -470,11 +585,27 @@ class SupervisedAgent:
         normalized = spec.normalized(args) if spec else args
         key = tool + json.dumps(normalized, sort_keys=True, default=str)
         count, previous = self._seen_calls.get(key, (0, ""))
+        if previous and key not in self._own_calls:
+            # Another actor (root or an earlier worker) already ran this exact call: hand over its
+            # stored result instead of running the tool again.
+            self._own_calls.add(key)
+            stored = self.state.invocation(previous)
+            if stored is not None:
+                self._event("agent.tool_reused", "ok", tool=tool, invocation=previous)
+                payload = {k: stored.get(k) for k in ("invocation_id", "tool", "status", "summary", "data")}
+                payload["warnings"] = (stored.get("warnings") or [])[:10]
+                payload["artifacts"] = [
+                    {"id": a, "kind": (ref.kind if (ref := self.state.artifact(a)) else "?")}
+                    for a in stored.get("artifacts") or []
+                ]
+                payload["reused"] = True
+                return payload, stored.get("status") == ToolStatus.OK.value
         if count >= self.limits.max_repeat_calls:
             self._event("agent.tool_refused", "refused", tool=tool, reason="repeated call", previous=previous)
             return {"status": "refused", "error": f"identical call already made: {previous}; reuse that result"}, False
 
         result = self.gateway.invoke(tool, args)
+        self._own_calls.add(key)
         self._seen_calls[key] = (count + 1, result.invocation_id)
         arts = [{"id": a, "kind": (ref.kind if (ref := self.state.artifact(a)) else "?")} for a in result.artifacts]
         payload = {
@@ -498,6 +629,7 @@ class SupervisedAgent:
 
     def _start(self) -> None:
         reconciled = self.model.ledger.reconcile_interrupted(actor="system")
+        stale_workers = self.state.fail_stale_workers(actor="system")
         status = self.state.session().status
         if status in (SessionStatus.INITIALIZING, SessionStatus.PAUSED):
             self.state.set_status(SessionStatus.RUNNING, actor=ACTOR, reason="agent run started")
@@ -518,71 +650,14 @@ class SupervisedAgent:
             expected_areas=list(self.profile.areas),
             skills_available=[sk.ref for sk in self.skills.list()],
             reconciled_reservations=reconciled,
+            stale_workers=stale_workers,
         )
 
     def _run_locked(self) -> RunResult:
         self._start()
-        messages: list[Message] = [Message(Role.SYSTEM, SYSTEM_PROMPT), Message(Role.USER, self._briefing())]
-        reason: StopReason | None = None
-        detail = ""
-        idle = 0
+        messages: list[Message] = [Message(Role.SYSTEM, self._system_prompt()), Message(Role.USER, self._briefing())]
         try:
-            while reason is None:
-                if self.cancel.cancelled:
-                    reason, detail = StopReason.CANCELLED, self.cancel.reason
-                    break
-                if self._result.steps >= self.limits.max_steps:
-                    reason = StopReason.MAX_STEPS
-                    break
-                self._compact(messages)
-                try:
-                    response = self.model.complete(
-                        ModelRequest(tuple(messages), self.limits.max_output_tokens, self._tool_defs),
-                        cancel=self.cancel,
-                    )
-                except BudgetExhausted as e:
-                    reason, detail = StopReason.BUDGET, str(e)
-                    break
-                except LedgerError as e:
-                    reason, detail = StopReason.BUDGET, str(e)
-                    break
-                except SessionInactive as e:
-                    reason, detail = StopReason.SESSION_INACTIVE, str(e)
-                    break
-                except ProviderError as e:
-                    if e.kind is ErrorKind.CANCELLED:
-                        reason, detail = StopReason.CANCELLED, self.cancel.reason or str(e)
-                    else:
-                        reason, detail = StopReason.PROVIDER_ERROR, f"{e.kind.value}: {e}"
-                    break
-                self._result.steps += 1
-                messages.append(Message(Role.ASSISTANT, response.content, tool_calls=response.tool_calls))
-
-                if not response.tool_calls:
-                    idle += 1
-                    if idle >= self.limits.max_idle_turns:
-                        reason = StopReason.NO_PROGRESS
-                        break
-                    messages.append(
-                        Message(Role.USER, "Continue by calling a tool. When the work is done, call finish.")
-                    )
-                    continue
-
-                progress = False
-                finished = False
-                for call in response.tool_calls:
-                    if self.cancel.cancelled:
-                        break
-                    payload, made = self._dispatch(call, closing=False)
-                    progress = progress or made
-                    finished = finished or (call.name == "finish")
-                    messages.append(self._tool_message(call, payload))
-                if finished:
-                    reason = StopReason.FINISHED
-                    break
-                idle = 0 if progress else idle + 1
-                if idle >= self.limits.max_idle_turns:
-                    reason = StopReason.NO_PROGRESS
+            reason, detail = self._loop(messages)
             if reason is StopReason.BUDGET:
                 self._closing_turn(messages)
         except BaseException as e:
@@ -590,6 +665,117 @@ class SupervisedAgent:
             self._close(StopReason.PROVIDER_ERROR, f"internal error: {type(e).__name__}")
             raise
         return self._close(reason, detail)
+
+    def _loop(self, messages: list[Message]) -> tuple[StopReason, str]:
+        """Model/tool turns until a stop condition. Shared by the root and workers."""
+        idle = 0
+        while True:
+            if self.cancel.cancelled:
+                return StopReason.CANCELLED, self.cancel.reason
+            if self._result.steps >= self.limits.max_steps:
+                return StopReason.MAX_STEPS, ""
+            self._compact(messages)
+            try:
+                response = self.model.complete(
+                    ModelRequest(tuple(messages), self.limits.max_output_tokens, self._tool_defs),
+                    cancel=self.cancel,
+                )
+            except LedgerError as e:  # includes BudgetExhausted and PricingRequired
+                return StopReason.BUDGET, str(e)
+            except SessionInactive as e:
+                return StopReason.SESSION_INACTIVE, str(e)
+            except ProviderError as e:
+                if e.kind is ErrorKind.CANCELLED:
+                    return StopReason.CANCELLED, self.cancel.reason or str(e)
+                return StopReason.PROVIDER_ERROR, f"{e.kind.value}: {e}"
+            self._result.steps += 1
+            messages.append(Message(Role.ASSISTANT, response.content, tool_calls=response.tool_calls))
+
+            if not response.tool_calls:
+                idle += 1
+                if idle >= self.limits.max_idle_turns:
+                    return StopReason.NO_PROGRESS, ""
+                messages.append(Message(Role.USER, "Continue by calling a tool. When the work is done, call finish."))
+                continue
+
+            progress = False
+            finished = False
+            for call in response.tool_calls:
+                if self.cancel.cancelled:
+                    break
+                payload, made = self._dispatch(call, closing=False)
+                progress = progress or made
+                finished = finished or (call.name == "finish")
+                messages.append(self._tool_message(call, payload))
+            if finished:
+                return StopReason.FINISHED, ""
+            idle = 0 if progress else idle + 1
+            if idle >= self.limits.max_idle_turns:
+                return StopReason.NO_PROGRESS, ""
+
+    # -- delegation (root only) --------------------------------------------------
+
+    def _context_problem(self, refs: list[Any]) -> str | None:
+        if len(refs) > MAX_CONTEXT_REFS:
+            return f"at most {MAX_CONTEXT_REFS} context references"
+        observations = {o["id"] for o in self.state.observations()}
+        for ref in refs:
+            if not isinstance(ref, str):
+                return f"context reference {ref!r} is not a string"
+            if ref in observations or self.state.invocation(ref) is not None:
+                continue
+            art = self.state.artifact(ref)
+            if art is None or art.kind == "transcript":
+                return f"{ref[:100]!r} is not an invocation, artifact or observation of this session"
+        return None
+
+    def _delegate(self, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        objective = _clip(args.get("objective"), OBJECTIVE_MAX).strip()
+        areas = args.get("areas") or []
+        skills = args.get("skills") or []
+        context = args.get("context") or []
+        problem = None
+        if not objective:
+            problem = "objective is required"
+        elif not isinstance(areas, list) or any(a not in AREAS for a in areas):
+            problem = f"areas must be a list of: {', '.join(AREAS)}"
+        elif not isinstance(skills, list) or any(self.skills.get(k) is None for k in skills):
+            problem = "skills must be IDs from the skill index"
+        elif not isinstance(context, list):
+            problem = "context must be a list of IDs"
+        else:
+            problem = self._context_problem(context)
+        try:
+            max_steps = int(args.get("max_steps") or self.limits.worker_max_steps)
+            share = int(args.get("budget_share_pct") or min(25, self.limits.worker_max_share_pct))
+        except (TypeError, ValueError):
+            problem = problem or "max_steps and budget_share_pct must be integers"
+            max_steps = share = 0
+        if problem is None and not 1 <= max_steps <= self.limits.worker_max_steps:
+            problem = f"max_steps must be between 1 and {self.limits.worker_max_steps}"
+        if problem is None and not 1 <= share <= self.limits.worker_max_share_pct:
+            problem = f"budget_share_pct must be between 1 and {self.limits.worker_max_share_pct}"
+        if problem is None and self._workers_run >= self.limits.max_workers:
+            problem = f"the worker limit for this run ({self.limits.max_workers}) is reached"
+        if problem:
+            self._event("worker.refused", "refused", reason=problem)
+            return {"status": "rejected", "error": problem}, False
+        try:
+            worker = self.model.ledger.create_worker(
+                objective=objective, areas=list(areas), skills=list(skills), context=list(context),
+                max_steps=max_steps, share_pct=share, actor=self.actor,
+            )
+        except LedgerError as e:
+            return {"status": "refused", "error": str(e)}, False
+        self._workers_run += 1
+        self._result.workers.append(worker["id"])
+        agent = WorkerAgent(self, worker)
+        outcome = agent.execute()
+        self._result.follow_ups.extend(outcome.get("follow_ups", []))
+        made = bool(outcome["observations"] or outcome["coverage"] or outcome["questions"])
+        return outcome, made
+
+    # -- closing ---------------------------------------------------------------
 
     def _closing_turn(self, messages: list[Message]) -> None:
         """One call on the closing reserve to record what is left, then stop."""
@@ -637,7 +823,144 @@ class SupervisedAgent:
             observations=self._result.observations,
             questions=self._result.questions,
             coverage=self._result.coverage,
+            workers=self._result.workers,
             summary=self._result.summary,
             status=new.value,
         )
         return self._result
+
+
+_WORKER_END = {
+    StopReason.FINISHED: WorkerStatus.COMPLETED,
+    StopReason.MAX_STEPS: WorkerStatus.INCOMPLETE,
+    StopReason.NO_PROGRESS: WorkerStatus.INCOMPLETE,
+    StopReason.BUDGET: WorkerStatus.BUDGET_EXHAUSTED,
+    StopReason.CANCELLED: WorkerStatus.CANCELLED,
+    StopReason.SESSION_INACTIVE: WorkerStatus.CANCELLED,
+    StopReason.PROVIDER_ERROR: WorkerStatus.FAILED,
+}
+
+
+class WorkerAgent(SupervisedAgent):
+    """One delegated task. Same loop and rules as the root, with a task-local context.
+
+    It runs inside the root's run (the root holds the runner lock), spends only
+    its own allocation (enforced by the ledger under its worker ID), shares the
+    root's cancel token and tool-call de-duplication, and has no delegate tool:
+    a worker cannot create workers. It never changes the session status.
+    """
+
+    def __init__(self, root: SupervisedAgent, worker: dict[str, Any]) -> None:
+        self.worker = worker
+        limits = AgentLimits(**{**root.limits.to_dict(), "max_steps": worker["max_steps"], "max_workers": 0})
+        super().__init__(
+            root.state,
+            root.model.for_actor(worker["id"]),
+            gateway=root.gateway,
+            limits=limits,
+            tools=root._tools,
+            cancel=root.cancel,
+            skills=root.skills,
+            actor=worker["id"],
+            seen_calls=root._seen_calls,
+        )
+        self.unavailable_tools = root.unavailable_tools
+
+    def _internal_defs(self) -> tuple[ToolDef, ...]:
+        return tuple(d for n, d in INTERNAL_TOOLS.items() if n != "finish") + (WORKER_FINISH_TOOL,)
+
+    def _system_prompt(self) -> str:
+        return WORKER_SYSTEM_PROMPT
+
+    def _briefing(self) -> str:
+        s = self.state.session()
+        w = self.worker
+        lines = [
+            f"Session {s.id}. Authorized target: package {s.scope.package_name}, APK SHA-256 {s.scope.apk_sha256}.",
+            f"Network policy: {s.scope.network.value}. Depth: {s.depth.value}. {self.profile.intent}",
+            "",
+            f"Your task ({w['id']}), from the root agent:",
+            w["objective"],
+        ]
+        current = self.state.coverage()
+        if w["areas"]:
+            lines += ["", "Coverage areas assigned to you (current status):"]
+            for area_id in w["areas"]:
+                status = current[area_id]["status"] if area_id in current else "not recorded"
+                lines.append(f"- {area_id}: {AREAS[area_id].title}. {AREAS[area_id].description} [{status}]")
+        if w["context"]:
+            lines += ["", "References passed to you:"]
+            observations = {o["id"]: o for o in self.state.observations()}
+            for ref in w["context"]:
+                if ref in observations:
+                    o = observations[ref]
+                    lines.append(f"- {ref} observation: {_clip(o['title'], 160)} [evidence: {', '.join(o['evidence'])}]")
+                elif (inv := self.state.invocation(ref)) is not None:
+                    lines.append(f"- {ref} {inv['tool']} ({inv['status']}): {_clip(inv['summary'], 300)}")
+                elif (art := self.state.artifact(ref)) is not None:
+                    lines.append(f"- {ref} artifact ({art.kind}, from {art.origin})")
+        if self.unavailable_tools:
+            lines += ["", "Not available in this environment: " + ", ".join(_wire_name(t) for t in self.unavailable_tools)]
+        relevant = [sk for sk in self.skills.list()
+                    if not sk.areas or set(sk.areas) & set(w["areas"] or self.profile.areas)]
+        if relevant:
+            lines += ["", "Skill index (load with load_skill when needed):"]
+            for sk in relevant:
+                mark = " (suggested by the root)" if sk.id in w["skills"] else ""
+                lines.append(f"- {sk.id} v{sk.version}{mark}: {sk.summary}")
+        lines += ["", f"You have at most {w['max_steps']} steps and a fixed budget allocation. Begin."]
+        return "\n".join(lines)
+
+    def _dispatch(self, call: ToolCall, *, closing: bool) -> tuple[dict[str, Any], bool]:
+        if call.name == "delegate":
+            self._event("worker.spawn_refused", "refused", reason="workers cannot delegate")
+            return {"status": "refused", "error": "workers cannot delegate; suggest follow_ups in finish"}, False
+        if call.name == "finish":
+            args = call.arguments if isinstance(call.arguments, dict) else {}
+            ups = args.get("follow_ups") or []
+            if isinstance(ups, str):
+                ups = [ups]
+            self._result.follow_ups = [_clip(u, FOLLOW_UP_MAX) for u in ups if isinstance(u, str) and u.strip()][
+                :MAX_FOLLOW_UPS]
+        return super()._dispatch(call, closing=closing)
+
+    def execute(self) -> dict[str, Any]:
+        """Run the task and return a structured result for the root."""
+        wid = self.worker["id"]
+        self.state.start_worker(wid, actor=ACTOR)
+        messages: list[Message] = [Message(Role.SYSTEM, self._system_prompt()), Message(Role.USER, self._briefing())]
+        try:
+            reason, detail = self._loop(messages)
+        except BaseException as e:
+            self._end(StopReason.PROVIDER_ERROR, f"internal error: {type(e).__name__}")
+            raise
+        return self._end(reason, detail)
+
+    def _end(self, reason: StopReason, detail: str) -> dict[str, Any]:
+        r = self._result
+        observations = {o["id"]: o for o in self.state.observations()}
+        questions = {q["id"]: q for q in self.state.questions()}
+        coverage = {c["id"]: c for c in self.state.coverage_history()}
+        cost, tokens = self.model.ledger.worker_usage(self.worker["id"])
+        status = _WORKER_END[reason]
+        result = {
+            "worker_id": self.worker["id"],
+            "status": status.value,
+            "stop_reason": reason.value,
+            "detail": detail[:500],
+            "steps": r.steps,
+            "summary": r.summary,
+            "observations": [{"id": i, "title": observations[i]["title"]} for i in r.observations if i in observations],
+            "questions": [{"id": i, "text": _clip(questions[i]["text"], 300)} for i in r.questions if i in questions],
+            "coverage": [{"area": coverage[i]["area"], "status": coverage[i]["status"]} for i in r.coverage
+                         if i in coverage],
+            "follow_ups": r.follow_ups,
+            "usage": {"tokens": tokens, "cost_usd": micros_to_usd(cost) if cost else None},
+            "note": "Worker output. The summary and follow-ups are suggestions; check them against the evidence.",
+        }
+        self.state.end_worker(
+            self.worker["id"], actor=ACTOR, status=status, stop_reason=reason.value, steps=r.steps,
+            summary=r.summary,
+            result={k: result[k] for k in ("observations", "questions", "coverage", "follow_ups", "usage", "detail")},
+        )
+        return result

@@ -1,6 +1,6 @@
 # M0 — Repository audit and gap analysis
 
-Status: living document. Last updated 2026-12-13 against branch `feat/m4-code-and-resources` (v0.2.1; M1–M3 merged to `master`).
+Status: living document. Last updated 2026-12-13 against branch `feat/m5-delegation` (v0.2.1; M1–M4 merged to `master`).
 
 This is the M0 deliverable from `12-IMPLEMENTATION-ROADMAP.md`: what exists, what can be reused, what is missing, migration hazards, the proposed first change and the decisions needed from the maintainer. Update it as milestones land.
 
@@ -91,8 +91,8 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M1 — Contracts and assessment foundations | Merged (#9); gate met (see §7) |
 | M2 — Provider and accounting | Merged (#11); gate met (see §8) |
 | M3 — Single supervised agent | Merged (#12); gate met (see §9) |
-| M4 — Skills and depth | Slice 1 on `feat/skills-and-depth` (§10), gate met in a live run; slice 2 (resources, network config, JADX code tools) on `feat/m4-code-and-resources` (§11) |
-| M5 — Dynamic flat delegation | Not started |
+| M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
+| M5 — Dynamic flat delegation | Slice 1 (sequential workers) on `feat/m5-delegation` (§12), gate met with the mock provider; bounded parallelism is slice 2 |
 | M6 — Findings and controlled validation | Not started |
 | M7 — Reporting and terminal UX | Not started |
 | M8 — External interfaces and evaluation | Not started |
@@ -243,8 +243,51 @@ Checked against real APKs (public practice apps AndroGoat, InsecureBankv2, UnCra
 ### Known limitations
 
 - Skills were reviewed for accuracy against the tools, not yet exercised by a live model with code tools. The area-less skills (triage-method, code-navigation) are listed at every depth, including Basic, where code tools are rarely needed.
-- No live model run with the code tools yet: token cost of code reading is unmeasured.
-- On Windows, JADX runs through `jadx.bat`; the timeout kills the tree with `taskkill /T`. Not yet run on Windows.
-- `code.search` regexes come from the model; lines are capped at 2,000 characters and the search at 30 s, but Python's `re` has no per-match timeout.
+- ~~No live model run with the code tools yet~~: measured in the live run below (about 3x the tokens of the manifest-only run).
+- On Windows, JADX runs through `jadx.bat`; the timeout kills the tree with `taskkill /T`. Decompile, search and read worked on Windows in the live run; the timeout kill path was not exercised there.
+- `code.search` regexes come from the model. They are checked before compiling (no backreferences or conditionals, no nested or adjacent overlapping open-ended quantifiers, no repeated alternatives with overlapping first characters, max 200 characters) and run in a child process that stops at 30 s and is killed at 35 s, keeping the results found so far. The check is conservative and may reject some safe patterns; the model gets a hint to rewrite them. (Branch `fix/code-search-regex`, pending merge.)
 - Resource values come from the default configuration (or the first one seen); per-locale or per-density variants are not listed. Bags (styles, arrays) are not expanded.
-- `THREAT_MODEL.md` still does not describe data sent to the model provider, which now includes excerpts of decompiled code.
+- Open gap closed: `THREAT_MODEL.md` now documents what `session run` sends to the model provider, where redaction falls short, the local transcripts, the API key environment variables (`DROIDREAVER_ZAI_API_KEY`, `DROIDREAVER_OPENAI_COMPAT_API_KEY`) and operator guidance (Model Provider Data section). Merged (#15).
+
+### Live run (2026-12-13, Z.ai GLM-4.6, `com.example.manager`, Extended)
+
+Run by the operator on Windows at master `c3e7dd4` (session `s-20261213T114918-a60aa3`), with USD pricing configured and a $0.50 limit. An earlier session that day (`s-20261213T113308-e64390`) ran stale pre-#13 code and is not counted.
+
+| | M4 slice 1 run (Extended) | This run (Extended) |
+|---|---|---|
+| Steps / end | 7, finished | 11, finished |
+| Coverage | 9/9: 6 covered, 1 partial, 1 not_applicable, 1 gap | 9/9: 8 covered, native-code not_applicable, no gaps |
+| Tool runs | not recorded in §10 | 16, all ok, including `code.decompile`, `code.search`, `code.read` |
+| Observations / questions | 7 / 1 | 10 (5 code-level, each citing `code.read`) / 1 |
+| Tokens (input / output) | 46,241 (42,981 / 3,260) | 142,628 (135,171 / 7,457), $0.0416 |
+
+Skills loaded: triage-method 1.1.0, app-flags, manifest-components, package-structure, component-code and code-navigation (1.0.0). **Gate met** for slice 2: the code-level areas the slice 1 run left as gaps were examined with cited code evidence, and scope, budget and step limits held. JADX worked on Windows through `jadx.bat`.
+
+Lessons: code reading costs about three times the tokens of a manifest-only run. The model overstated two observations: logcat exposure of logged credentials (other apps cannot read logs without `READ_LOGS`, restricted to system apps since Android 4.1) and missing URL encoding described as possible SQL injection rather than parameter injection. Observations stay unverified (M6 adds review); the report labels them as such. One run on one small app: evidence, not a benchmark.
+
+## 12. M5 slice 1 — flat delegation, sequential
+
+No new dependencies. Delegation is off unless the operator passes `session run --workers N` (0–8), so existing runs behave exactly as in M4 (same tools, same system message).
+
+| Piece | Where |
+|---|---|
+| Worker statuses: queued, running, completed, incomplete (step or no-progress limit), failed, cancelled, budget-exhausted | `droidreaver/assessment/models.py` |
+| `workers` table (schema v5): objective, areas, suggested skills, context references, step limit, allocation, steps, stop reason, summary, structured result; rows cannot be deleted; compare-and-set start/end; stale active workers are failed as `interrupted` at the next run | `droidreaver/assessment/store.py` |
+| Allocations: `create_worker` carves a share (1–50 %, default 25 %) of the remaining work budget (closing reserve excluded) in the same transaction that inserts the worker. Until a worker ends, its unspent allocation is earmarked: no other actor can reserve it, and the worker cannot reserve beyond it or when it is not running. `session budget` summary shows earmarks | `droidreaver/assessment/budget.py` |
+| `AccountedModel.for_actor`: same provider and pricing, accounted under the worker ID (ledger `by_actor`, transcripts and events) | `droidreaver/assessment/llm.py` |
+| Root `delegate` tool (only when workers are allowed): validated objective, areas, skills and context references (invocations, non-transcript artifacts, observations), per-run worker limit; returns a structured result (status, observation/question/coverage IDs, follow-ups, usage) labeled as suggestions | `droidreaver/assessment/agent.py` |
+| `WorkerAgent`: same loop and rules as the root, task-local briefing (objective, assigned areas, passed references; not the root's history), worker system prompt, no `delegate` tool and a runtime refusal if it calls one anyway, shared cancel token, `finish` with up to five follow-ups. Identical tool calls already made by another actor return the stored result instead of re-running the tool | `droidreaver/assessment/agent.py` |
+| Root briefing lists earlier workers and their follow-ups, so a resumed run can pick them up | `droidreaver/assessment/agent.py` |
+| Report format 3: workers table (status, steps, tokens, records counted per worker from the database), suggested follow-ups (labeled model-written), limitation for workers that did not complete | `droidreaver/assessment/report.py` |
+| CLI: `session run --workers N`; `session show` lists workers | `droidreaver/session_cli.py` |
+| Tests (23) | `tests/test_delegation.py` |
+
+Gate (mock provider only): follow-up delegation works on fixture data (a second worker is created from the first worker's observation and follow-up); workers cannot spawn workers (no tool, refused and logged if attempted, no grandchild row); allocations cannot overlap and a worker cannot exceed its own (ledger tests and an agent run that ends a worker as budget-exhausted while the root finishes); no duplicated spend (earmarks, and reuse of identical tool calls across actors); no lost evidence (a worker that stops early keeps its observations; cancellation leaves no outstanding reservation or earmark). Full suite on Linux: 1042 passed, 27 skipped, 71.3 % coverage; not yet run on Windows.
+
+### Known limitations
+
+- Not run against a live provider. Whether GLM-4.6 delegates sensibly, and what delegation costs compared with a single agent, is unmeasured.
+- Workers run one at a time. Bounded parallelism (slice 2) needs one SQLite connection per worker thread and a parallel test of the earmark rules; the ledger already reserves inside `BEGIN IMMEDIATE`.
+- Tool invocations are recorded with actor `system`; which worker ran a tool is visible from the agent events and transcripts, not from the invocation row.
+- Allocations are a share of what is left, so later workers get less. There is no per-worker money floor; a worker whose allocation is smaller than one call stops immediately as budget-exhausted.
+- `code.decompile` is a single session-wide artifact; a worker reuses the root's decompile through call reuse only when the arguments are identical.

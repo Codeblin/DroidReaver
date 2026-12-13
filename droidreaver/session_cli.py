@@ -265,6 +265,18 @@ def session_show(session_id: str, n_events: int) -> None:
                       rec["status"] if rec else "[dim]not recorded[/]", escape(rec["note"][:120]) if rec else "")
         console.print(t)
 
+        workers = state.workers()
+        if workers:
+            t = Table(title="Workers", header_style="bold cyan")
+            for col in ("ID", "Objective", "Status", "Steps", "Follow-ups"):
+                t.add_column(col, overflow="fold")
+            for w in workers:
+                t.add_row(w["id"], escape(w["objective"][:160]),
+                          w["status"] + (f" ({w['stop_reason']})" if w["stop_reason"] and w["status"] != "completed" else ""),
+                          f"{w['steps']}/{w['max_steps']}",
+                          escape("; ".join(w["result"].get("follow_ups", []))[:200]) or "-")
+            console.print(t)
+
         open_q = state.questions(status="open")
         if open_q:
             t = Table(title="Open questions", header_style="bold cyan")
@@ -465,6 +477,8 @@ def session_budget(
     t.add_row("Input / output / cached", f"{summary['input_tokens']:,} / {summary['output_tokens']:,} / "
               f"{summary['cached_input_tokens']:,}")
     t.add_row("Calls", ", ".join(f"{k}: {v}" for k, v in summary["calls_by_status"].items()) or "0")
+    if summary["earmarked_tokens"] or summary["earmarked_cost_usd"] not in (None, "0.000000"):
+        t.add_row("Held for active workers", f"{summary['earmarked_tokens']:,} tokens, ${summary['earmarked_cost_usd']}")
     t.add_row("Closing reserve", f"{lim['closing_reserve_pct']}%")
     if summary["unknown_usage_calls"]:
         t.add_row("[yellow]Unknown usage[/]", f"{summary['unknown_usage_calls']} call(s) charged at reservation")
@@ -529,13 +543,18 @@ def _agent_tools(state) -> list[str]:
 @click.argument("session_id")
 @click.option("--max-steps", type=click.IntRange(1, 200), default=25, show_default=True,
               help="Maximum model calls in this run")
+@click.option("--workers", "max_workers", type=click.IntRange(0, 8), default=0, show_default=True,
+              help="Workers the agent may delegate tasks to in this run (run one at a time); 0 disables delegation")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Start without the confirmation prompt")
-def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
+def session_run(session_id: str, max_steps: int, max_workers: int, assume_yes: bool) -> None:
     """Run the supervised analysis agent on a session (read-only static tools).
 
     Tool results about the APK, redacted for secrets, are sent to the configured
     model provider. The run stops at the step limit, the budget, Ctrl+C or when
     the agent finishes; a stopped run pauses the session and can be resumed.
+
+    With --workers, the agent may hand bounded tasks to workers. Each worker gets
+    a share of the remaining budget, the same read-only tools and no delegation.
     """
     import signal
 
@@ -568,7 +587,9 @@ def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
                 f"[bold]Provider[/]  {settings.provider} / {settings.model}"
                 + (f"  [dim]{settings.base_url}[/]" if settings.base_url else ""),
                 f"[bold]Budget[/]    {_limits_text(limits)}",
-                f"[bold]Steps[/]     at most {max_steps} model calls",
+                f"[bold]Steps[/]     at most {max_steps} model calls"
+                + (f" by the agent, plus up to {max_workers} worker(s), one at a time, each within its own "
+                   f"step limit and budget share" if max_workers else ""),
                 f"[bold]Depth[/]     {state.session().depth.value} "
                 f"({len(profile_for(state.session().depth).areas)} coverage areas expected)",
                 "[bold]Sent[/]      tool results about this APK (manifest, resources, inventory, decompiled code "
@@ -599,7 +620,8 @@ def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
         signal.signal(signal.SIGINT, on_interrupt)
         try:
             model = AccountedModel(state, provider, pricing=settings.pricing)
-            agent = SupervisedAgent(state, model, limits=AgentLimits(max_steps=max_steps), cancel=cancel)
+            agent = SupervisedAgent(state, model, limits=AgentLimits(max_steps=max_steps, max_workers=max_workers),
+                                    cancel=cancel)
             with console.status("[cyan]Agent working…[/]"):
                 result = agent.run()
         except RunnerBusy as e:
@@ -616,7 +638,8 @@ def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
                   f"session is [bold]{result.status.value}[/].")
     if result.detail:
         console.print(f"[dim]{result.detail}[/]")
-    console.print(f"Observations recorded: {len(result.observations)}; questions: {len(result.questions)}.")
+    console.print(f"Observations recorded by the agent: {len(result.observations)}; questions: {len(result.questions)}"
+                  + (f"; workers: {len(result.workers)} (see session show)" if result.workers else "") + ".")
     if result.status.value == "paused":
         console.print(f"Resume with [cyan]droidreaver session run {session_id}[/] or end it with "
                       f"[cyan]droidreaver session stop {session_id}[/].")
