@@ -123,10 +123,13 @@ def test_full_run_records_evidence_backed_observations(state) -> None:
     first = provider.requests[0]
     assert first.messages[0].role is Role.SYSTEM and "untrusted DATA" in first.messages[0].content
     assert PKG in first.messages[1].content and _apk(state) in first.messages[1].content
-    assert {t.name for t in first.tools} == {
-        "apk_inventory", "apk_manifest", "artifact_read", "record_observation", "add_question", "finish",
-        "load_skill", "record_coverage",
+    names = {t.name for t in first.tools}
+    base = {
+        "apk_inventory", "apk_manifest", "apk_network_config", "artifact_read", "record_observation",
+        "add_question", "finish", "load_skill", "record_coverage",
     }
+    # Code tools appear only where JADX is installed.
+    assert base <= names and names - base <= {"code_decompile", "code_list", "code_search", "code_read"}
 
     actions = [e.action for e in state.events()]
     assert actions.count("model.call") == 4 and "agent.started" in actions and "agent.stopped" in actions
@@ -374,7 +377,7 @@ def test_report_counts_match_records_and_evidence_resolves(state) -> None:
         assert o["evidence_valid"]
         assert all(ev["type"] in ("invocation", "artifact") for ev in o["evidence"])
     assert report["target"]["manifest"]["package_matches_scope"] is True
-    assert report["tools_used"] == {"apk.inventory": "1", "apk.manifest": "1", "artifact.read": "1"}
+    assert report["tools_used"] == {"apk.inventory": "1", "apk.manifest": "2", "artifact.read": "1"}
 
     md = render_markdown(report)
     assert md == render_markdown(build_report(state, generated_at="2026-12-10T00:00:00Z"))  # deterministic

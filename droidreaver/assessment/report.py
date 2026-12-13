@@ -21,7 +21,6 @@ BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
     "No findings are confirmed. Observations are unverified facts about the package and need human review; "
     "none has been validated as exploitable.",
-    "Resource references in the manifest (@0x...) are not resolved against resources.arsc.",
 )
 
 
@@ -42,6 +41,7 @@ def _runs(state: SessionState) -> list[dict[str, Any]]:
     for e in state.events():
         if e.action == "agent.started":
             runs.append({"started_at": e.ts, "provider": e.data.get("provider"), "model": e.data.get("model"),
+                         "unavailable_tools": e.data.get("unavailable_tools", []),
                          "stopped_at": None, "reason": "did not stop cleanly", "steps": None, "summary": ""})
         elif e.action == "agent.stopped" and runs:
             runs[-1].update(stopped_at=e.ts, reason=e.result, steps=e.data.get("steps"),
@@ -119,6 +119,12 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         limitations.insert(1, f"The last agent run stopped because: {runs[-1]['reason']}.")
     if not runs:
         limitations.insert(1, "No agent run has been made in this session.")
+    unavailable = sorted({t for r in runs for t in r.get("unavailable_tools", [])})
+    if unavailable:
+        limitations.append(f"Tools not installed during agent runs: {', '.join(unavailable)}.")
+    if "code.decompile" in tools_used:
+        limitations.append("Code review used JADX-decompiled Java, which can be incomplete or inexact; "
+                           "native code and non-DEX code (e.g. Flutter, React Native bundles) are not covered.")
     invalid = [o["id"] for o in obs_out if not o["evidence_valid"]]
     if invalid:
         limitations.append(f"{len(invalid)} observation(s) have evidence that no longer resolves: {', '.join(invalid)}.")

@@ -379,10 +379,12 @@ class SessionState:
         rel = f"{ARTIFACTS_DIR}/{artifact_id}-{safe}"
         return self.dir / rel, rel
 
-    def store_file(self, src: Path, *, kind: str, origin: str, session_id: str) -> ArtifactRef:
+    def store_file(
+        self, src: Path, *, kind: str, origin: str, session_id: str, filename: str | None = None
+    ) -> ArtifactRef:
         """Copy ``src`` into the session and register it (original stays untouched)."""
         artifact_id = new_id("a")
-        dest, rel = self._new_artifact_path(artifact_id, src.name)
+        dest, rel = self._new_artifact_path(artifact_id, filename or src.name)
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(dest.suffix + ".part")
         shutil.copyfile(src, tmp)
@@ -427,10 +429,10 @@ class SessionState:
     def artifacts(self, *, kind: str | None = None) -> list[ArtifactRef]:
         if kind:
             rows = self._conn.execute(
-                "SELECT * FROM artifacts WHERE kind = ? ORDER BY created_at", (kind,)
+                "SELECT * FROM artifacts WHERE kind = ? ORDER BY created_at, rowid", (kind,)
             )
         else:
-            rows = self._conn.execute("SELECT * FROM artifacts ORDER BY created_at")
+            rows = self._conn.execute("SELECT * FROM artifacts ORDER BY created_at, rowid")
         return [self._artifact_from_row(r) for r in rows]
 
     @staticmethod
@@ -568,7 +570,7 @@ class SessionState:
         return obs_id
 
     def observations(self) -> list[dict[str, Any]]:
-        rows = self._conn.execute("SELECT * FROM observations ORDER BY created_at, id")
+        rows = self._conn.execute("SELECT * FROM observations ORDER BY created_at, rowid")
         return [
             {
                 "id": r["id"],
@@ -616,10 +618,10 @@ class SessionState:
     def questions(self, *, status: str | None = None) -> list[dict[str, Any]]:
         if status:
             rows = self._conn.execute(
-                "SELECT * FROM questions WHERE status = ? ORDER BY created_at, id", (status,)
+                "SELECT * FROM questions WHERE status = ? ORDER BY created_at, rowid", (status,)
             )
         else:
-            rows = self._conn.execute("SELECT * FROM questions ORDER BY created_at, id")
+            rows = self._conn.execute("SELECT * FROM questions ORDER BY created_at, rowid")
         return [dict(r) for r in rows]
 
     # -- coverage records --------------------------------------------------------

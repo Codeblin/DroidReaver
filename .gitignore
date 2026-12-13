@@ -50,3 +50,6 @@ Thumbs.db
 .droidreaver/tools/
 .droidreaver/cache/
 .droidreaver/venvs/
+
+# Assessment report exports (droidreaver session report -o reports/...)
+reports/

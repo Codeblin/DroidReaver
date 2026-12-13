@@ -13,7 +13,9 @@ change the policy.
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from droidreaver.assessment.models import (
@@ -55,9 +57,13 @@ class ParamSpec:
 
 @dataclass
 class OutputFile:
+    """A handler output. ``payload`` for small outputs; ``path`` for large files the
+    handler wrote under the session folder (copied in, then the handler's copy may go)."""
+
     filename: str
-    payload: bytes
+    payload: bytes | None = None
     kind: str = "tool-output"
+    path: Path | None = None
 
 
 @dataclass
@@ -69,6 +75,8 @@ class ToolOutcome:
     files: list[OutputFile] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     exit_status: int | None = None
+    # Scratch folders under the session to delete once the files are stored.
+    cleanup: list[Path] = field(default_factory=list)
 
 
 @dataclass
@@ -160,18 +168,30 @@ def _load_builtin_adapters() -> None:
     from droidreaver.assessment.adapters import (  # noqa: F401
         apk_inventory,
         apk_manifest,
+        apk_network_config,
         artifact_read,
+        code_tools,
     )
 
 
 def _default_prereq_check(tool_name: str) -> bool:
+    """Installed by DroidReaver (install dir, active venv) or on PATH."""
     from droidreaver.registry import get_tool
     from droidreaver.utils import is_binary_available
 
     try:
-        return is_binary_available(get_tool(tool_name).binary_name)
+        tool = get_tool(tool_name)
     except KeyError:
         return False
+    try:
+        from droidreaver.config import default_config_path, load_config
+        from droidreaver.runtime import resolve_executable
+
+        # An explicit path reads the config without creating one.
+        resolve_executable(load_config(default_config_path()), tool, tool.binary_name or tool.name)
+        return True
+    except Exception:  # noqa: BLE001 - RunError, unreadable config: fall back to PATH
+        return is_binary_available(tool.binary_name)
 
 
 class ToolGateway:
@@ -185,6 +205,11 @@ class ToolGateway:
     ) -> None:
         self.state = state
         self._prereq_check = prereq_check
+
+    def available(self, tool: str) -> bool:
+        """True when ``tool`` is registered and every prerequisite is installed."""
+        spec = get_spec(tool)
+        return spec is not None and all(self._prereq_check(n) for n in spec.requires)
 
     def invoke(self, tool: str, params: dict[str, Any] | None = None) -> ToolResult:
         params = dict(params or {})
@@ -299,16 +324,11 @@ class ToolGateway:
                 version=v,
             )
 
-        stored = [
-            self.state.store_bytes(
-                f.payload,
-                filename=f.filename,
-                kind=f.kind,
-                origin=invocation_id,
-                session_id=session.id,
-            ).id
-            for f in outcome.files
-        ]
+        stored = []
+        try:
+            self._store_outputs(outcome, invocation_id, session.id, stored)
+        finally:
+            self._cleanup(outcome.cleanup)
         return finish(
             ToolStatus.OK,
             outcome.summary,
@@ -318,6 +338,29 @@ class ToolGateway:
             warnings=list(outcome.warnings),
             exit_status=outcome.exit_status,
         )
+
+    def _cleanup(self, paths: list[Path]) -> None:
+        root = self.state.dir.resolve()
+        for p in paths:
+            rp = Path(p).resolve()
+            if root in rp.parents:  # never delete outside the session folder
+                shutil.rmtree(rp, ignore_errors=True)
+
+    def _store_outputs(self, outcome: ToolOutcome, invocation_id: str, session_id: str, stored: list[str]) -> None:
+        for f in outcome.files:
+            if f.path is not None:
+                ref = self.state.store_file(
+                    f.path, kind=f.kind, origin=invocation_id, session_id=session_id, filename=f.filename
+                )
+            else:
+                ref = self.state.store_bytes(
+                    f.payload or b"",
+                    filename=f.filename,
+                    kind=f.kind,
+                    origin=invocation_id,
+                    session_id=session_id,
+                )
+            stored.append(ref.id)
 
 
 def _validate_params(spec: ToolSpec, params: dict[str, Any]) -> str | None:

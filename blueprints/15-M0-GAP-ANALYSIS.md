@@ -1,6 +1,6 @@
 # M0 — Repository audit and gap analysis
 
-Status: living document. Last updated 2026-12-13 against branch `feat/skills-and-depth` (v0.2.1; M1–M3 merged to `master`).
+Status: living document. Last updated 2026-12-13 against branch `feat/m4-code-and-resources` (v0.2.1; M1–M3 merged to `master`).
 
 This is the M0 deliverable from `12-IMPLEMENTATION-ROADMAP.md`: what exists, what can be reused, what is missing, migration hazards, the proposed first change and the decisions needed from the maintainer. Update it as milestones land.
 
@@ -80,6 +80,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | D6 | Model pricing source | Entered by the operator under `[agent.pricing."<model>"]`; no built-in price table. A money limit without pricing is refused |
 | D7 | API key location | Environment only (`DROIDREAVER_ZAI_API_KEY`); a credential-looking key in `[agent]` is rejected |
 | D8 | Manifest parsing (resolves D2) | Stdlib binary-XML reader in `assessment/axml.py`; no apktool/aapt dependency. Resource references stay as IDs until `resources.arsc` support is needed |
+| D10 | Code navigation | The operator's installed JADX (registry tool `jadx`) is run as a subprocess on the session's APK copy; sources are stored as one ZIP artifact and read by bounded list/search/read tools. Never installed by the agent (D3). Tools whose prerequisites are missing are not offered to the agent |
 | D9 | How an agent run ends | Finishing completes the session; every other stop (steps, budget, no progress, provider error, Ctrl+C) pauses it so the operator can raise limits and resume, or end it with `session stop`. A run needs a token or money limit |
 
 ## 6. Milestone status
@@ -90,7 +91,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M1 — Contracts and assessment foundations | Merged (#9); gate met (see §7) |
 | M2 — Provider and accounting | Merged (#11); gate met (see §8) |
 | M3 — Single supervised agent | Merged (#12); gate met (see §9) |
-| M4 — Skills and depth | Slice 1 (skills, depth profiles, coverage) on `feat/skills-and-depth` (see §10); gate not yet assessed |
+| M4 — Skills and depth | Slice 1 on `feat/skills-and-depth` (§10), gate met in a live run; slice 2 (resources, network config, JADX code tools) on `feat/m4-code-and-resources` (§11) |
 | M5 — Dynamic flat delegation | Not started |
 | M6 — Findings and controlled validation | Not started |
 | M7 — Reporting and terminal UX | Not started |
@@ -204,3 +205,46 @@ Gate evidence so far (mock provider only): depth changes the briefing and the ex
 - Context selection is limited to the on-demand skill load plus the existing compaction; no artifact indexing.
 - With the current tools, network-config can only reach partial or gap, and the code-level areas (component-code, data-storage, webviews, crypto) can only be gaps. Slice 2 (`resources.arsc`, then JADX) addresses this.
 - MASVS version v2.1.0 was checked against a release mirror listing, not the OWASP repository directly.
+
+### Live run (2026-12-13, Z.ai GLM-4.6, HTB practice app `com.example.manager`, targetSdk 31)
+
+Run on the operator's Windows PC with the slice 1 code; token budgets, pricing not configured.
+
+| | Basic | Extended |
+|---|---|---|
+| Steps / end | 3, finished | 7, finished |
+| Coverage | 4/4 expected areas covered | 9/9 recorded: 6 covered, network-config partial, native-code not_applicable, component-code gap |
+| Skills loaded | 3 | 6 |
+| Observations / questions | 5 / 0 | 7 / 1 |
+| Tokens (input / cached / output) | 14,499 (11,826 / 5,888 / 2,673) | 46,241 (42,981 / 34,304 / 3,260) |
+
+The model used `load_skill` and `record_coverage` without prompting beyond the briefing and gave every expected area a status. Scope, tools and system message were identical across depths. **Gate met** for slice 1: depth changes thoroughness without changing scope, and budget and step limits held. One run per depth on one small app: evidence, not a benchmark. Extended's open question asked for the DEX to be decompiled, and network-config stopped at partial: the two gaps slice 2 closes. The full suite also passed on Windows (997 passed, 22 skipped).
+
+## 11. M4 slice 2 — resources, network config and code navigation
+
+No new Python dependencies. JADX is an existing registry tool installed by the operator (D10).
+
+| Piece | Where |
+|---|---|
+| `resources.arsc` reader: string pools, packages, dense / 16-bit-offset / sparse type chunks, full and compact entries, default-config preference, reference chains; bounded and fail-closed | `droidreaver/assessment/arsc.py` |
+| Binary XML text content (CDATA), needed for `<domain>` and `<pin>` | `droidreaver/assessment/axml.py` |
+| `apk.manifest` v2: resolves every `@0x...` reference in the manifest (raw values kept); a broken or missing `resources.arsc` is a warning, not a failure | `adapters/apk_manifest.py`, `adapters/_apkzip.py` |
+| `apk.network_config`: follows `networkSecurityConfig` to the XML, reports base / domain-config / debug-overrides with explicit, inherited or platform-default sources, user CAs, bundled CAs, pin sets and expiry, `overridePins`; platform defaults when none is set | `adapters/apk_network_config.py` |
+| Bounded subprocess runner: argv only, timeout with process-tree kill, capped output | `droidreaver/assessment/proc.py` |
+| `code.decompile` (JADX `--no-res`, 900 s, size caps, scratch folder removed), `code.list`, `code.search` (literal or regex, 30 s and result caps), `code.read` (by path or class name, line ranges) | `adapters/code_tools.py` |
+| Gateway: large outputs stored from a file path; `available()`; prerequisite check also finds DroidReaver-managed installs | `droidreaver/assessment/gateway.py` |
+| Agent: new tools in the default set; tools with missing prerequisites are not offered and are named in the briefing and run event; skill index limited to the depth's areas; rules for decompiled code as untrusted data | `droidreaver/assessment/agent.py` |
+| Report: limitations for missing tools and decompiled-code caveats; the old "references not resolved" limitation removed | `droidreaver/assessment/report.py` |
+| Skills: triage-method 1.1.0 and network-config 2.0.0 updated for the new tools; code-navigation, component-code, data-storage, webviews, crypto and hardcoded-secrets added (1.0.0); code-level-areas removed. A test checks that every tool a skill names is registered | `droidreaver/assessment/skills/*.toml` |
+| Tests (27) with a `resources.arsc` builder and a fake JADX | `tests/test_code_and_resources.py`, `tests/arsc_builder.py` |
+
+Checked against real APKs (public practice apps AndroGoat, InsecureBankv2, UnCrackable L1): `resources.arsc` decoded in all three; AndroGoat's network security config resolved and decoded; JADX 1.5.3 decompiled AndroGoat (1,371 files, 7 s, 3 JADX errors, exit status 1) and list, search and read worked on the result.
+
+### Known limitations
+
+- Skills were reviewed for accuracy against the tools, not yet exercised by a live model with code tools. The area-less skills (triage-method, code-navigation) are listed at every depth, including Basic, where code tools are rarely needed.
+- No live model run with the code tools yet: token cost of code reading is unmeasured.
+- On Windows, JADX runs through `jadx.bat`; the timeout kills the tree with `taskkill /T`. Not yet run on Windows.
+- `code.search` regexes come from the model; lines are capped at 2,000 characters and the search at 30 s, but Python's `re` has no per-match timeout.
+- Resource values come from the default configuration (or the first one seen); per-locale or per-density variants are not listed. Bags (styles, arrays) are not expanded.
+- `THREAT_MODEL.md` still does not describe data sent to the model provider, which now includes excerpts of decompiled code.

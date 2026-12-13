@@ -1,33 +1,65 @@
 id = "network-config"
-version = "1.0.0"
-title = "Network security configuration"
-summary = "What can and cannot be said about the app's network security config, cleartext rules and pinning with the current tools."
-when = "When recording coverage for network-config."
+version = "2.0.0"
+title = "Network security configuration, trust and pinning"
+summary = "Reviewing the decoded network security config (cleartext, trust anchors, pins, debug-overrides) and the code that customizes TLS trust or hostname checks."
+when = "When recording coverage for network-config, or when app-flags shows cleartext traffic or a network security config."
 areas = ["network-config"]
-tools = ["apk.manifest", "apk.inventory"]
+tools = ["apk.network_config", "apk.manifest", "code.search", "code.read", "artifact.read"]
 references = [
   "OWASP MASVS v2.1.0: MASVS-NETWORK-1 (secure network traffic)",
   "OWASP MASVS v2.1.0: MASVS-NETWORK-2 (identity pinning)",
+  "OWASP MASTG: Android network communication tests (network security config, custom trust, pinning)",
   "CWE-295: Improper Certificate Validation",
+  "CWE-297: Improper Validation of Certificate with Host Mismatch",
+  "CWE-319: Cleartext Transmission of Sensitive Information",
 ]
 evidence = [
-  "The apk.manifest invocation: networkSecurityConfig reference and usesCleartextTraffic with its source.",
+  "The apk.network_config invocation: base-config and per-domain cleartext rules, trust anchors, pin sets with expiration, debug-overrides, and whether values are explicit or platform defaults.",
+  "code.search and code.read invocations for custom TrustManager, HostnameVerifier, SSL error handling and pinning setup, with class and method names.",
 ]
 limitations = [
-  "The config file is compiled XML under res/ and the manifest refers to it by resource ID; resources.arsc is not decoded, so its content cannot be read yet.",
-  "Pinning implemented in code (OkHttp CertificatePinner, custom TrustManagers) needs code review.",
+  "Static only: whether a domain is actually contacted over cleartext, or whether pins match the server certificate, cannot be checked here.",
+  "Server-side TLS configuration and certificate validity are out of scope.",
+  "Pinning or trust code in native libraries, hybrid frameworks or obfuscated classes may be missed by search; say so.",
 ]
 safety = [
-  "Do not propose bypassing pinning or intercepting traffic; that is dynamic testing and needs an approved lab.",
+  "Do not propose bypassing pinning or intercepting traffic. That is dynamic testing and needs an approved lab (M6).",
+  "Do not contact any host named in the config or code.",
 ]
 guidance = """
-With the current tools:
-- If no networkSecurityConfig is set, platform defaults apply: cleartext follows usesCleartextTraffic and
-  its default for the target SDK, and apps targeting API 24+ trust only system CAs by default. You can then
-  record network-config as partial: the defaults are known, code-level behavior is not.
-- If a networkSecurityConfig is set, its content cannot be read yet. Record network-config as gap with
-  the note "config set but resources.arsc decoding is not available", cite nothing, and add a question
-  asking for the decoded config (cleartext domains, trust anchors including user CAs, pin sets).
+Config (apk.network_config):
+- The tool returns base, domain_configs and debug_overrides, each value marked explicit, inherited or
+  default, plus highlights. Use the highlights as a starting point, not as conclusions.
+- Cleartext: report cleartextTrafficPermitted for base-config and each domain-config, and whether it is
+  explicit, inherited from base-config or a platform default (true up to targetSdk 27, false from 28; the manifest's
+  usesCleartextTraffic applies only when no config is set). Name the domains that allow cleartext.
+  Cleartext limited to localhost or 10.0.2.2 is typically a development leftover; say so.
+- Trust anchors: note any <certificates src="user"/> in base-config or domain-config. Trusting user CAs
+  in release config widens who can intercept traffic. The same entry under debug-overrides only applies
+  to debuggable builds; cross-check app-flags before treating it as relevant.
+- Bundled CAs (src="@raw/..."): name the resource; it is context, not an issue on its own.
+- Pin sets: list domains, whether includeSubdomains is set, the number of pins, and expiration. A single
+  pin with no backup risks outages; an expired pin set disables pinning. overridePins="true" on a trust
+  anchor lets that anchor bypass pins.
+- No config set: report the platform defaults and that customization, if any, is in code.
 
-Do not infer pinning from library names. Note candidate libraries as context only.
+Code (requires code tools; load code-navigation first):
+Search for each pattern and read the hits in app code:
+- X509TrustManager / checkServerTrusted / getAcceptedIssuers: a checkServerTrusted that returns without
+  validating, or catches and ignores exceptions, accepts any certificate.
+- HostnameVerifier / setHostnameVerifier / ALLOW_ALL: a verify method that returns true without checking.
+- SSLContext.init with a custom TrustManager array; setSSLSocketFactory on OkHttp or HttpsURLConnection.
+- onReceivedSslError: see webviews; calling proceed() without a decision accepts invalid certificates.
+- Pinning: CertificatePinner (OkHttp), TrustKit, custom checks comparing certificate or public key hashes.
+  Compare domains with the config; note pins in code that the config does not have.
+- "http://" string constants in app code: list base URLs only when they are not covered by a cleartext
+  rule or are clearly API endpoints.
+For each permissive TrustManager or HostnameVerifier, check whether it is used (search for its class name)
+and whether it sits behind a debug flag. Report present-but-unreferenced code as such.
+
+Coverage:
+- covered: config read (or defaults confirmed) and code searched for the patterns above.
+- partial: config read but code tools unavailable, or key classes obfuscated or in a hybrid runtime.
+- gap: apk.network_config failed; add a question naming what is needed.
+Do not infer pinning from library names alone.
 """
