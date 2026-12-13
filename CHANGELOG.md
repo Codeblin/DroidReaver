@@ -4,6 +4,12 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 
 ## [Unreleased]
 
+### Added
+
+- Assessment sessions with explicit scope, a policy gateway and read-only APK tools (`droidreaver session ...`), a provider abstraction with a session budget ledger, and a supervised analysis agent with deterministic reports (milestones M1–M3).
+- Depth profiles (Basic / Extended / Deep) that set which coverage areas a run is expected to answer, without changing scope, tools or limits.
+- A versioned skill library loaded on demand by the agent (`droidreaver session skills`), and coverage records shown in `session show` and in the report (report format 2).
+
 ## [0.2.1] - 2026-10-30
 
 ### Changed

@@ -1,0 +1,33 @@
+id = "network-config"
+version = "1.0.0"
+title = "Network security configuration"
+summary = "What can and cannot be said about the app's network security config, cleartext rules and pinning with the current tools."
+when = "When recording coverage for network-config."
+areas = ["network-config"]
+tools = ["apk.manifest", "apk.inventory"]
+references = [
+  "OWASP MASVS v2.1.0: MASVS-NETWORK-1 (secure network traffic)",
+  "OWASP MASVS v2.1.0: MASVS-NETWORK-2 (identity pinning)",
+  "CWE-295: Improper Certificate Validation",
+]
+evidence = [
+  "The apk.manifest invocation: networkSecurityConfig reference and usesCleartextTraffic with its source.",
+]
+limitations = [
+  "The config file is compiled XML under res/ and the manifest refers to it by resource ID; resources.arsc is not decoded, so its content cannot be read yet.",
+  "Pinning implemented in code (OkHttp CertificatePinner, custom TrustManagers) needs code review.",
+]
+safety = [
+  "Do not propose bypassing pinning or intercepting traffic; that is dynamic testing and needs an approved lab.",
+]
+guidance = """
+With the current tools:
+- If no networkSecurityConfig is set, platform defaults apply: cleartext follows usesCleartextTraffic and
+  its default for the target SDK, and apps targeting API 24+ trust only system CAs by default. You can then
+  record network-config as partial: the defaults are known, code-level behavior is not.
+- If a networkSecurityConfig is set, its content cannot be read yet. Record network-config as gap with
+  the note "config set but resources.arsc decoding is not available", cite nothing, and add a question
+  asking for the decoded config (cleartext domains, trust anchors including user CAs, pin sets).
+
+Do not infer pinning from library names. Note candidate libraries as context only.
+"""

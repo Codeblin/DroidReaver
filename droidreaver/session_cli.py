@@ -252,6 +252,19 @@ def session_show(session_id: str, n_events: int) -> None:
             for o in obs:
                 t.add_row(o["id"], o["title"], o["component"] or "-", ", ".join(o["evidence"]))
             console.print(t)
+        from droidreaver.assessment.depth import AREAS, profile_for
+
+        current = state.coverage()
+        expected = profile_for(s.depth).areas
+        t = Table(title=f"Coverage ({s.depth.value} depth)", header_style="bold cyan")
+        for col in ("Area", "Expected", "Status", "Note"):
+            t.add_column(col, overflow="fold")
+        for area in list(expected) + [a for a in current if a not in expected]:
+            rec = current.get(area)
+            t.add_row(f"{AREAS[area].title} ({area})", "yes" if area in expected else "no",
+                      rec["status"] if rec else "[dim]not recorded[/]", escape(rec["note"][:120]) if rec else "")
+        console.print(t)
+
         open_q = state.questions(status="open")
         if open_q:
             t = Table(title="Open questions", header_style="bold cyan")
@@ -280,6 +293,40 @@ def session_tools() -> None:
             f"{n}:{p.type}{'' if p.required else '?'}" for n, p in spec.params.items()
         )
         table.add_row(spec.name, spec.version, spec.risk.value, params, spec.description)
+    console.print(table)
+
+
+@session_group.command("skills")
+@click.argument("skill_id", required=False)
+def session_skills(skill_id: str | None) -> None:
+    """List the built-in skills, or show one skill in full."""
+    from droidreaver.assessment.skills import SkillError, builtin_library
+
+    try:
+        library = builtin_library()
+    except SkillError as e:
+        console.print(f"[red]Skill library is invalid:[/] {escape(str(e))}")
+        sys.exit(1)
+    if skill_id:
+        skill = library.get(skill_id)
+        if skill is None:
+            console.print(f"[red]No such skill:[/] {escape(skill_id)}")
+            sys.exit(1)
+        d = skill.to_dict()
+        body = [f"[bold]{escape(skill.title)}[/]  v{skill.version}", "", escape(skill.summary), "",
+                f"[bold]Relevant:[/] {escape(skill.when)}"]
+        for key in ("areas", "tools", "references", "evidence", "limitations", "safety"):
+            if d[key]:
+                body.append(f"[bold]{key.capitalize()}[/]")
+                body += [f"  - {escape(v)}" for v in d[key]]
+        body += ["", escape(skill.guidance)]
+        console.print(Panel("\n".join(body), title=skill.id, border_style="cyan"))
+        return
+    table = Table(title="Skills", header_style="bold cyan")
+    for col in ("Skill", "Version", "Areas", "Summary"):
+        table.add_column(col, overflow="fold")
+    for sk in library.list():
+        table.add_row(sk.id, sk.version, ", ".join(sk.areas) or "all", sk.summary)
     console.print(table)
 
 
@@ -485,6 +532,7 @@ def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
     import signal
 
     from droidreaver.assessment.agent import AgentError, AgentLimits, SupervisedAgent
+    from droidreaver.assessment.depth import profile_for
     from droidreaver.assessment.llm import AccountedModel
     from droidreaver.assessment.runlock import RunnerBusy
     from droidreaver.providers import CancelToken, ProviderError
@@ -513,6 +561,8 @@ def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
                 + (f"  [dim]{settings.base_url}[/]" if settings.base_url else ""),
                 f"[bold]Budget[/]    {_limits_text(limits)}",
                 f"[bold]Steps[/]     at most {max_steps} model calls",
+                f"[bold]Depth[/]     {state.session().depth.value} "
+                f"({len(profile_for(state.session().depth).areas)} coverage areas expected)",
                 "[bold]Sent[/]      tool results about this APK (manifest, inventory), redacted for secrets "
                 "and e-mail addresses. Each request is kept as a transcript artifact.",
                 "[bold]Tools[/]     apk.inventory, apk.manifest, artifact.read (read-only, no device, no network)",

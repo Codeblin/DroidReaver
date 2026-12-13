@@ -1,0 +1,30 @@
+id = "code-level-areas"
+version = "1.0.0"
+title = "Areas that need code-level review"
+summary = "How to handle component code, data storage, WebViews and cryptography when no decompiler is available."
+when = "When recording coverage for component-code, data-storage, webviews or crypto."
+areas = ["component-code", "data-storage", "webviews", "crypto"]
+tools = ["apk.manifest", "apk.inventory"]
+references = [
+  "OWASP MASVS v2.1.0: MASVS-PLATFORM (IPC, WebViews)",
+  "OWASP MASVS v2.1.0: MASVS-STORAGE (sensitive data storage)",
+  "OWASP MASVS v2.1.0: MASVS-CRYPTO (cryptography and key management)",
+]
+evidence = [
+  "Manifest and inventory results that point to where code review is needed (exported components, assets, frameworks).",
+]
+limitations = [
+  "No decompiler or code search is available in this version. These areas cannot be covered by static package analysis.",
+]
+safety = []
+guidance = """
+These areas are answered by reading code, which the current tools cannot do. Do not guess from class
+names, permission lists or asset names.
+
+For each of these areas that is expected at the current depth:
+- Record coverage as gap with a note saying code review is not available, unless something already in
+  the evidence makes the area not applicable (cite it).
+- Add one precise question per area that names what to review, using what the manifest and inventory
+  showed. For example: the exported components to read, a database or key file found in assets, or a
+  hybrid framework that moves logic out of DEX.
+"""
