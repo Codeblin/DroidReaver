@@ -320,6 +320,26 @@ def test_ledger_holds_under_concurrent_reservations_from_many_connections(state,
     assert root_spent <= 180_000 - earmarked
 
 
+def test_sessions_use_wal_and_a_lock_timeout_is_reported_as_such(state) -> None:
+    """Windows CI once showed "cannot rollback - no transaction is active" instead of the
+    real error: BEGIN IMMEDIATE timed out and the rollback of a transaction that never
+    started hid it."""
+    from droidreaver.assessment.models import Event
+
+    assert state._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    other = sqlite3.connect(state.dir / "state.db", isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")  # another writer holds the lock
+    try:
+        state._conn.execute("PRAGMA busy_timeout = 50")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            state.add_event(Event(session_id=state.session().id, actor="t", action="t", result="t"))
+        assert not state._conn.in_transaction
+    finally:
+        other.execute("ROLLBACK")
+        other.close()
+    state.add_event(Event(session_id=state.session().id, actor="t", action="t", result="ok"))
+
+
 def test_parallel_workers_cannot_exceed_their_allocations(state) -> None:
     Ledger(state).set_limits(max_cost_micros=None, max_tokens=300_000, closing_reserve_pct=10)
     barrier = threading.Barrier(3)

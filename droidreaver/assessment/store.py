@@ -52,6 +52,8 @@ SCHEMA_VERSION = 6
 OBSERVATION_ID_RE = re.compile(r"^o-\d{8}T\d{6}-[0-9a-f]{6}$")
 INVOCATION_ID_RE = re.compile(r"^i-\d{8}T\d{6}-[0-9a-f]{6}$")
 MAX_EVIDENCE_REFS = 20
+# How long a connection waits for another writer before "database is locked".
+BUSY_TIMEOUT_S = 30
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -232,9 +234,13 @@ class SessionState:
     def __init__(self, session_dir: Path) -> None:
         self.dir = session_dir
         self.artifacts_dir = session_dir / ARTIFACTS_DIR
-        self._conn = sqlite3.connect(session_dir / DB_NAME, timeout=10, isolation_level=None)
+        self._conn = sqlite3.connect(session_dir / DB_NAME, timeout=BUSY_TIMEOUT_S, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
+        # Parallel workers each hold a connection. In WAL mode readers never block the
+        # writer and a commit never waits for readers, so writers only queue for each
+        # other (short BEGIN IMMEDIATE transactions). The mode is stored in the file.
+        self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.executescript(_SCHEMA)
         with self._tx() as c:
             # v6: tool invocations name the actor (root or worker ID) that ran them.
@@ -261,12 +267,15 @@ class SessionState:
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
+        self._conn.execute("BEGIN IMMEDIATE")  # waits up to BUSY_TIMEOUT_S for other writers
         try:
-            self._conn.execute("BEGIN IMMEDIATE")
             yield self._conn
             self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            # A failed COMMIT may already have ended the transaction; never let the
+            # rollback error hide the original one.
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK")
             raise
 
     # -- session -------------------------------------------------------------
