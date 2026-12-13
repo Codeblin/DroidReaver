@@ -42,6 +42,7 @@ from droidreaver.assessment.store import SessionStore, StoreError, sessions_root
 from droidreaver.config import ensure_config, load_config
 
 console = Console()
+err_console = Console(stderr=True)
 
 _SECRET_HINTS = ("key", "token", "secret", "password", "credential")
 
@@ -134,7 +135,7 @@ def session_init(
     budget_usd: str | None,
     max_tokens: int | None,
     assume_yes: bool,
-) -> None:
+) -> str:
     """Create a session for an authorized APK after confirming its scope."""
     store, cfg = _store()
     max_cost = _parse_usd(budget_usd)
@@ -184,6 +185,7 @@ def session_init(
     console.print(
         f"Next: [cyan]droidreaver session tool {session.id} apk.inventory -p apk={apk_id}[/]"
     )
+    return session.id
 
 
 @session_group.command("list")
@@ -208,11 +210,12 @@ def session_list() -> None:
 
 
 @session_group.command("show")
-@click.argument("session_id")
+@click.argument("session_id", required=False)
 @click.option("--events", "n_events", default=10, show_default=True, help="Number of recent events to show")
-def session_show(session_id: str, n_events: int) -> None:
+def session_show(session_id: str | None, n_events: int) -> None:
     """Show a session's scope, artifacts, tool runs and recent events."""
     store, _ = _store()
+    session_id = _resolve(store, session_id)
     try:
         state = store.open(session_id)
     except StoreError as e:
@@ -264,6 +267,18 @@ def session_show(session_id: str, n_events: int) -> None:
             t.add_row(f"{AREAS[area].title} ({area})", "yes" if area in expected else "no",
                       rec["status"] if rec else "[dim]not recorded[/]", escape(rec["note"][:120]) if rec else "")
         console.print(t)
+
+        workers = state.workers()
+        if workers:
+            t = Table(title="Workers", header_style="bold cyan")
+            for col in ("ID", "Objective", "Status", "Steps", "Follow-ups"):
+                t.add_column(col, overflow="fold")
+            for w in workers:
+                t.add_row(w["id"], escape(w["objective"][:160]),
+                          w["status"] + (f" ({w['stop_reason']})" if w["stop_reason"] and w["status"] != "completed" else ""),
+                          f"{w['steps']}/{w['max_steps']}",
+                          escape("; ".join(w["result"].get("follow_ups", []))[:200]) or "-")
+            console.print(t)
 
         open_q = state.questions(status="open")
         if open_q:
@@ -384,6 +399,18 @@ def session_tool(session_id: str, tool: str, raw_params: tuple[str, ...], as_jso
     sys.exit(0 if result.status is ToolStatus.OK else 1)
 
 
+def _resolve(store: SessionStore, session_id: str | None) -> str:
+    """The given session, or the most recent one when no ID is given."""
+    if session_id:
+        return session_id
+    ids = store.list_ids()  # IDs sort by creation time
+    if not ids:
+        err_console.print("[red]No sessions yet.[/] Start one with [cyan]droidreaver assess <apk> ...[/]")
+        sys.exit(1)
+    err_console.print(f"[dim]Using the latest session {ids[-1]}[/]")
+    return ids[-1]
+
+
 def _open(store: SessionStore, session_id: str):
     try:
         return store.open(session_id)
@@ -393,14 +420,14 @@ def _open(store: SessionStore, session_id: str):
 
 
 @session_group.command("budget")
-@click.argument("session_id")
+@click.argument("session_id", required=False)
 @click.option("--usd", "new_usd", default=None, help="New money limit in USD (use 'none' to remove)")
 @click.option("--tokens", "new_tokens", default=None, help="New token limit (use 'none' to remove)")
 @click.option("--reason", default="", help="Why the limit changed (recorded in the event log)")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Apply a limit change without prompting")
 @click.option("--json", "as_json", is_flag=True, help="Print the budget summary as JSON")
 def session_budget(
-    session_id: str,
+    session_id: str | None,
     new_usd: str | None,
     new_tokens: str | None,
     reason: str,
@@ -409,6 +436,7 @@ def session_budget(
 ) -> None:
     """Show model usage and limits, or change the limits (operator action)."""
     store, _ = _store()
+    session_id = _resolve(store, session_id)
     with _open(store, session_id) as state:
         ledger = Ledger(state)
         if new_usd is not None or new_tokens is not None:
@@ -465,6 +493,8 @@ def session_budget(
     t.add_row("Input / output / cached", f"{summary['input_tokens']:,} / {summary['output_tokens']:,} / "
               f"{summary['cached_input_tokens']:,}")
     t.add_row("Calls", ", ".join(f"{k}: {v}" for k, v in summary["calls_by_status"].items()) or "0")
+    if summary["earmarked_tokens"] or summary["earmarked_cost_usd"] not in (None, "0.000000"):
+        t.add_row("Held for active workers", f"{summary['earmarked_tokens']:,} tokens, ${summary['earmarked_cost_usd']}")
     t.add_row("Closing reserve", f"{lim['closing_reserve_pct']}%")
     if summary["unknown_usage_calls"]:
         t.add_row("[yellow]Unknown usage[/]", f"{summary['unknown_usage_calls']} call(s) charged at reservation")
@@ -474,8 +504,8 @@ def session_budget(
 
 
 @session_group.command("model-check")
-@click.argument("session_id")
-def session_model_check(session_id: str) -> None:
+@click.argument("session_id", required=False)
+def session_model_check(session_id: str | None) -> None:
     """Send one tiny, fixed prompt to the configured model, accounted to this session.
 
     Verifies provider configuration, API key and pricing. Only the fixed
@@ -486,6 +516,7 @@ def session_model_check(session_id: str) -> None:
     from droidreaver.providers.factory import build_provider, load_agent_settings
 
     store, cfg = _store()
+    session_id = _resolve(store, session_id)
     try:
         settings = load_agent_settings(cfg)
         provider = build_provider(settings)
@@ -526,16 +557,21 @@ def _agent_tools(state) -> list[str]:
 
 
 @session_group.command("run")
-@click.argument("session_id")
+@click.argument("session_id", required=False)
 @click.option("--max-steps", type=click.IntRange(1, 200), default=25, show_default=True,
               help="Maximum model calls in this run")
+@click.option("--workers", "max_workers", type=click.IntRange(0, 8), default=0, show_default=True,
+              help="Workers the agent may delegate tasks to in this run (run one at a time); 0 disables delegation")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Start without the confirmation prompt")
-def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
+def session_run(session_id: str | None, max_steps: int, max_workers: int, assume_yes: bool) -> None:
     """Run the supervised analysis agent on a session (read-only static tools).
 
     Tool results about the APK, redacted for secrets, are sent to the configured
     model provider. The run stops at the step limit, the budget, Ctrl+C or when
     the agent finishes; a stopped run pauses the session and can be resumed.
+
+    With --workers, the agent may hand bounded tasks to workers. Each worker gets
+    a share of the remaining budget, the same read-only tools and no delegation.
     """
     import signal
 
@@ -547,6 +583,7 @@ def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
     from droidreaver.providers.factory import build_provider, load_agent_settings
 
     store, cfg = _store()
+    session_id = _resolve(store, session_id)
     try:
         settings = load_agent_settings(cfg)
         provider = build_provider(settings)
@@ -568,7 +605,9 @@ def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
                 f"[bold]Provider[/]  {settings.provider} / {settings.model}"
                 + (f"  [dim]{settings.base_url}[/]" if settings.base_url else ""),
                 f"[bold]Budget[/]    {_limits_text(limits)}",
-                f"[bold]Steps[/]     at most {max_steps} model calls",
+                f"[bold]Steps[/]     at most {max_steps} model calls"
+                + (f" by the agent, plus up to {max_workers} worker(s), one at a time, each within its own "
+                   f"step limit and budget share" if max_workers else ""),
                 f"[bold]Depth[/]     {state.session().depth.value} "
                 f"({len(profile_for(state.session().depth).areas)} coverage areas expected)",
                 "[bold]Sent[/]      tool results about this APK (manifest, resources, inventory, decompiled code "
@@ -599,7 +638,8 @@ def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
         signal.signal(signal.SIGINT, on_interrupt)
         try:
             model = AccountedModel(state, provider, pricing=settings.pricing)
-            agent = SupervisedAgent(state, model, limits=AgentLimits(max_steps=max_steps), cancel=cancel)
+            agent = SupervisedAgent(state, model, limits=AgentLimits(max_steps=max_steps, max_workers=max_workers),
+                                    cancel=cancel)
             with console.status("[cyan]Agent working…[/]"):
                 result = agent.run()
         except RunnerBusy as e:
@@ -616,7 +656,8 @@ def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
                   f"session is [bold]{result.status.value}[/].")
     if result.detail:
         console.print(f"[dim]{result.detail}[/]")
-    console.print(f"Observations recorded: {len(result.observations)}; questions: {len(result.questions)}.")
+    console.print(f"Observations recorded by the agent: {len(result.observations)}; questions: {len(result.questions)}"
+                  + (f"; workers: {len(result.workers)} (see session show)" if result.workers else "") + ".")
     if result.status.value == "paused":
         console.print(f"Resume with [cyan]droidreaver session run {session_id}[/] or end it with "
                       f"[cyan]droidreaver session stop {session_id}[/].")
@@ -624,14 +665,26 @@ def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
 
 
 @session_group.command("stop")
-@click.argument("session_id")
+@click.argument("session_id", required=False)
 @click.option("--reason", default="stopped by operator", help="Recorded in the event log")
-def session_stop(session_id: str, reason: str) -> None:
-    """End a session: no further agent runs. Recorded work is kept for the report."""
+@click.option("--yes", "-y", "assume_yes", is_flag=True, help="Stop the latest session without prompting")
+def session_stop(session_id: str | None, reason: str, assume_yes: bool) -> None:
+    """End a session: no further agent runs. Recorded work is kept for the report.
+
+    Without SESSION_ID the latest session is stopped after confirmation.
+    """
     from droidreaver.assessment.models import SessionStatus
     from droidreaver.assessment.store import TransitionError
 
     store, _ = _store()
+    implicit = not session_id
+    session_id = _resolve(store, session_id)
+    if implicit and not assume_yes:
+        if not sys.stdin.isatty():
+            console.print("[red]Name the session or pass --yes to stop the latest one.[/]")
+            sys.exit(2)
+        if not click.confirm(f"Stop session {session_id}", default=False):
+            sys.exit(1)
     with _open(store, session_id) as state:
         status = state.session().status
         try:
@@ -652,11 +705,11 @@ def session_stop(session_id: str, reason: str) -> None:
 
 
 @session_group.command("report")
-@click.argument("session_id")
+@click.argument("session_id", required=False)
 @click.option("--format", "fmt", type=click.Choice(["md", "json"]), default="md", show_default=True)
 @click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the report to this file")
-def session_report(session_id: str, fmt: str, output: Path | None) -> None:
+def session_report(session_id: str | None, fmt: str, output: Path | None) -> None:
     """Render a report from the session's records (no model involved).
 
     The report is stored in the session as an artifact and printed, or written
@@ -666,6 +719,7 @@ def session_report(session_id: str, fmt: str, output: Path | None) -> None:
     from droidreaver.assessment.report import build_report, render_markdown
 
     store, _ = _store()
+    session_id = _resolve(store, session_id)
     with _open(store, session_id) as state:
         report = build_report(state)
         text = render_markdown(report) if fmt == "md" else json.dumps(report, indent=2, sort_keys=True) + "\n"

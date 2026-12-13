@@ -1,0 +1,231 @@
+"""One-command flow (`assess`), guided provider setup (`agent setup`) and latest-session defaults."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from droidreaver.assessment.models import SessionStatus
+from droidreaver.assessment.store import SessionStore
+from droidreaver.providers import ToolCall
+from droidreaver.providers.mock import MockProvider, Reply
+from tests.axml_builder import fixture_apk
+
+PKG = "com.example.app"
+
+
+def _cli(*args: str):
+    from droidreaver.cli import main
+
+    return CliRunner().invoke(main, ["--no-banner", *args])
+
+
+@pytest.fixture
+def cfg_path(monkeypatch, tmp_path: Path) -> Path:
+    from droidreaver import config
+
+    path = tmp_path / "cfg" / "droidreaver.toml"
+    monkeypatch.setattr(config, "default_config_path", lambda: path)
+    for var in ("DROIDREAVER_ZAI_API_KEY", "DROIDREAVER_OPENAI_COMPAT_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    return path
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path: Path, cfg_path: Path):
+    """Sessions in tmp, provider 'mock' configured, scripted provider for runs."""
+    from droidreaver import session_cli
+    from droidreaver.providers import factory
+
+    store = SessionStore(tmp_path / "sessions")
+    cfg = {"settings": {}, "agent": {"provider": "mock", "model": "m"}}
+    monkeypatch.setattr(session_cli, "_store", lambda: (store, cfg))
+    r = _cli("agent", "setup", "--provider", "mock", "--model", "m")
+    assert r.exit_code == 0, r.output
+    script: list = []
+    monkeypatch.setattr(factory, "build_provider", lambda settings, env=None: MockProvider(script))
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(fixture_apk())
+    return store, apk, script
+
+
+def _finish_script(script: list) -> None:
+    script.extend([
+        Reply(tool_calls=(ToolCall("c1", "apk_inventory", {"apk": "placeholder"}),)),
+        Reply(tool_calls=(ToolCall("c2", "finish", {"summary": "Looked at the package."}),)),
+    ])
+
+
+# -- assess ---------------------------------------------------------------------------
+
+
+def test_assess_runs_init_run_and_report(env, tmp_path: Path, monkeypatch) -> None:
+    store, apk, script = env
+    _finish_script(script)
+    monkeypatch.chdir(tmp_path)
+    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "500000", "--yes")
+    assert r.exit_code == 0, r.output
+    [sid] = store.list_ids()
+    assert "1/3 Session" in r.output and "2/3 Agent run" in r.output and "3/3 Report" in r.output
+    report = tmp_path / f"{PKG}-{sid}-report.md"
+    assert report.is_file() and PKG in report.read_text(encoding="utf-8")
+    with store.open(sid) as st:
+        assert st.session().status is SessionStatus.COMPLETED
+        assert len(st.artifacts(kind="report")) == 1
+
+
+def test_assess_needs_a_budget(env) -> None:
+    store, apk, _ = env
+    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--yes")
+    assert r.exit_code == 2 and "--budget-usd or --max-tokens" in r.output
+    assert store.list_ids() == []
+
+
+def test_assess_checks_the_provider_before_creating_a_session(cfg_path, monkeypatch, tmp_path) -> None:
+    from droidreaver import session_cli
+
+    store = SessionStore(tmp_path / "sessions")
+    monkeypatch.setattr(session_cli, "_store", lambda: (store, {}))
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(fixture_apk())
+    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "1000", "--yes")
+    assert r.exit_code == 2 and "agent setup" in r.output
+    assert store.list_ids() == []
+
+    # zai configured, key missing: same early refusal.
+    assert _cli("agent", "setup", "--provider", "zai", "--model", "glm-4.6", "--no-pricing", "--yes").exit_code == 0
+    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "1000", "--yes")
+    assert r.exit_code == 2 and "DROIDREAVER_ZAI_API_KEY" in r.output
+    assert store.list_ids() == []
+
+
+def test_assess_money_budget_needs_pricing(env) -> None:
+    store, apk, _ = env
+    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--budget-usd", "0.5", "--yes")
+    assert r.exit_code == 2 and "needs pricing" in r.output
+    assert store.list_ids() == []
+
+
+def test_assess_without_confirmation_creates_nothing(env) -> None:
+    store, apk, _ = env
+    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "1000")
+    assert r.exit_code == 2 and "must be confirmed" in r.output
+    assert store.list_ids() == []
+
+
+def test_assess_report_is_written_when_the_run_stops_early(env, tmp_path: Path) -> None:
+    _, apk, script = env
+    script.extend([Reply("thinking")] * 5)  # no tool calls: no-progress stop
+    out = tmp_path / "r.md"
+    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "500000",
+             "--yes", "-o", str(out))
+    assert r.exit_code == 0, r.output
+    assert "no-progress" in r.output and out.is_file()
+    assert "not complete" in out.read_text(encoding="utf-8")
+
+
+# -- latest-session defaults ---------------------------------------------------------------
+
+
+def test_session_commands_default_to_the_latest_session(env) -> None:
+    store, apk, _ = env
+    for _ in range(2):
+        assert _cli("session", "init", str(apk), "--package", PKG, "--authorized-by", "lab", "--yes").exit_code == 0
+    first, latest = store.list_ids()
+
+    r = _cli("session", "show")
+    assert r.exit_code == 0 and f"Using the latest session {latest}" in r.output
+
+    r = _cli("session", "report", "--format", "json")
+    assert r.exit_code == 0
+    body = r.output[r.output.index("{"):]
+    assert json.loads(body)["session"]["id"] == latest
+
+    r = _cli("session", "stop")  # not a terminal: needs --yes when the ID is implied
+    assert r.exit_code == 2
+    assert _cli("session", "stop", "--yes").exit_code == 0
+    with store.open(latest) as st:
+        assert st.session().status is SessionStatus.CANCELLED
+    with store.open(first) as st:
+        assert st.session().status is SessionStatus.INITIALIZING
+    assert _cli("session", "stop", first).exit_code == 0  # explicit ID: no prompt
+
+
+def test_latest_session_when_there_is_none(env) -> None:
+    r = _cli("session", "show")
+    assert r.exit_code == 1 and "No sessions yet" in r.output
+
+
+# -- agent setup ---------------------------------------------------------------------------
+
+
+def test_agent_setup_writes_config_with_pricing(cfg_path) -> None:
+    from droidreaver.config import load_config
+    from droidreaver.providers.factory import load_agent_settings
+
+    r = _cli("agent", "setup", "--provider", "zai", "--model", "glm-4.6",
+             "--input-price", "0.6", "--output-price", "2.2", "--cached-price", "0.11")
+    assert r.exit_code == 0, r.output
+    assert "DROIDREAVER_ZAI_API_KEY is not set" in r.output and "setx" in r.output
+    settings = load_agent_settings(load_config())
+    assert settings.provider == "zai" and settings.model == "glm-4.6"
+    assert str(settings.pricing.input_per_mtok) == "0.6" and str(settings.pricing.cached_input_per_mtok) == "0.11"
+    text = cfg_path.read_text(encoding="utf-8")
+    assert "api_key" not in text.lower()
+
+    # An existing section is not replaced without --yes.
+    r = _cli("agent", "setup", "--provider", "mock", "--model", "m")
+    assert r.exit_code == 1 and "Unchanged" in r.output
+    assert load_agent_settings(load_config()).provider == "zai"
+    assert _cli("agent", "setup", "--provider", "mock", "--model", "m", "--yes").exit_code == 0
+    assert load_agent_settings(load_config()).provider == "mock"
+
+
+def test_agent_setup_keeps_other_config(cfg_path) -> None:
+    from droidreaver.config import load_config, save_config
+
+    cfg = load_config()
+    cfg.setdefault("settings", {})["install_dir"] = "custom-dir"
+    save_config(cfg)
+    assert _cli("agent", "setup", "--provider", "zai", "--model", "glm-4.6", "--no-pricing").exit_code == 0
+    cfg = load_config()
+    assert cfg["settings"]["install_dir"] == "custom-dir" and "pricing" not in cfg["agent"]
+
+
+@pytest.mark.parametrize("args, hint", [
+    (["--provider", "zai", "--model", "x", "--input-price", "abc", "--output-price", "1"], "not a number"),
+    (["--provider", "zai", "--model", "x", "--input-price", "-1", "--output-price", "1"], "negative"),
+    (["--provider", "openai-compatible", "--model", "x", "--base-url", "http://insecure", "--no-pricing"], "https"),
+    (["--provider", "openai-compatible", "--model", "x", "--no-pricing"], "required"),
+])
+def test_agent_setup_rejects_bad_input(cfg_path, args, hint) -> None:
+    r = _cli("agent", "setup", *args)
+    assert r.exit_code != 0 and hint in r.output
+
+
+def test_agent_setup_reports_a_key_that_is_set(cfg_path, monkeypatch) -> None:
+    monkeypatch.setenv("DROIDREAVER_ZAI_API_KEY", "x" * 8)
+    r = _cli("agent", "setup", "--provider", "zai", "--model", "glm-4.6", "--no-pricing")
+    assert r.exit_code == 0 and "is set" in r.output and "x" * 8 not in r.output
+
+
+def test_agent_setup_fills_in_known_prices(cfg_path) -> None:
+    from droidreaver.config import load_config
+    from droidreaver.providers.factory import load_agent_settings
+
+    r = _cli("agent", "setup", "--provider", "zai", "--model", "glm-4.6")
+    assert r.exit_code == 0, r.output
+    assert "Known prices" in r.output and "docs.z.ai" in r.output
+    p = load_agent_settings(load_config()).pricing
+    assert (str(p.input_per_mtok), str(p.cached_input_per_mtok), str(p.output_per_mtok)) == ("0.6", "0.11", "2.2")
+
+    # Explicit prices win; unknown models get none.
+    _cli("agent", "setup", "--provider", "zai", "--model", "glm-4.6", "--input-price", "1", "--output-price", "3",
+         "--yes")
+    p = load_agent_settings(load_config()).pricing
+    assert p.input_per_mtok == 1 and p.cached_input_per_mtok is None
+    r = _cli("agent", "setup", "--provider", "zai", "--model", "glm-unknown", "--yes")
+    assert r.exit_code == 0 and load_agent_settings(load_config()).pricing is None

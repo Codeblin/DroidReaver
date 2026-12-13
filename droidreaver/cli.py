@@ -93,6 +93,7 @@ from droidreaver.versions import (
     use_frida_version,
 )
 from droidreaver.workspace import find_git_root, init_workspace
+from droidreaver.assess_cli import agent_group, assess
 from droidreaver.session_cli import session_group
 
 console = Console()
@@ -1695,6 +1696,8 @@ def _register_tool_runners() -> None:
 
 
 main.add_command(session_group)
+main.add_command(assess)
+main.add_command(agent_group)
 _register_tool_runners()
 
 

@@ -1,0 +1,266 @@
+"""One-command assessment flow and guided model setup.
+
+``droidreaver assess`` chains the session commands (init, run, report) for the
+common case. ``droidreaver agent setup`` writes the ``[agent]`` config section.
+The ``droidreaver session ...`` commands stay available for step-by-step use;
+nothing here bypasses their confirmations, scope checks or budget rules.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+import click
+from rich.markup import escape
+from rich.panel import Panel
+
+from droidreaver.assessment.models import DEFAULT_DEPTH, Depth
+from droidreaver.session_cli import console, session_init, session_report, session_run
+
+_SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _provider_ready(budget_usd: str | None) -> None:
+    """Fail before creating a session if the provider cannot be used."""
+    from droidreaver.config import ensure_config, load_config
+    from droidreaver.providers import ProviderError
+    from droidreaver.providers.factory import build_provider, load_agent_settings
+
+    ensure_config()
+    try:
+        settings = load_agent_settings(load_config())
+        build_provider(settings)
+    except ProviderError as e:
+        console.print(f"[red]{escape(str(e))}[/]")
+        console.print("Set up the model provider with [cyan]droidreaver agent setup[/].")
+        sys.exit(2)
+    if budget_usd is not None and settings.pricing is None:
+        console.print(
+            f"[red]--budget-usd needs pricing for {escape(settings.model)}.[/] Add it with "
+            "[cyan]droidreaver agent setup[/], or use [cyan]--max-tokens[/] instead."
+        )
+        sys.exit(2)
+
+
+@click.command("assess")
+@click.argument("apk", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--package", "package_name", required=True, help="Authorized application ID, e.g. com.example.app")
+@click.option("--authorized-by", required=True, help="Who authorized this test (person, ticket or program)")
+@click.option("--note", default="", help="Authorization reference or rules of engagement")
+@click.option("--depth", type=click.Choice([d.value for d in Depth]), default=DEFAULT_DEPTH.value,
+              show_default=True, help="Thoroughness intent; never changes scope")
+@click.option("--budget-usd", type=str, default=None, help="Money limit for model usage (USD); needs pricing")
+@click.option("--max-tokens", type=click.IntRange(min=1), default=None, help="Token limit for model usage")
+@click.option("--max-steps", type=click.IntRange(1, 200), default=25, show_default=True,
+              help="Maximum model calls by the agent")
+@click.option("--workers", "max_workers", type=click.IntRange(0, 8), default=0, show_default=True,
+              help="Workers the agent may delegate tasks to; 0 disables delegation")
+@click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help="Report file (default: <package>-<session>-report.md in the current folder)")
+@click.option("--yes", "-y", "assume_yes", is_flag=True,
+              help="Confirm the scope and the data sent to the provider without prompting")
+@click.pass_context
+def assess(
+    ctx: click.Context,
+    apk: Path,
+    package_name: str,
+    authorized_by: str,
+    note: str,
+    depth: str,
+    budget_usd: str | None,
+    max_tokens: int | None,
+    max_steps: int,
+    max_workers: int,
+    output: Path | None,
+    assume_yes: bool,
+) -> None:
+    """Assess an authorized APK in one go: create a session, run the agent, write the report.
+
+    Same steps and confirmations as `session init`, `session run` and
+    `session report`. A run that stops early (budget, steps, Ctrl+C) still gets
+    a report; resume it with `droidreaver session run`.
+
+    \b
+    Example:
+      droidreaver assess app.apk --package com.example.app --authorized-by "ticket 42" --budget-usd 0.50
+    """
+    if budget_usd is None and max_tokens is None:
+        raise click.UsageError("set a budget with --budget-usd or --max-tokens")
+    _provider_ready(budget_usd)
+
+    console.rule("[bold cyan]1/3 Session")
+    sid = ctx.invoke(
+        session_init, apk=apk, package_name=package_name, authorized_by=authorized_by, note=note,
+        devices=(), lab_hosts=(), exclusions=(), depth=depth, budget_usd=budget_usd, max_tokens=max_tokens,
+        assume_yes=assume_yes,
+    )
+
+    console.rule("[bold cyan]2/3 Agent run")
+    try:
+        ctx.invoke(session_run, session_id=sid, max_steps=max_steps, max_workers=max_workers,
+                   assume_yes=assume_yes)
+    except SystemExit as e:
+        if e.code not in (0, None):
+            console.print(f"Session [cyan]{sid}[/] was created but not run. Start it later with "
+                          f"[cyan]droidreaver session run {sid}[/].")
+            raise
+
+    console.rule("[bold cyan]3/3 Report")
+    if output is None:
+        output = Path.cwd() / f"{_SAFE_NAME.sub('_', package_name)}-{sid}-report.md"
+    ctx.invoke(session_report, session_id=sid, fmt="md", output=output)
+
+
+# -- agent setup ------------------------------------------------------------------
+
+PROVIDERS = ("zai", "openai-compatible", "mock")
+
+# Suggested prices for `agent setup` only (maintainer decision, revises D6). They are
+# copied into droidreaver.toml, which stays the only source used for accounting, so a
+# price change never silently alters an existing config. USD per 1M tokens.
+PRICES_CHECKED = "2026-12-13"
+PRICES_SOURCE = {"zai": "https://docs.z.ai/guides/overview/pricing"}
+KNOWN_PRICES: dict[str, dict[str, dict[str, str]]] = {
+    "zai": {
+        "glm-4.6": {"input": "0.6", "cached": "0.11", "output": "2.2"},
+        "glm-4.7": {"input": "0.6", "cached": "0.11", "output": "2.2"},
+        "glm-4.5": {"input": "0.6", "cached": "0.11", "output": "2.2"},
+        "glm-4.5-air": {"input": "0.2", "cached": "0.03", "output": "1.1"},
+    },
+}
+
+
+def _price(value: str | None, name: str, *, required: bool) -> float | None:
+    if value is None or str(value).strip() == "":
+        if required:
+            raise click.BadParameter("a price is required", param_hint=name)
+        return None
+    try:
+        d = Decimal(str(value).strip())
+    except InvalidOperation:
+        raise click.BadParameter(f"not a number: {value!r}", param_hint=name) from None
+    if d < 0:
+        raise click.BadParameter("must not be negative", param_hint=name)
+    return float(d)
+
+
+@click.group("agent")
+def agent_group() -> None:
+    """Model provider setup for the analysis agent."""
+
+
+@agent_group.command("setup")
+@click.option("--provider", type=click.Choice(PROVIDERS), default=None, help="Model provider")
+@click.option("--model", default=None, help="Model name, e.g. glm-4.6")
+@click.option("--base-url", default=None, help="API base URL (required for openai-compatible)")
+@click.option("--input-price", default=None, help="USD per 1M input tokens")
+@click.option("--output-price", default=None, help="USD per 1M output tokens")
+@click.option("--cached-price", default=None, help="USD per 1M cached input tokens (optional)")
+@click.option("--no-pricing", is_flag=True, help="Skip pricing (token budgets only)")
+@click.option("--yes", "-y", "assume_yes", is_flag=True, help="Replace an existing [agent] section without asking")
+def agent_setup(
+    provider: str | None,
+    model: str | None,
+    base_url: str | None,
+    input_price: str | None,
+    output_price: str | None,
+    cached_price: str | None,
+    no_pricing: bool,
+    assume_yes: bool,
+) -> None:
+    """Write the [agent] section of droidreaver.toml (asks for anything not given).
+
+    For known Z.ai models the prices are filled in from the provider's pricing
+    page (date shown); check them, and override with --input-price etc. They
+    are copied into the config, which is what accounting uses. API keys are
+    never written to the config: set the environment variable this command names.
+    """
+    from droidreaver.config import (
+        config_path_of,
+        ensure_config,
+        load_config,
+        save_config,
+    )
+    from droidreaver.providers.factory import PRESETS
+
+    interactive = sys.stdin.isatty()
+    ensure_config()
+    cfg = load_config()
+    existing = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else None
+    if existing and existing.get("provider") and not assume_yes:
+        console.print(f"Current: provider {existing.get('provider')}, model {existing.get('model')}")
+        if not interactive or not click.confirm("Replace the current [agent] settings", default=False):
+            console.print("[yellow]Unchanged.[/] Pass --yes to replace them non-interactively.")
+            sys.exit(1)
+
+    def ask(value, prompt, **kw):
+        if value is not None:
+            return value
+        if not interactive:
+            if "default" in kw:
+                return kw["default"]
+            raise click.UsageError(f"{prompt} is required when not running interactively")
+        return click.prompt(prompt, **kw)
+
+    provider = ask(provider, "Provider", type=click.Choice(PROVIDERS), default="zai")
+    model = ask(model, "Model", default="glm-4.6" if provider == "zai" else None)
+    section: dict = {"provider": provider, "model": model}
+    if provider == "openai-compatible":
+        base_url = ask(base_url, "API base URL (https://...)")
+    if base_url:
+        if not base_url.startswith("https://"):
+            raise click.BadParameter("must start with https://", param_hint="--base-url")
+        section["base_url"] = base_url
+
+    if provider != "mock" and not no_pricing:
+        known = KNOWN_PRICES.get(provider, {}).get(str(model).lower()) if input_price is None else None
+        if known:
+            console.print(f"Known prices for {escape(model)} (USD per 1M tokens, checked {PRICES_CHECKED} at "
+                          f"{PRICES_SOURCE[provider]}): input {known['input']}, cached {known['cached']}, "
+                          f"output {known['output']}. Check them; prices change.")
+            if not interactive:
+                input_price, output_price = known["input"], output_price or known["output"]
+                cached_price = cached_price if cached_price is not None else known["cached"]
+        elif interactive and input_price is None:
+            console.print("Prices in USD per 1 million tokens, from the provider's current pricing page. "
+                          "Leave input empty to skip pricing (token budgets only).")
+        inp = _price(ask(input_price, "Input price", default=known["input"] if known else ""),
+                     "--input-price", required=False)
+        if inp is not None:
+            out = _price(ask(output_price, "Output price", **({"default": known["output"]} if known else {})),
+                         "--output-price", required=True)
+            cached = _price(ask(cached_price, "Cached input price (empty if not offered)",
+                                default=known["cached"] if known else ""),
+                            "--cached-price", required=False)
+            pricing = {"input_per_mtok": inp, "output_per_mtok": out}
+            if cached is not None:
+                pricing["cached_input_per_mtok"] = cached
+            section["pricing"] = {model: pricing}
+
+    cfg["agent"] = section
+    path = save_config(cfg)
+    lines = [f"[bold]Provider[/]  {provider}", f"[bold]Model[/]     {model}"]
+    if "pricing" in section:
+        p = section["pricing"][model]
+        lines.append(f"[bold]Pricing[/]   in ${p['input_per_mtok']} / out ${p['output_per_mtok']}"
+                     + (f" / cached ${p['cached_input_per_mtok']}" if "cached_input_per_mtok" in p else "")
+                     + " per 1M tokens")
+    else:
+        lines.append("[bold]Pricing[/]   none: use --max-tokens budgets")
+    lines.append(f"[bold]Saved to[/]  {config_path_of(cfg) if path is None else path}")
+    console.print(Panel("\n".join(lines), title="Agent settings", border_style="cyan"))
+
+    if provider in PRESETS:
+        env = PRESETS[provider].key_env
+        if os.environ.get(env):
+            console.print(f"[green]{env} is set.[/]")
+        else:
+            console.print(f"[yellow]{env} is not set.[/] Set it in your shell before running an assessment:")
+            console.print(f"  PowerShell (this window):  [cyan]$env:{env} = \"<your key>\"[/]")
+            console.print(f"  PowerShell (permanent):    [cyan]setx {env} \"<your key>\"[/]  (open a new window after)")
+            console.print(f"  bash/zsh:                  [cyan]export {env}=<your key>[/]")
+    console.print("Next: [cyan]droidreaver assess <apk> --package <id> --authorized-by <who> --budget-usd 0.50[/]")

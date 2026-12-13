@@ -12,6 +12,8 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 - `resources.arsc` decoding: `apk.manifest` resolves resource references, and the new `apk.network_config` tool decodes the network security config.
 - Code navigation through the installed JADX: `code.decompile`, `code.list`, `code.search` and `code.read`. Tools whose prerequisites are not installed are not offered to the agent.
 - Skills for code-level review (code navigation, exported component code, data storage, WebViews, cryptography, hardcoded secrets) and updated triage and network-config skills.
+- Flat delegation (`session run --workers N`, off by default): the agent can hand bounded tasks to workers that run one at a time, each with its own step limit and a share of the remaining budget, and no delegation of their own. Workers are listed in `session show` and in the report (report format 3).
+- `droidreaver assess` runs init, the agent and the report in one command; `droidreaver agent setup` writes the `[agent]` config; `session show / run / budget / model-check / report / stop` use the latest session when no ID is given (`stop` asks first).
 
 ## [0.2.1] - 2026-10-30
 

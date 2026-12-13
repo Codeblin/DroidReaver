@@ -14,6 +14,12 @@ Money is stored as integer micro-USD. Outstanding reservations from a crashed
 run are charged, never replayed (``reconcile_interrupted``).
 
 Limits only change by explicit operator action, and each change is an event.
+
+Delegated workers (M5) get an allocation carved out of the remaining work
+budget when they are created (``create_worker``). Until a worker ends, the
+unspent part of its allocation is earmarked: other actors cannot reserve it, and
+the worker itself cannot reserve more than its allocation. So two workers can
+never spend the same remaining budget.
 """
 
 from __future__ import annotations
@@ -24,7 +30,13 @@ from decimal import Decimal
 from enum import Enum
 from typing import Any
 
-from droidreaver.assessment.models import Event, new_id, utc_now
+from droidreaver.assessment.models import (
+    WORKER_ACTIVE,
+    Event,
+    WorkerStatus,
+    new_id,
+    utc_now,
+)
 from droidreaver.assessment.store import SessionState
 from droidreaver.providers.base import Pricing, Usage, UsageSource
 
@@ -150,17 +162,35 @@ class Ledger:
     # -- accounting ----------------------------------------------------------
 
     @staticmethod
-    def _committed(c) -> tuple[int, int]:
-        """Cost and tokens already spent or set aside (micro-USD, tokens)."""
-        row = c.execute(
+    def _committed(c, actor: str | None = None) -> tuple[int, int]:
+        """Cost and tokens already spent or set aside (micro-USD, tokens), optionally for one actor."""
+        sql = (
             "SELECT"
             " COALESCE(SUM(CASE WHEN status = 'reserved' THEN COALESCE(reserved_cost_micros, 0)"
             "                   ELSE COALESCE(cost_micros, 0) END), 0) AS cost,"
             " COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_tokens"
             "                   ELSE COALESCE(charged_tokens, 0) END), 0) AS tokens"
             " FROM usage_ledger WHERE status != 'released'"
-        ).fetchone()
+        )
+        row = c.execute(sql + " AND actor = ?", (actor,)).fetchone() if actor else c.execute(sql).fetchone()
         return int(row["cost"]), int(row["tokens"])
+
+    @classmethod
+    def _earmarked(cls, c, *, exclude: str | None = None) -> tuple[int, int]:
+        """Unspent allocations of active workers (other than ``exclude``)."""
+        cost = tokens = 0
+        active = [s.value for s in WORKER_ACTIVE]
+        for w in c.execute(
+            "SELECT id, alloc_cost_micros, alloc_tokens FROM workers WHERE status IN (?, ?)", active
+        ):
+            if w["id"] == exclude:
+                continue
+            spent_cost, spent_tokens = cls._committed(c, w["id"])
+            if w["alloc_cost_micros"] is not None:
+                cost += max(w["alloc_cost_micros"] - spent_cost, 0)
+            if w["alloc_tokens"] is not None:
+                tokens += max(w["alloc_tokens"] - spent_tokens, 0)
+        return cost, tokens
 
     def reserve(
         self,
@@ -186,8 +216,12 @@ class Ledger:
         exhausted: str | None = None
         with self.state._tx() as c:
             spent_cost, spent_tokens = self._committed(c)
+            held_cost, held_tokens = self._earmarked(c, exclude=actor)
+            spent_cost += held_cost
+            spent_tokens += held_tokens
             keep = 0 if purpose is Purpose.CLOSING else limits.closing_reserve_pct
-            if limits.max_cost_micros is not None:
+            exhausted = self._allocation_problem(c, actor, cost, tokens)
+            if exhausted is None and limits.max_cost_micros is not None:
                 available = limits.max_cost_micros * (100 - keep) // 100
                 if spent_cost + (cost or 0) > available:
                     exhausted = (
@@ -233,6 +267,96 @@ class Ledger:
         if exhausted:
             raise BudgetExhausted(exhausted)
         return res
+
+    def _allocation_problem(self, c, actor: str, cost: int | None, tokens: int) -> str | None:
+        """Why a worker may not reserve this much, or None. Non-workers have no allocation."""
+        w = c.execute("SELECT status, alloc_cost_micros, alloc_tokens FROM workers WHERE id = ?",
+                      (actor,)).fetchone()
+        if w is None:
+            return None
+        if WorkerStatus(w["status"]) is not WorkerStatus.RUNNING:
+            return f"worker {actor} is {w['status']}; no new model calls"
+        spent_cost, spent_tokens = self._committed(c, actor)
+        if w["alloc_cost_micros"] is not None and spent_cost + (cost or 0) > w["alloc_cost_micros"]:
+            return (f"worker allocation (cost): {micros_to_usd(spent_cost)} committed + "
+                    f"{micros_to_usd(cost)} requested > {micros_to_usd(w['alloc_cost_micros'])}")
+        if w["alloc_tokens"] is not None and spent_tokens + tokens > w["alloc_tokens"]:
+            return f"worker allocation (tokens): {spent_tokens} committed + {tokens} requested > {w['alloc_tokens']}"
+        return None
+
+    # -- delegated workers -----------------------------------------------------
+
+    def create_worker(
+        self,
+        *,
+        objective: str,
+        areas: list[str],
+        skills: list[str],
+        context: list[str],
+        max_steps: int,
+        share_pct: int,
+        actor: str = "root",
+    ) -> dict[str, Any]:
+        """Queue a worker with an allocation of ``share_pct`` of the remaining work budget.
+
+        The allocation is computed and stored in one transaction, so it can only
+        come out of budget nobody else has committed or earmarked.
+        """
+        if not 1 <= share_pct <= 100:
+            raise LedgerError("share must be between 1 and 100 percent")
+        if max_steps < 1:
+            raise LedgerError("a worker needs at least one step")
+        limits = self.limits()
+        if limits.max_cost_micros is None and limits.max_tokens is None:
+            raise LedgerError("a worker needs a token or money limit on the session")
+        wid = new_id("w")
+        with self.state._tx() as c:
+            spent_cost, spent_tokens = self._committed(c)
+            held_cost, held_tokens = self._earmarked(c)
+            keep = limits.closing_reserve_pct
+            alloc_cost = alloc_tokens = None
+            problem = None
+            if limits.max_cost_micros is not None:
+                free = limits.max_cost_micros * (100 - keep) // 100 - spent_cost - held_cost
+                alloc_cost = max(free, 0) * share_pct // 100
+                if alloc_cost <= 0:
+                    problem = "no work budget (cost) left to allocate"
+            if limits.max_tokens is not None:
+                free = limits.max_tokens * (100 - keep) // 100 - spent_tokens - held_tokens
+                alloc_tokens = max(free, 0) * share_pct // 100
+                if alloc_tokens <= 0:
+                    problem = "no work budget (tokens) left to allocate"
+            if problem is None:
+                c.execute(
+                    "INSERT INTO workers(id, session_id, objective, areas_json, skills_json, context_json,"
+                    " status, max_steps, alloc_cost_micros, alloc_tokens, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, self._session_id, objective, json.dumps(areas), json.dumps(skills),
+                     json.dumps(context), WorkerStatus.QUEUED.value, max_steps, alloc_cost, alloc_tokens,
+                     utc_now()),
+                )
+            self.state._append_event(
+                c,
+                Event(
+                    session_id=self._session_id,
+                    actor=actor,
+                    action="worker.created" if problem is None else "worker.refused",
+                    result="queued" if problem is None else "refused",
+                    correlation_id=wid if problem is None else "",
+                    data={"objective": objective[:200], "max_steps": max_steps, "share_pct": share_pct,
+                          "alloc_cost_usd": micros_to_usd(alloc_cost), "alloc_tokens": alloc_tokens,
+                          **({"reason": problem} if problem else {})},
+                ),
+            )
+        if problem:
+            raise BudgetExhausted(problem)
+        worker = self.state.worker(wid)
+        assert worker is not None
+        return worker
+
+    def worker_usage(self, worker_id: str) -> tuple[int, int]:
+        """(cost micro-USD, tokens) committed by one worker."""
+        return self._committed(self.state._conn, worker_id)
 
     def _close(
         self,
@@ -320,6 +444,7 @@ class Ledger:
         c = self.state._conn
         limits = self.limits()
         committed_cost, committed_tokens = self._committed(c)
+        held_cost, held_tokens = self._earmarked(c)
         row = c.execute(
             "SELECT"
             " COALESCE(SUM(CASE WHEN status != 'reserved' THEN COALESCE(cost_micros, 0) END), 0) AS settled_cost,"
@@ -366,4 +491,6 @@ class Ledger:
             "unpriced_calls": row["unpriced_calls"] or 0,
             "calls_by_status": by_status,
             "by_actor": by_actor,
+            "earmarked_cost_usd": micros_to_usd(held_cost),
+            "earmarked_tokens": held_tokens,
         }

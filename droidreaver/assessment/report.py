@@ -15,7 +15,7 @@ from droidreaver.assessment.depth import AREAS, profile_for
 from droidreaver.assessment.models import SessionStatus, ToolStatus, utc_now
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "2"
+REPORT_FORMAT_VERSION = "3"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
@@ -47,6 +47,32 @@ def _runs(state: SessionState) -> list[dict[str, Any]]:
             runs[-1].update(stopped_at=e.ts, reason=e.result, steps=e.data.get("steps"),
                             summary=e.data.get("summary", ""), detail=e.data.get("detail", ""))
     return runs
+
+
+def _workers(state: SessionState, observations: list[dict[str, Any]], usage: dict[str, Any]) -> list[dict[str, Any]]:
+    """Delegated tasks with counts taken from the records, not from worker prose."""
+    obs_by_actor: dict[str, int] = {}
+    for o in observations:
+        obs_by_actor[o["actor"]] = obs_by_actor.get(o["actor"], 0) + 1
+    cov_by_actor: dict[str, int] = {}
+    for c in state.coverage_history():
+        cov_by_actor[c["actor"]] = cov_by_actor.get(c["actor"], 0) + 1
+    q_by_actor: dict[str, int] = {}
+    for q in state.questions():
+        q_by_actor[q["actor"]] = q_by_actor.get(q["actor"], 0) + 1
+    out = []
+    for w in state.workers():
+        spent = usage["by_actor"].get(w["id"], {})
+        out.append({
+            "id": w["id"], "objective": w["objective"], "areas": w["areas"], "status": w["status"],
+            "stop_reason": w["stop_reason"], "steps": w["steps"], "max_steps": w["max_steps"],
+            "alloc_tokens": w["alloc_tokens"], "alloc_cost_micros": w["alloc_cost_micros"],
+            "calls": spent.get("calls", 0), "tokens": spent.get("tokens", 0), "cost_usd": spent.get("cost_usd"),
+            "observations": obs_by_actor.get(w["id"], 0), "coverage_records": cov_by_actor.get(w["id"], 0),
+            "questions": q_by_actor.get(w["id"], 0), "summary": w["summary"] or "",
+            "follow_ups": w["result"].get("follow_ups", []),
+        })
+    return out
 
 
 def _manifest_facts(invocations: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -104,6 +130,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         apk = [a.to_dict() for a in state.artifacts(kind="apk")]
         coverage = _coverage(state, s.depth)
         skills_used = _skills_used(state)
+        workers = _workers(state, observations, usage)
 
     by_status: dict[str, int] = {}
     tools_used: dict[str, str] = {}
@@ -146,6 +173,10 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         if c["expected"]:
             cov_counts[c["status"]] = cov_counts.get(c["status"], 0) + 1
 
+    unfinished = [w["id"] for w in workers if w["status"] != "completed"]
+    if unfinished:
+        limitations.append(f"{len(unfinished)} worker task(s) did not complete: {', '.join(unfinished)}.")
+
     open_q = [q for q in questions if q["status"] == "open"]
     return {
         "format_version": REPORT_FORMAT_VERSION,
@@ -167,6 +198,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
             "tool_invocations": len(invocations),
             "tool_invocations_by_status": dict(sorted(by_status.items())),
             "agent_runs": len(runs),
+            "workers": len(workers),
             "coverage_expected": len(profile_for(s.depth).areas),
             "coverage_by_status": dict(sorted(cov_counts.items())),
         },
@@ -174,6 +206,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         "skills_used": skills_used,
         "tools_used": dict(sorted(tools_used.items())),
         "runs": runs,
+        "workers": workers,
         "observations": obs_out,
         "findings": [],
         "questions": questions,
@@ -257,6 +290,24 @@ def render_markdown(report: dict[str, Any]) -> str:
             w(f"| {r['started_at']} | {_md_escape(r['provider'])}/{_md_escape(r['model'])} | "
               f"{r['steps'] if r['steps'] is not None else '-'} | {_md_escape(r['reason'])} |")
         w("")
+
+    if report["workers"]:
+        w("## Workers")
+        w("")
+        w("| Worker | Objective *(model-written)* | Status | Steps | Tokens | Observations | Coverage | Questions |")
+        w("|---|---|---|---|---|---|---|---|")
+        for wk in report["workers"]:
+            w(f"| `{wk['id']}` | {_md_escape(wk['objective'])} | {wk['status']}"
+              + (f" ({wk['stop_reason']})" if wk["stop_reason"] and wk["status"] != "completed" else "")
+              + f" | {wk['steps']}/{wk['max_steps']} | {wk['tokens']:,} | {wk['observations']} | "
+              f"{wk['coverage_records']} | {wk['questions']} |")
+        w("")
+        ups = [(wk["id"], f) for wk in report["workers"] for f in wk["follow_ups"]]
+        if ups:
+            w("Suggested follow-ups *(model-written)*:")
+            for wid, f in ups:
+                w(f"- `{wid}`: {_md_escape(f)}")
+            w("")
 
     w("## Coverage")
     w("")

@@ -330,6 +330,18 @@ droidreaver console               # resume device + target workflow
 | `droidreaver config` | Show `droidreaver.toml` |
 | `droidreaver config set <key> <value>` | Update a setting |
 
+### AI-assisted static assessment (preview)
+
+Read-only static analysis of an APK you are authorized to test, by a model you configure. Tool results about the APK, redacted for secrets, are sent to that provider; see [THREAT_MODEL.md](THREAT_MODEL.md#model-provider-data).
+
+| Command | Description |
+|---------|-------------|
+| `droidreaver agent setup` | Write the `[agent]` config (provider, model, prices; known Z.ai prices are filled in for you to check); names the API key environment variable |
+| `droidreaver assess <apk> --package <id> --authorized-by <who> --budget-usd 0.50` | Create a session, run the agent and write a Markdown report in one go |
+| `droidreaver session show / run / budget / report / stop [ID]` | Step-by-step control; without an ID they use the latest session |
+
+Findings are never confirmed automatically: the report lists unverified observations with their evidence for a tester to review.
+
 ## Profiles
 
 Profiles are curated tool bundles for one-command setup with `droidreaver up --profile NAME`:
