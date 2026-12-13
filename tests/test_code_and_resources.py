@@ -9,6 +9,7 @@ import sys
 import textwrap
 import zipfile
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 
@@ -164,7 +165,9 @@ def test_network_config_is_decoded_with_sources(state) -> None:
     assert kinds == {"network-config", "network-config-xml"}
     read = _gw(state).invoke("artifact.read", {"artifact": next(
         a for a in r.artifacts if state.artifact(a).kind == "network-config-xml")})
-    assert read.ok and "legacy.example.com" in read.data["text"]
+    assert read.ok
+    domains = [d.text for d in ElementTree.fromstring(read.data["text"]).iter("domain")]
+    assert domains == ["legacy.example.com", "10.0.2.2", "api.example.com"]
 
 
 def test_network_config_defaults_when_none_is_set(store, tmp_path) -> None:
