@@ -18,9 +18,18 @@ M5 adds flat delegation: when the operator allows workers, the root gets a
 ``delegate`` tool. A worker is the same loop with a task-local briefing (its
 objective, assigned areas and the references the root passed, not the root's
 history), its own actor ID, a budget allocation carved out of the remaining work
-budget, and no ``delegate`` tool. Workers run one at a time; they suggest
-follow-ups, only the root delegates. Everything a worker records is durable the
-moment it is recorded, so a worker that stops early loses nothing.
+budget, and no ``delegate`` tool. Workers suggest follow-ups; only the root
+delegates. Everything a worker records is durable the moment it is recorded, so
+a worker that stops early loses nothing.
+
+Workers run one at a time unless the operator allows parallel workers
+(``AgentLimits.max_parallel_workers``). Then the ``delegate`` calls of one root
+turn run in a bounded thread pool, each worker on its own SQLite connection. The
+ledger's ``BEGIN IMMEDIATE`` reservations and earmarks keep their allocations
+apart; identical tool calls are serialized so a tool runs once and the other
+actors reuse its result. While it waits, the root watches the session status: a
+pause or stop from another process, or Ctrl+C, cancels the shared token so every
+running worker stops at its next step.
 
 A stopped run pauses the session so the operator can raise the budget and
 resume, or end it with ``session stop``.
@@ -29,13 +38,17 @@ resume, or end it with ``session stop``.
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
 from droidreaver.assessment.budget import LedgerError, Purpose, micros_to_usd
 from droidreaver.assessment.depth import AREAS, CoverageStatus, profile_for
-from droidreaver.assessment.gateway import ToolGateway, get_spec
+from droidreaver.assessment.gateway import ACTIVE_STATUSES, ToolGateway, get_spec
 from droidreaver.assessment.llm import AccountedModel, SessionInactive
 from droidreaver.assessment.models import Event, SessionStatus, ToolStatus, WorkerStatus
 from droidreaver.assessment.runlock import runner_lock
@@ -50,6 +63,7 @@ from droidreaver.providers.base import (
     Role,
     ToolCall,
     ToolDef,
+    estimate_input_tokens,
 )
 
 ACTOR = "root"
@@ -74,6 +88,11 @@ OBJECTIVE_MAX = 1000
 FOLLOW_UP_MAX = 500
 MAX_FOLLOW_UPS = 5
 MAX_CONTEXT_REFS = 20
+MAX_PARALLEL_WORKERS = 4
+# Size allowance for a worker's task briefing when estimating what its calls cost.
+WORKER_BRIEFING_CHARS = 4000
+# How often the root checks the session status while it waits for parallel workers.
+WORKER_POLL_S = 0.5
 
 
 class StopReason(str, Enum):
@@ -97,6 +116,8 @@ class AgentLimits:
     max_workers: int = 0  # workers the root may create per run; 0 disables delegation
     worker_max_steps: int = 12  # upper bound for one worker's model calls
     worker_max_share_pct: int = 50  # largest share of the remaining work budget one worker may get
+    max_parallel_workers: int = 1  # workers that may run at the same time; 1 runs them one after another
+    worker_min_calls: int = 2  # a worker's allocation covers at least this many worst-case calls; 0 = no floor
 
     def to_dict(self) -> dict[str, int]:
         return dict(self.__dict__)
@@ -348,6 +369,43 @@ def _fit(payload: dict[str, Any], limit: int) -> str:
     return json.dumps(payload, default=str, sort_keys=True)[:limit]
 
 
+class CallLog:
+    """Tool calls made during one run, shared by the root and its workers (thread-safe).
+
+    ``slot(key)`` serializes identical calls: a second actor asking for the same
+    call while it runs waits for it and then reuses the stored result, so the
+    tool runs once even when workers run in parallel.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._calls: dict[str, tuple[int, str]] = {}
+        self._slots: dict[str, threading.Lock] = {}
+
+    def get(self, key: str) -> tuple[int, str]:
+        with self._lock:
+            return self._calls.get(key, (0, ""))
+
+    def put(self, key: str, count: int, invocation_id: str) -> None:
+        with self._lock:
+            self._calls[key] = (count, invocation_id)
+
+    @contextmanager
+    def slot(self, key: str) -> Iterator[None]:
+        with self._lock:
+            lock = self._slots.setdefault(key, threading.Lock())
+        with lock:
+            yield
+
+
+@dataclass
+class _PendingWorker:
+    """A worker submitted to the pool; the root collects its result at the end of the turn."""
+
+    worker_id: str
+    future: Future
+
+
 class SupervisedAgent:
     def __init__(
         self,
@@ -360,7 +418,7 @@ class SupervisedAgent:
         cancel: CancelToken | None = None,
         skills: SkillLibrary | None = None,
         actor: str = ACTOR,
-        seen_calls: dict[str, tuple[int, str]] | None = None,
+        calls: CallLog | None = None,
     ) -> None:
         self.actor = actor
         self.state = state
@@ -382,14 +440,20 @@ class SupervisedAgent:
         self._tool_defs = tuple(_gateway_tool_def(t) for t in tools) + self._internal_defs()
         # Shared with workers: an identical tool call is run once per session-run; another actor
         # gets the stored result instead of a second invocation.
-        self._seen_calls: dict[str, tuple[int, str]] = seen_calls if seen_calls is not None else {}
+        self._calls = calls if calls is not None else CallLog()
         self._own_calls: set[str] = set()
         self._workers_run = 0
+        self._pool: ThreadPoolExecutor | None = None
+        self._inactive = ""  # set when the root cancels the run because the session left the running state
         self._result = RunResult(StopReason.MAX_STEPS, SessionStatus.RUNNING, 0)
 
     @property
     def delegation(self) -> bool:
         return self.limits.max_workers > 0
+
+    @property
+    def parallel(self) -> int:
+        return max(1, min(self.limits.max_parallel_workers, MAX_PARALLEL_WORKERS, self.limits.max_workers or 1))
 
     def _internal_defs(self) -> tuple[ToolDef, ...]:
         defs = tuple(INTERNAL_TOOLS.values())
@@ -461,6 +525,9 @@ class SupervisedAgent:
             lines += ["", (f"Workers available this run: {self.limits.max_workers}, up to "
                            f"{self.limits.worker_max_steps} steps and {self.limits.worker_max_share_pct}% of the "
                            "remaining work budget each.")]
+            if self.parallel > 1:
+                lines.append(f"Several delegate calls in one turn run in parallel, up to {self.parallel} at a "
+                             "time. Give parallel workers separate areas.")
         lines += ["", "Begin."]
         return "\n".join(lines)
 
@@ -584,7 +651,11 @@ class SupervisedAgent:
         spec = get_spec(tool)
         normalized = spec.normalized(args) if spec else args
         key = tool + json.dumps(normalized, sort_keys=True, default=str)
-        count, previous = self._seen_calls.get(key, (0, ""))
+        with self._calls.slot(key):
+            return self._run_tool(tool, args, key)
+
+    def _run_tool(self, tool: str, args: dict[str, Any], key: str) -> tuple[dict[str, Any], bool]:
+        count, previous = self._calls.get(key)
         if previous and key not in self._own_calls:
             # Another actor (root or an earlier worker) already ran this exact call: hand over its
             # stored result instead of running the tool again.
@@ -604,9 +675,9 @@ class SupervisedAgent:
             self._event("agent.tool_refused", "refused", tool=tool, reason="repeated call", previous=previous)
             return {"status": "refused", "error": f"identical call already made: {previous}; reuse that result"}, False
 
-        result = self.gateway.invoke(tool, args)
+        result = self.gateway.invoke(tool, args, actor=self.actor)
         self._own_calls.add(key)
-        self._seen_calls[key] = (count + 1, result.invocation_id)
+        self._calls.put(key, count + 1, result.invocation_id)
         arts = [{"id": a, "kind": (ref.kind if (ref := self.state.artifact(a)) else "?")} for a in result.artifacts]
         payload = {
             "invocation_id": result.invocation_id,
@@ -656,21 +727,36 @@ class SupervisedAgent:
     def _run_locked(self) -> RunResult:
         self._start()
         messages: list[Message] = [Message(Role.SYSTEM, self._system_prompt()), Message(Role.USER, self._briefing())]
+        if self.delegation and self.parallel > 1:
+            self._pool = ThreadPoolExecutor(max_workers=self.parallel, thread_name_prefix="droidreaver-worker")
         try:
             reason, detail = self._loop(messages)
             if reason is StopReason.BUDGET:
                 self._closing_turn(messages)
         except BaseException as e:
             self._event("agent.error", "error", error=f"{type(e).__name__}: {e}")
+            self._shutdown_pool(f"run aborted: {type(e).__name__}")
             self._close(StopReason.PROVIDER_ERROR, f"internal error: {type(e).__name__}")
             raise
+        self._shutdown_pool("")
         return self._close(reason, detail)
+
+    def _shutdown_pool(self, reason: str) -> None:
+        """Stop and wait for every worker thread, so none outlives the run (or its lock)."""
+        if self._pool is None:
+            return
+        if reason:
+            self.cancel.cancel(self.cancel.reason or reason)
+        self._pool.shutdown(wait=True)
+        self._pool = None
 
     def _loop(self, messages: list[Message]) -> tuple[StopReason, str]:
         """Model/tool turns until a stop condition. Shared by the root and workers."""
         idle = 0
         while True:
             if self.cancel.cancelled:
+                if self._inactive:
+                    return StopReason.SESSION_INACTIVE, self._inactive
                 return StopReason.CANCELLED, self.cancel.reason
             if self._result.steps >= self.limits.max_steps:
                 return StopReason.MAX_STEPS, ""
@@ -700,12 +786,21 @@ class SupervisedAgent:
 
             progress = False
             finished = False
+            outcomes: list[tuple[ToolCall, Any, bool]] = []
             for call in response.tool_calls:
                 if self.cancel.cancelled:
                     break
                 payload, made = self._dispatch(call, closing=False)
-                progress = progress or made
+                outcomes.append((call, payload, made))
                 finished = finished or (call.name == "finish")
+            # Parallel workers started in this turn: wait for all of them before the next model call.
+            pending = [p for _, p, _ in outcomes if isinstance(p, _PendingWorker)]
+            if pending:
+                self._wait_for(pending)
+            for call, payload, made in outcomes:
+                if isinstance(payload, _PendingWorker):
+                    payload, made = self._collect(payload.future.result())
+                progress = progress or made
                 messages.append(self._tool_message(call, payload))
             if finished:
                 return StopReason.FINISHED, ""
@@ -760,20 +855,71 @@ class SupervisedAgent:
         if problem:
             self._event("worker.refused", "refused", reason=problem)
             return {"status": "rejected", "error": problem}, False
+        min_cost, min_tokens = self._worker_floor()
         try:
             worker = self.model.ledger.create_worker(
                 objective=objective, areas=list(areas), skills=list(skills), context=list(context),
                 max_steps=max_steps, share_pct=share, actor=self.actor,
+                min_cost_micros=min_cost, min_tokens=min_tokens,
             )
         except LedgerError as e:
             return {"status": "refused", "error": str(e)}, False
         self._workers_run += 1
         self._result.workers.append(worker["id"])
-        agent = WorkerAgent(self, worker)
-        outcome = agent.execute()
+        if self._pool is not None:
+            # Collected by _loop at the end of this turn, after every delegate call of the turn is started.
+            pending = _PendingWorker(worker["id"], self._pool.submit(self._run_worker, worker))
+            return pending, False  # type: ignore[return-value]
+        return self._collect(self._run_worker(worker))
+
+    def _worker_floor(self) -> tuple[int | None, int | None]:
+        """Smallest allocation that pays for ``worker_min_calls`` worst-case calls of a fresh worker."""
+        calls = self.limits.worker_min_calls
+        if calls <= 0:
+            return None, None
+        defs = tuple(_gateway_tool_def(t) for t in self._tools) + WorkerAgent.worker_defs()
+        probe = ModelRequest(
+            (Message(Role.SYSTEM, WORKER_SYSTEM_PROMPT), Message(Role.USER, "x" * WORKER_BRIEFING_CHARS)),
+            self.limits.max_output_tokens, defs,
+        )
+        input_tokens = estimate_input_tokens(probe)
+        pricing = self.model.pricing
+        cost = calls * pricing.max_cost_micros(input_tokens, self.limits.max_output_tokens) if pricing else None
+        return cost, calls * (input_tokens + self.limits.max_output_tokens)
+
+    def _run_worker(self, worker: dict[str, Any]) -> dict[str, Any]:
+        """Run one worker on its own SQLite connection (it may be in a pool thread)."""
+        state = SessionState(self.state.dir)
+        try:
+            return WorkerAgent(self, worker, state).execute()
+        finally:
+            state.close()
+
+    def _collect(self, outcome: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         self._result.follow_ups.extend(outcome.get("follow_ups", []))
-        made = bool(outcome["observations"] or outcome["coverage"] or outcome["questions"])
-        return outcome, made
+        return outcome, bool(outcome["observations"] or outcome["coverage"] or outcome["questions"])
+
+    def _wait_for(self, pending: list[_PendingWorker]) -> None:
+        """Wait for parallel workers, passing a pause or stop of the session on to them.
+
+        A pause or stop from another process changes the session status; the root
+        cancels the shared token so every running worker stops at its next step
+        instead of at its next model call. Ctrl+C cancels the same token.
+        """
+        futures = {p.future for p in pending}
+        while futures:
+            done, futures = wait(futures, timeout=WORKER_POLL_S, return_when=FIRST_COMPLETED)
+            crashed = [f for f in done if f.exception() is not None]
+            if crashed and futures and not self.cancel.cancelled:
+                # The run ends with the worker's error; stop the others rather than let them spend.
+                self.cancel.cancel(f"a worker failed: {type(crashed[0].exception()).__name__}")
+            if futures and not self.cancel.cancelled:
+                status = self.state.session().status
+                if status not in ACTIVE_STATUSES:
+                    self._inactive = f"session is {status.value}"
+                    self._event("worker.cancel_requested", "ok", reason=self._inactive,
+                                workers=[p.worker_id for p in pending if not p.future.done()])
+                    self.cancel.cancel(self._inactive)
 
     # -- closing ---------------------------------------------------------------
 
@@ -844,30 +990,37 @@ _WORKER_END = {
 class WorkerAgent(SupervisedAgent):
     """One delegated task. Same loop and rules as the root, with a task-local context.
 
-    It runs inside the root's run (the root holds the runner lock), spends only
-    its own allocation (enforced by the ledger under its worker ID), shares the
-    root's cancel token and tool-call de-duplication, and has no delegate tool:
-    a worker cannot create workers. It never changes the session status.
+    It runs inside the root's run (the root holds the runner lock), on its own
+    SQLite connection (it may run in a pool thread next to other workers), spends
+    only its own allocation (enforced by the ledger under its worker ID), shares
+    the root's cancel token and tool-call de-duplication, and has no delegate
+    tool: a worker cannot create workers. It never changes the session status.
     """
 
-    def __init__(self, root: SupervisedAgent, worker: dict[str, Any]) -> None:
+    def __init__(self, root: SupervisedAgent, worker: dict[str, Any], state: SessionState | None = None) -> None:
         self.worker = worker
-        limits = AgentLimits(**{**root.limits.to_dict(), "max_steps": worker["max_steps"], "max_workers": 0})
+        state = state or root.state
+        limits = AgentLimits(**{**root.limits.to_dict(), "max_steps": worker["max_steps"], "max_workers": 0,
+                                "max_parallel_workers": 1})
         super().__init__(
-            root.state,
-            root.model.for_actor(worker["id"]),
-            gateway=root.gateway,
+            state,
+            root.model.for_actor(worker["id"], state),
+            gateway=root.gateway.with_state(state),
             limits=limits,
             tools=root._tools,
             cancel=root.cancel,
             skills=root.skills,
             actor=worker["id"],
-            seen_calls=root._seen_calls,
+            calls=root._calls,
         )
         self.unavailable_tools = root.unavailable_tools
 
-    def _internal_defs(self) -> tuple[ToolDef, ...]:
+    @staticmethod
+    def worker_defs() -> tuple[ToolDef, ...]:
         return tuple(d for n, d in INTERNAL_TOOLS.items() if n != "finish") + (WORKER_FINISH_TOOL,)
+
+    def _internal_defs(self) -> tuple[ToolDef, ...]:
+        return self.worker_defs()
 
     def _system_prompt(self) -> str:
         return WORKER_SYSTEM_PROMPT

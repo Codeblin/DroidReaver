@@ -12,6 +12,7 @@ change the policy.
 
 from __future__ import annotations
 
+import copy
 import json
 import shutil
 from dataclasses import dataclass, field
@@ -206,12 +207,22 @@ class ToolGateway:
         self.state = state
         self._prereq_check = prereq_check
 
+    def with_state(self, state: SessionState) -> ToolGateway:
+        """The same gateway (policy, prerequisite check) on another connection to the session.
+
+        SQLite connections belong to one thread; a worker thread gets its own.
+        """
+        clone = copy.copy(self)
+        clone.state = state
+        return clone
+
     def available(self, tool: str) -> bool:
         """True when ``tool`` is registered and every prerequisite is installed."""
         spec = get_spec(tool)
         return spec is not None and all(self._prereq_check(n) for n in spec.requires)
 
-    def invoke(self, tool: str, params: dict[str, Any] | None = None) -> ToolResult:
+    def invoke(self, tool: str, params: dict[str, Any] | None = None, *, actor: str = "system") -> ToolResult:
+        """Run ``tool``; the invocation is recorded under ``actor`` (``root``, a worker ID or ``system``)."""
         params = dict(params or {})
         session = self.state.session()
         invocation_id = new_id("i")
@@ -236,7 +247,7 @@ class ToolGateway:
                 error_category=category,
                 **extra,
             )
-            self.state.record_invocation(session.id, _loggable(params), result)
+            self.state.record_invocation(session.id, _loggable(params), result, actor=actor)
             return result
 
         def deny(category: ErrorCategory, summary: str, version: str = "") -> ToolResult:

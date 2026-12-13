@@ -15,7 +15,7 @@ from droidreaver.assessment.depth import AREAS, profile_for
 from droidreaver.assessment.models import SessionStatus, ToolStatus, utc_now
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "3"
+REPORT_FORMAT_VERSION = "4"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
@@ -60,6 +60,9 @@ def _workers(state: SessionState, observations: list[dict[str, Any]], usage: dic
     q_by_actor: dict[str, int] = {}
     for q in state.questions():
         q_by_actor[q["actor"]] = q_by_actor.get(q["actor"], 0) + 1
+    runs_by_actor: dict[str, int] = {}
+    for r in state.invocations():
+        runs_by_actor[r["actor"]] = runs_by_actor.get(r["actor"], 0) + 1
     out = []
     for w in state.workers():
         spent = usage["by_actor"].get(w["id"], {})
@@ -69,7 +72,8 @@ def _workers(state: SessionState, observations: list[dict[str, Any]], usage: dic
             "alloc_tokens": w["alloc_tokens"], "alloc_cost_micros": w["alloc_cost_micros"],
             "calls": spent.get("calls", 0), "tokens": spent.get("tokens", 0), "cost_usd": spent.get("cost_usd"),
             "observations": obs_by_actor.get(w["id"], 0), "coverage_records": cov_by_actor.get(w["id"], 0),
-            "questions": q_by_actor.get(w["id"], 0), "summary": w["summary"] or "",
+            "questions": q_by_actor.get(w["id"], 0), "tool_runs": runs_by_actor.get(w["id"], 0),
+            "summary": w["summary"] or "",
             "follow_ups": w["result"].get("follow_ups", []),
         })
     return out
@@ -294,12 +298,13 @@ def render_markdown(report: dict[str, Any]) -> str:
     if report["workers"]:
         w("## Workers")
         w("")
-        w("| Worker | Objective *(model-written)* | Status | Steps | Tokens | Observations | Coverage | Questions |")
-        w("|---|---|---|---|---|---|---|---|")
+        w("| Worker | Objective *(model-written)* | Status | Steps | Tokens | Tool runs | Observations | Coverage "
+          "| Questions |")
+        w("|---|---|---|---|---|---|---|---|---|")
         for wk in report["workers"]:
             w(f"| `{wk['id']}` | {_md_escape(wk['objective'])} | {wk['status']}"
               + (f" ({wk['stop_reason']})" if wk["stop_reason"] and wk["status"] != "completed" else "")
-              + f" | {wk['steps']}/{wk['max_steps']} | {wk['tokens']:,} | {wk['observations']} | "
+              + f" | {wk['steps']}/{wk['max_steps']} | {wk['tokens']:,} | {wk['tool_runs']} | {wk['observations']} | "
               f"{wk['coverage_records']} | {wk['questions']} |")
         w("")
         ups = [(wk["id"], f) for wk in report["workers"] for f in wk["follow_ups"]]

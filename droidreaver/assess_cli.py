@@ -59,6 +59,8 @@ def _provider_ready(budget_usd: str | None) -> None:
               help="Maximum model calls by the agent")
 @click.option("--workers", "max_workers", type=click.IntRange(0, 8), default=0, show_default=True,
               help="Workers the agent may delegate tasks to; 0 disables delegation")
+@click.option("--parallel", "max_parallel", type=click.IntRange(1, 4), default=1, show_default=True,
+              help="Workers that may run at the same time (with --workers)")
 @click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Report file (default: <package>-<session>-report.md in the current folder)")
 @click.option("--yes", "-y", "assume_yes", is_flag=True,
@@ -75,6 +77,7 @@ def assess(
     max_tokens: int | None,
     max_steps: int,
     max_workers: int,
+    max_parallel: int,
     output: Path | None,
     assume_yes: bool,
 ) -> None:
@@ -102,7 +105,7 @@ def assess(
     console.rule("[bold cyan]2/3 Agent run")
     try:
         ctx.invoke(session_run, session_id=sid, max_steps=max_steps, max_workers=max_workers,
-                   assume_yes=assume_yes)
+                   max_parallel=max_parallel, assume_yes=assume_yes)
     except SystemExit as e:
         if e.code not in (0, None):
             console.print(f"Session [cyan]{sid}[/] was created but not run. Start it later with "

@@ -1,6 +1,6 @@
 # M0 — Repository audit and gap analysis
 
-Status: living document. Last updated 2026-12-13 against branch `feat/m5-delegation` (v0.2.1; M1–M4 merged to `master`).
+Status: living document. Last updated 2026-12-13 against branch `feat/m5-parallel-workers` (v0.2.1; M1–M4 and M5 slice 1 merged to `master`).
 
 This is the M0 deliverable from `12-IMPLEMENTATION-ROADMAP.md`: what exists, what can be reused, what is missing, migration hazards, the proposed first change and the decisions needed from the maintainer. Update it as milestones land.
 
@@ -80,19 +80,19 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | D6 | Model pricing source | Entered by the operator under `[agent.pricing."<model>"]`. A money limit without pricing is refused. Revised 2026-12-13: `agent setup` fills in known Z.ai prices (dated, with source) as suggestions; they are copied into the config, which stays the only source accounting reads |
 | D7 | API key location | Environment only (`DROIDREAVER_ZAI_API_KEY`); a credential-looking key in `[agent]` is rejected |
 | D8 | Manifest parsing (resolves D2) | Stdlib binary-XML reader in `assessment/axml.py`; no apktool/aapt dependency. Resource references stay as IDs until `resources.arsc` support is needed |
+| D9 | How an agent run ends | Finishing completes the session; every other stop (steps, budget, no progress, provider error, Ctrl+C) pauses it so the operator can raise limits and resume, or end it with `session stop`. A run needs a token or money limit. Since M5 slice 2, `session pause` from another terminal pauses a running session the same way |
 | D10 | Code navigation | The operator's installed JADX (registry tool `jadx`) is run as a subprocess on the session's APK copy; sources are stored as one ZIP artifact and read by bounded list/search/read tools. Never installed by the agent (D3). Tools whose prerequisites are missing are not offered to the agent |
-| D9 | How an agent run ends | Finishing completes the session; every other stop (steps, budget, no progress, provider error, Ctrl+C) pauses it so the operator can raise limits and resume, or end it with `session stop`. A run needs a token or money limit |
 
 ## 6. Milestone status
 
 | Milestone | Status |
 |---|---|
-| M0 — Audit and alignment | Done; decisions D1–D5 accepted |
+| M0 — Audit and alignment | Done; decisions D1–D5 accepted at the start, D6–D10 added as milestones needed them (§5) |
 | M1 — Contracts and assessment foundations | Merged (#9); gate met (see §7) |
 | M2 — Provider and accounting | Merged (#11); gate met (see §8) |
 | M3 — Single supervised agent | Merged (#12); gate met (see §9) |
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
-| M5 — Dynamic flat delegation | Slice 1 (sequential workers) on `feat/m5-delegation` (§12), gate met with the mock provider; bounded parallelism is slice 2 |
+| M5 — Dynamic flat delegation | Slice 1 (sequential workers, §12) merged (#16), gate met with the mock provider; slice 2 (bounded parallel workers, §14) on `feat/m5-parallel-workers`, gate met with the mock provider. Delegation has never run against a live model |
 | M6 — Findings and controlled validation | Not started |
 | M7 — Reporting and terminal UX | Not started |
 | M8 — External interfaces and evaluation | Not started |
@@ -265,7 +265,7 @@ Skills loaded: triage-method 1.1.0, app-flags, manifest-components, package-stru
 
 Lessons: code reading costs about three times the tokens of a manifest-only run. The model overstated two observations: logcat exposure of logged credentials (other apps cannot read logs without `READ_LOGS`, restricted to system apps since Android 4.1) and missing URL encoding described as possible SQL injection rather than parameter injection. Observations stay unverified (M6 adds review); the report labels them as such. One run on one small app: evidence, not a benchmark.
 
-## 12. M5 slice 1 — flat delegation, sequential
+## 12. M5 slice 1 — flat delegation, sequential (merged, #16)
 
 No new dependencies. Delegation is off unless the operator passes `session run --workers N` (0–8), so existing runs behave exactly as in M4 (same tools, same system message).
 
@@ -287,12 +287,12 @@ Gate (mock provider only): follow-up delegation works on fixture data (a second 
 ### Known limitations
 
 - Not run against a live provider. Whether GLM-4.6 delegates sensibly, and what delegation costs compared with a single agent, is unmeasured.
-- Workers run one at a time. Bounded parallelism (slice 2) needs one SQLite connection per worker thread and a parallel test of the earmark rules; the ledger already reserves inside `BEGIN IMMEDIATE`.
-- Tool invocations are recorded with actor `system`; which worker ran a tool is visible from the agent events and transcripts, not from the invocation row.
-- Allocations are a share of what is left, so later workers get less. There is no per-worker money floor; a worker whose allocation is smaller than one call stops immediately as budget-exhausted.
+- ~~Workers run one at a time~~ — slice 2 adds bounded parallel workers (§14).
+- ~~Tool invocations are recorded with actor `system`~~ — since slice 2 the invocation row and its event name the root or worker that ran the tool (schema v6).
+- Allocations are a share of what is left, so later workers get less. ~~There is no per-worker floor~~ — since slice 2 an allocation covers at least two worst-case worker calls, or the worker is refused.
 - `code.decompile` is a single session-wide artifact; a worker reuses the root's decompile through call reuse only when the arguments are identical.
 
-## 13. One-command flow (built with M5, at the maintainer's request)
+## 13. One-command flow (built with M5, at the maintainer's request; merged with #16)
 
 No new dependencies. The step-by-step `session` commands are unchanged apart from the optional ID.
 
@@ -310,4 +310,33 @@ No new dependencies. The step-by-step `session` commands are unchanged apart fro
 - Not run on Windows yet; the PowerShell key instructions are printed, not tested.
 - Suggested prices are a dated snapshot and go stale; existing configs are never changed by an update.
 - `assess` uses only the default scope options (no devices, lab hosts or exclusions); use `session init` for those.
+
+## 14. M5 slice 2 — bounded parallel workers
+
+No new dependencies (stdlib `threading` and `concurrent.futures`). Parallelism is off unless the operator passes `--parallel N` (1–4, default 1) together with `--workers`; with the default, workers run one after another exactly as in slice 1.
+
+| Piece | Where |
+|---|---|
+| `AgentLimits.max_parallel_workers` (capped at 4 and at `max_workers`). The `delegate` calls of one root turn are created in call order (each allocation in its own `BEGIN IMMEDIATE` transaction), then run in a thread pool of that size; extra workers wait as `queued` and keep their earmark. Results go back to the root in call order once all of the turn's workers end. The briefing tells the root that several delegate calls in one turn run in parallel | `droidreaver/assessment/agent.py` |
+| Each worker runs on its own SQLite connection (`SessionState` per worker, `ToolGateway.with_state`, `AccountedModel.for_actor(..., state)`), also in sequential mode | `agent.py`, `gateway.py`, `llm.py` |
+| Thread-safe call log shared by the root and its workers: identical tool calls are serialized per call, so a tool runs once and other actors (also ones asking at the same moment) get the stored result | `agent.py` (`CallLog`) |
+| Pause / stop / cancel reach running workers: while waiting, the root checks the session status every 0.5 s; a `session pause` or `session stop` from another terminal cancels the shared token (`worker.cancel_requested` event) so every worker stops at its next step, and the run ends as `session-inactive` (paused, or partial after stop). Ctrl+C cancels the same token. A worker that crashes cancels the others; the run then ends with the error and no worker is left active | `agent.py` |
+| `session pause [ID]`: running → paused from another terminal, recorded with the reason | `droidreaver/session_cli.py` |
+| Tool runs record their actor: `tool_invocations.actor` (schema v6, added in place to older session databases; old rows stay `system`) and the `tool.invoked` event actor | `droidreaver/assessment/store.py`, `gateway.py` |
+| Minimum budget per worker: `create_worker` takes a token / cost floor; a smaller share is raised to the floor when that much is free, otherwise the delegation is refused with the numbers. The agent sets the floor to `worker_min_calls` (default 2) worst-case calls of a fresh worker (worker prompt, tools, a 4,000-character briefing, `max_output_tokens`), priced when pricing is configured. With the defaults that is about 17,000 tokens | `droidreaver/assessment/budget.py`, `agent.py` |
+| Report format 4: tool runs per worker. CLI: `session run --parallel`, `assess --parallel` | `droidreaver/assessment/report.py`, `session_cli.py`, `assess_cli.py` |
+| Tests (20), with a thread-safe routed mock provider and barriers that force workers to overlap | `tests/test_parallel_workers.py` |
+
+Gate (mock provider only, Linux): workers really overlap (barriers that only pass when they run at the same time) on separate connections from pool threads, and never more than the limit; **no overspend**: eight workers and the root reserving at once on nine connections never pass the work budget, no worker passes its allocation, the root never touches earmarked budget, and every reservation is closed exactly once; parallel agent workers stop as budget-exhausted within their allocations; **no duplicated spend**: three workers asking for the same slow tool at the same moment run it once; **no lost evidence**: after Ctrl+C, a pause or a stop during parallel work, observations recorded before the stop are kept, nothing recorded after it, no reservation or earmark is left outstanding and no worker stays active; **no recursive spawning**: parallel workers that call `delegate` are refused and logged, no grandchild rows. Two mutation checks confirmed the tests catch a missing per-call lock and a missing status watch. Full suite on Linux (Python 3.13): 1078 passed, 27 skipped, 72.1 % coverage; not yet run on Windows.
+
+### Known limitations
+
+- **Delegation has never run against a live provider.** Neither slice 1 (sequential) nor slice 2 (parallel) has been tried with GLM-4.6. Unknown: whether the model delegates sensibly, whether it issues several `delegate` calls in one turn (parallelism only happens then), how Z.ai handles concurrent requests on one key (rate limits), and what delegation costs compared with a single agent.
+- The provider object is shared by all worker threads. The OpenAI-compatible provider uses one `requests.Session`; concurrent POSTs on it are expected to work but were only exercised with the mock.
+- A pause or stop reaches a worker at its next step. A model call in flight finishes (bounded by the provider timeout) and is paid for; a tool in flight finishes too (`code.decompile` can take up to 900 s). A worker waiting for an identical call that another worker is running waits for it.
+- A second Ctrl+C aborts the run but still waits for the worker threads to finish their current step before the process exits.
+- The root waits for all workers of a turn before its next model call; it cannot start new work while a long worker runs.
+- Allocations are carved in call order, so in one turn later workers still get a share of what earlier ones left (the floor stops them from getting too little to work).
+- SQLite stays in its default rollback-journal mode with a 10 s busy timeout. Writes are short transactions and the tests run nine writers at once without errors, but a busy Windows machine was not tested.
+- The parallel tests use thread barriers with a 10 s safety timeout; they pass in under 3 s on Linux.
 

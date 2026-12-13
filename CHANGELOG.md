@@ -13,6 +13,7 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 - Code navigation through the installed JADX: `code.decompile`, `code.list`, `code.search` and `code.read`. Tools whose prerequisites are not installed are not offered to the agent.
 - Skills for code-level review (code navigation, exported component code, data storage, WebViews, cryptography, hardcoded secrets) and updated triage and network-config skills.
 - Flat delegation (`session run --workers N`, off by default): the agent can hand bounded tasks to workers that run one at a time, each with its own step limit and a share of the remaining budget, and no delegation of their own. Workers are listed in `session show` and in the report (report format 3).
+- Parallel workers (`session run --parallel N` / `assess --parallel N`, 1–4, default 1): the delegate calls of one agent turn run at the same time, each worker on its own database connection, within its budget allocation. Identical tool calls run once and are shared. `session pause` pauses a running session from another terminal; pause, stop and Ctrl+C reach running workers. Tool runs record which worker ran them, and a worker's allocation covers at least two calls. Report format 4 adds tool runs per worker.
 - `droidreaver assess` runs init, the agent and the report in one command; `droidreaver agent setup` writes the `[agent]` config; `session show / run / budget / model-check / report / stop` use the latest session when no ID is given (`stop` asks first).
 
 ## [0.2.1] - 2026-10-30

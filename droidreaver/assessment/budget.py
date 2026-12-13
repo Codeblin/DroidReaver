@@ -296,11 +296,17 @@ class Ledger:
         max_steps: int,
         share_pct: int,
         actor: str = "root",
+        min_cost_micros: int | None = None,
+        min_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Queue a worker with an allocation of ``share_pct`` of the remaining work budget.
 
         The allocation is computed and stored in one transaction, so it can only
         come out of budget nobody else has committed or earmarked.
+
+        ``min_cost_micros`` / ``min_tokens`` are a floor: a share smaller than the
+        floor is raised to it when that much is free, and the worker is refused
+        when it is not, instead of creating a worker that cannot make a call.
         """
         if not 1 <= share_pct <= 100:
             raise LedgerError("share must be between 1 and 100 percent")
@@ -317,14 +323,26 @@ class Ledger:
             alloc_cost = alloc_tokens = None
             problem = None
             if limits.max_cost_micros is not None:
-                free = limits.max_cost_micros * (100 - keep) // 100 - spent_cost - held_cost
-                alloc_cost = max(free, 0) * share_pct // 100
-                if alloc_cost <= 0:
+                free = max(limits.max_cost_micros * (100 - keep) // 100 - spent_cost - held_cost, 0)
+                alloc_cost = free * share_pct // 100
+                if min_cost_micros and alloc_cost < min_cost_micros:
+                    if free >= min_cost_micros:
+                        alloc_cost = min_cost_micros
+                    else:
+                        problem = (f"not enough work budget (cost) left for a worker: {micros_to_usd(free)} free, "
+                                   f"a worker needs at least {micros_to_usd(min_cost_micros)}")
+                if problem is None and alloc_cost <= 0:
                     problem = "no work budget (cost) left to allocate"
-            if limits.max_tokens is not None:
-                free = limits.max_tokens * (100 - keep) // 100 - spent_tokens - held_tokens
-                alloc_tokens = max(free, 0) * share_pct // 100
-                if alloc_tokens <= 0:
+            if problem is None and limits.max_tokens is not None:
+                free = max(limits.max_tokens * (100 - keep) // 100 - spent_tokens - held_tokens, 0)
+                alloc_tokens = free * share_pct // 100
+                if min_tokens and alloc_tokens < min_tokens:
+                    if free >= min_tokens:
+                        alloc_tokens = min_tokens
+                    else:
+                        problem = (f"not enough work budget (tokens) left for a worker: {free:,} free, "
+                                   f"a worker needs at least {min_tokens:,}")
+                if problem is None and alloc_tokens <= 0:
                     problem = "no work budget (tokens) left to allocate"
             if problem is None:
                 c.execute(
@@ -344,6 +362,7 @@ class Ledger:
                     result="queued" if problem is None else "refused",
                     correlation_id=wid if problem is None else "",
                     data={"objective": objective[:200], "max_steps": max_steps, "share_pct": share_pct,
+                          "min_cost_usd": micros_to_usd(min_cost_micros), "min_tokens": min_tokens,
                           "alloc_cost_usd": micros_to_usd(alloc_cost), "alloc_tokens": alloc_tokens,
                           **({"reason": problem} if problem else {})},
                 ),

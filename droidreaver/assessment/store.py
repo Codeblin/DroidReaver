@@ -48,7 +48,7 @@ SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
 ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
 DB_NAME = "state.db"
 ARTIFACTS_DIR = "artifacts"
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 OBSERVATION_ID_RE = re.compile(r"^o-\d{8}T\d{6}-[0-9a-f]{6}$")
 INVOCATION_ID_RE = re.compile(r"^i-\d{8}T\d{6}-[0-9a-f]{6}$")
 MAX_EVIDENCE_REFS = 20
@@ -131,7 +131,8 @@ CREATE TABLE IF NOT EXISTS tool_invocations (
     started_at TEXT NOT NULL,
     finished_at TEXT NOT NULL,
     params_json TEXT NOT NULL,
-    result_json TEXT NOT NULL
+    result_json TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT 'system'
 );
 CREATE TABLE IF NOT EXISTS observations (
     id TEXT PRIMARY KEY,
@@ -235,10 +236,17 @@ class SessionState:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(_SCHEMA)
-        self._conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
-            (str(SCHEMA_VERSION),),
-        )
+        with self._tx() as c:
+            # v6: tool invocations name the actor (root or worker ID) that ran them.
+            # Older rows keep 'system'. Checked inside the write lock so that two
+            # connections opening an old database at once cannot both add the column.
+            columns = {r["name"] for r in c.execute("PRAGMA table_info(tool_invocations)")}
+            if "actor" not in columns:
+                c.execute("ALTER TABLE tool_invocations ADD COLUMN actor TEXT NOT NULL DEFAULT 'system'")
+            c.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -484,10 +492,13 @@ class SessionState:
 
     # -- tool invocations ----------------------------------------------------
 
-    def record_invocation(self, session_id: str, params: dict[str, Any], result: ToolResult) -> None:
+    def record_invocation(
+        self, session_id: str, params: dict[str, Any], result: ToolResult, *, actor: str = "system"
+    ) -> None:
         with self._tx() as c:
             c.execute(
-                "INSERT INTO tool_invocations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO tool_invocations(id, session_id, tool, tool_version, status, started_at,"
+                " finished_at, params_json, result_json, actor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     result.invocation_id,
                     session_id,
@@ -498,13 +509,14 @@ class SessionState:
                     result.finished_at,
                     json.dumps(params, sort_keys=True, default=str),
                     json.dumps(result.to_dict(), sort_keys=True, default=str),
+                    actor,
                 ),
             )
             self._append_event(
                 c,
                 Event(
                     session_id=session_id,
-                    actor="system",
+                    actor=actor,
                     action="tool.denied" if result.status is ToolStatus.DENIED else "tool.invoked",
                     result=result.status.value,
                     correlation_id=result.invocation_id,
@@ -518,17 +530,21 @@ class SessionState:
                 ),
             )
 
+    @staticmethod
+    def _invocation_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {**json.loads(row["result_json"]), "actor": row["actor"]}
+
     def invocations(self) -> list[dict[str, Any]]:
-        rows = self._conn.execute("SELECT result_json FROM tool_invocations ORDER BY started_at")
-        return [json.loads(r["result_json"]) for r in rows]
+        rows = self._conn.execute("SELECT result_json, actor FROM tool_invocations ORDER BY started_at, rowid")
+        return [self._invocation_from_row(r) for r in rows]
 
     def invocation(self, invocation_id: str) -> dict[str, Any] | None:
         if not INVOCATION_ID_RE.match(invocation_id or ""):
             return None
         row = self._conn.execute(
-            "SELECT result_json FROM tool_invocations WHERE id = ?", (invocation_id,)
+            "SELECT result_json, actor FROM tool_invocations WHERE id = ?", (invocation_id,)
         ).fetchone()
-        return json.loads(row["result_json"]) if row else None
+        return self._invocation_from_row(row) if row else None
 
     # -- observations and open questions ---------------------------------------
 
