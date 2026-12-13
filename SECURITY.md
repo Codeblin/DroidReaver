@@ -37,6 +37,7 @@ In scope:
 - Lockfile, registry, or pinning behavior that installs an unexpected tool/version
 - Credential leakage, including `GITHUB_TOKEN`
 - Device commands that expose local engagement data unexpectedly
+- Target data sent to a model provider beyond what `THREAT_MODEL.md` describes, including a way around redaction
 
 Out of scope:
 

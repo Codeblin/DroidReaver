@@ -44,8 +44,11 @@ DroidReaver uses network access for:
 - GitHub clone/source downloads
 - Direct vendor downloads such as Android platform-tools
 - Package manager calls such as `apt`, `brew`, or `npm`
+- Model provider calls made by `droidreaver session model-check` and `droidreaver session run` (see [Model Provider Data](#model-provider-data))
 
 `GITHUB_TOKEN`, when set, is sent only as an Authorization header to the GitHub API/download requests made by DroidReaver's GitHub helpers. It is not written to the lockfile or config by DroidReaver.
+
+Model provider API keys are read only from the environment: `DROIDREAVER_ZAI_API_KEY` for the `zai` provider and `DROIDREAVER_OPENAI_COMPAT_API_KEY` for `openai-compatible`. DroidReaver refuses to load an `[agent]` config section that contains a credential-like key (`api_key`, `key`, `token`, `secret`, ...), sends the key only in the Authorization header to the configured `https://` endpoint, and does not write it to config, events or transcripts.
 
 There is no telemetry or analytics phone-home behavior. Release checks and package metadata lookups happen only to resolve versions, status, installs, and updates. Use commands like `droidreaver status --offline` when you need to avoid version-check network calls.
 
@@ -57,9 +60,74 @@ DroidReaver should not require host root/admin privileges for normal repo-local 
 
 ## Local Data Boundaries
 
-DroidReaver stores managed tools and cache data under the configured install directory, commonly `./.droidreaver/` for repo-local workspaces or `~/.droidreaver/` for global state. Commands such as `pull`, `screenshot`, proxy setup, and logcat operate locally unless the underlying tool is explicitly configured by the user to send data elsewhere.
+DroidReaver stores managed tools and cache data under the configured install directory, commonly `./.droidreaver/` for repo-local workspaces or `~/.droidreaver/` for global state. Commands such as `pull`, `screenshot`, proxy setup, and logcat operate locally unless the underlying tool is explicitly configured by the user to send data elsewhere. The exception is `droidreaver session run`, which sends redacted APK data to the configured model provider (see [Model Provider Data](#model-provider-data)).
 
 Do not store client secrets, target app data, screenshots, or packet captures in a public repository. `.droidreaver/tools/` and cache directories are intended to be ignored by git.
+
+## Model Provider Data
+
+`droidreaver session run` sends data derived from the target APK to a third-party model provider. Everything else in the assessment flow (`session init`, `session tool`, `session report`) stays local. `session model-check` sends only a fixed "Reply with the single word OK." prompt and no target data.
+
+### Where it goes
+
+The provider and endpoint come from the `[agent]` section of `droidreaver.toml`:
+
+- `zai`: Z.ai's OpenAI-compatible API (`https://api.z.ai/api/paas/v4` unless `base_url` overrides it).
+- `openai-compatible`: whatever `base_url` you configure. Only `https://` URLs are accepted.
+- `mock`: offline. Nothing leaves the machine.
+
+The provider's own retention and training terms apply to everything it receives. DroidReaver cannot enforce or verify them.
+
+### What is sent
+
+Every model request in a run contains:
+
+- The fixed system prompt, the tool definitions and the skill guidance the agent loads.
+- A briefing with the session ID, the authorized package name, the APK's SHA-256, the network policy, the depth profile and coverage status, the IDs of the session's artifacts, summaries of earlier successful tool calls, and the titles of recorded observations and open questions.
+- The results of every tool the agent calls, as JSON clipped to about 10,000 characters per result:
+  - `apk.inventory`: entry and asset counts, DEX and native library names, nested archive names, suspicious paths, framework hints and signing scheme.
+  - `apk.manifest`: the decoded `AndroidManifest.xml` (components, permissions, intent filters, flags), with references resolved through `resources.arsc` where possible.
+  - `apk.network_config`: the decoded network security config (domains, cleartext settings, trust anchors, pins).
+  - `artifact.read`: up to 6,000 characters per call of the full inventory, manifest and network config outputs (decoded XML and JSON). It cannot read the APK, decompiled sources or transcripts.
+  - `code.list`, `code.search`, `code.read`: JADX-decompiled Java class paths, matching source lines (up to 200 characters each) and up to 400 lines of source per `code.read` call. These tools run only when JADX is installed.
+- The model's own earlier replies and tool arguments in the same run.
+
+Over a run the agent can read a large share of the app's decompiled code, one excerpt at a time. Within a run the full conversation is resent on every call, so the same excerpt can be sent several times.
+
+The APK file itself, the full decompiled source tree and the raw files on disk are never uploaded as a whole.
+
+### Redaction and its limits
+
+`AccountedModel` (`droidreaver/assessment/llm.py`) redacts every outgoing message, including tool-call arguments, with the patterns in `droidreaver/assessment/redact.py` before the request is built. There is no code path to the provider that skips it. It replaces:
+
+- PEM private keys, JWTs, AWS access key IDs, Google API keys, GitHub tokens, Slack tokens, Stripe live keys, `Bearer` tokens
+- credentials embedded in URLs (`scheme://user:pass@`)
+- values assigned to names that look like secrets (`api_key`, `secret`, `password`, `access_token`, `auth_token`, `client_secret`, ...) when the value is 8 or more characters
+- e-mail addresses
+
+Redaction is pattern-based. It will miss, among others:
+
+- High-entropy secrets that are not in a known format and not assigned to a secret-like name, for example a key in a byte array, a string split across lines or concatenated at runtime, Base64 or hex blobs, or a constant with an unrevealing name.
+- Secret formats not in the list (other cloud providers, payment providers, OAuth client IDs, Firebase database URLs, signing certificates).
+- Personal data in free text: names, phone numbers, addresses, account numbers, and test data hardcoded in the app.
+- Internal hostnames, IP addresses, endpoint paths and other infrastructure details. These are not redacted on purpose, because the analysis needs them.
+- Proprietary business logic in decompiled code. Redaction does not try to protect it.
+
+Treat redaction as a safety net, not a guarantee.
+
+### What is stored locally
+
+Evidence on disk is never rewritten. Only the outgoing copy is redacted. Each model call's redacted request and the provider's response are stored as a `transcript` artifact under the session's `artifacts/` folder (`.droidreaver/sessions/<session-id>/` in a repo-local workspace). Each transcript holds the messages that are new since the previous call and links to it, so the full request can be rebuilt. Prompt and response text are not written to the event log. The event log records provider, model, token usage, cost and per-kind redaction counts for each call.
+
+Transcripts show exactly what was sent. They contain redacted target data, so treat the session folder as engagement data, like the APK and the decompiled sources beside it.
+
+### Operator guidance
+
+- Only run `session run` on apps whose data you are allowed to share with the configured provider under your engagement terms. `session init` confirms that you are authorized to test the target. It does not confirm that you may send its data to a third party.
+- `session run` shows the provider, endpoint and the kinds of data it will send, and asks for confirmation unless you pass `--yes`.
+- For a dry run, set `provider = "mock"` in `[agent]`. The mock answers "OK" without calling tools, so the run stops after a few steps, but the transcripts show the briefing that would be sent and nothing leaves the machine.
+- Read the transcripts after a real run and check the redaction counts in the events. If something sensitive got through, remove the session folder from shared storage and handle it as a disclosure under your engagement terms.
+- Keep API keys in the environment, not in `droidreaver.toml` or shell history files that are synced or committed.
 
 ## Reproducibility
 
