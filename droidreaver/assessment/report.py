@@ -15,7 +15,7 @@ from droidreaver.assessment.depth import AREAS, profile_for
 from droidreaver.assessment.models import SessionStatus, ToolStatus, utc_now
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "4"
+REPORT_FORMAT_VERSION = "5"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
@@ -42,9 +42,12 @@ def _runs(state: SessionState) -> list[dict[str, Any]]:
         if e.action == "agent.started":
             runs.append({"started_at": e.ts, "provider": e.data.get("provider"), "model": e.data.get("model"),
                          "unavailable_tools": e.data.get("unavailable_tools", []),
-                         "stopped_at": None, "reason": "did not stop cleanly", "steps": None, "summary": ""})
+                         "workers_allowed": (e.data.get("limits") or {}).get("max_workers", 0),
+                         "parallel": (e.data.get("limits") or {}).get("max_parallel_workers", 1),
+                         "workers_used": 0, "stopped_at": None, "reason": "did not stop cleanly", "steps": None, "summary": ""})
         elif e.action == "agent.stopped" and runs:
             runs[-1].update(stopped_at=e.ts, reason=e.result, steps=e.data.get("steps"),
+                            workers_used=len(e.data.get("workers") or []),
                             summary=e.data.get("summary", ""), detail=e.data.get("detail", ""))
     return runs
 
@@ -150,6 +153,10 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         limitations.insert(1, f"The last agent run stopped because: {runs[-1]['reason']}.")
     if not runs:
         limitations.insert(1, "No agent run has been made in this session.")
+    unused = [r for r in runs if r["workers_allowed"] and not r["workers_used"] and r["stopped_at"]]
+    if unused:
+        limitations.append(f"Delegation was enabled in {len(unused)} agent run(s), but the agent did not delegate; "
+                           "all work in those runs was done by the root agent.")
     unavailable = sorted({t for r in runs for t in r.get("unavailable_tools", [])})
     if unavailable:
         limitations.append(f"Tools not installed during agent runs: {', '.join(unavailable)}.")
@@ -288,11 +295,15 @@ def render_markdown(report: dict[str, Any]) -> str:
         w("Skills loaded: " + ", ".join(f"`{k['id']}` v{k['version']}" for k in report["skills_used"]) + ".")
         w("")
     if report["runs"]:
-        w("| Agent run started | Model | Steps | Stopped because |")
-        w("|---|---|---|---|")
+        w("| Agent run started | Model | Steps | Workers used / allowed | Stopped because |")
+        w("|---|---|---|---|---|")
         for r in report["runs"]:
+            allowed = r.get("workers_allowed") or 0
+            workers = (f"{r.get('workers_used', 0)} / {allowed}"
+                       + (f" (up to {r['parallel']} in parallel)" if allowed and r.get("parallel", 1) > 1 else "")
+                       if allowed else "off")
             w(f"| {r['started_at']} | {_md_escape(r['provider'])}/{_md_escape(r['model'])} | "
-              f"{r['steps'] if r['steps'] is not None else '-'} | {_md_escape(r['reason'])} |")
+              f"{r['steps'] if r['steps'] is not None else '-'} | {workers} | {_md_escape(r['reason'])} |")
         w("")
 
     if report["workers"]:

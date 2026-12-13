@@ -290,7 +290,7 @@ def test_report_lists_every_expected_area_and_skills_used(state) -> None:
         session_id=sid, actor="root", action="skill.loaded", result="ok",
         data={"skill": "app-flags", "version": "1.0.0"}))
     report = build_report(state)
-    assert report["format_version"] == "4"
+    assert report["format_version"] == "5"
     cov = {c["area"]: c["status"] for c in report["coverage"]}
     assert cov == {a: ("gap" if a == "permissions" else "not_recorded") for a in profile_for(Depth.BASIC).areas}
     assert report["counts"]["coverage_expected"] == 4

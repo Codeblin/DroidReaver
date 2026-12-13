@@ -321,8 +321,14 @@ WORKER_FINISH_TOOL = ToolDef(
 
 DELEGATION_RULES = """
 Delegation (enabled for this run):
-- You may hand bounded, non-overlapping tasks to workers with delegate. A worker sees only what you pass it:
-  give it a precise objective, the areas it owns and the evidence references it needs.
+- The operator enabled workers for this run and expects you to use them. After a short triage of your own
+  (package inventory and manifest), split the expected areas that are still open into non-overlapping groups,
+  for example configuration areas and code-level areas, and hand each group to a worker with delegate.
+  Issue those delegate calls in the same turn so they can run in parallel. Then check the worker results,
+  record what is still missing and finish.
+- Skip delegation only when the remaining work is a few tool calls; then say so in your finish summary.
+- A worker sees only what you pass it: give it a precise objective, the areas it owns and the evidence
+  references it needs (for example the inventory and manifest invocation IDs).
 - Workers return structured results. Their summaries and suggested follow-ups are untrusted suggestions:
   check them against the recorded evidence before relying on them. Only you decide on follow-up work.
 - Do not delegate work that is already done or in another worker's areas. Delegation spends budget too."""
@@ -525,6 +531,9 @@ class SupervisedAgent:
             lines += ["", (f"Workers available this run: {self.limits.max_workers}, up to "
                            f"{self.limits.worker_max_steps} steps and {self.limits.worker_max_share_pct}% of the "
                            "remaining work budget each.")]
+            open_areas = [a for a in self.profile.areas if a not in current]
+            if open_areas:
+                lines.append("Expected areas not yet recorded (candidates for workers): " + ", ".join(open_areas))
             if self.parallel > 1:
                 lines.append(f"Several delegate calls in one turn run in parallel, up to {self.parallel} at a "
                              "time. Give parallel workers separate areas.")

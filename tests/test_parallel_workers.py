@@ -659,7 +659,7 @@ def test_report_counts_tool_runs_per_worker(state) -> None:
     _agent(state, provider, parallel=2).run()
     report = build_report(state)
     assert [w["tool_runs"] for w in report["workers"]] == [1, 0]
-    assert report["format_version"] == "4"
+    assert report["format_version"] == "5"
     md = render_markdown(report)
     assert "| Tool runs |" in md
 
@@ -722,3 +722,57 @@ def test_cli_pause(monkeypatch, tmp_path: Path) -> None:
         assert st.session().status is SessionStatus.PAUSED
         ev = st.events(action="session.status")[-1]
         assert ev.actor == "operator" and ev.data["reason"] == "paused by operator"
+
+
+# -- delegation guidance and visibility (after the first live run) ------------------------------
+
+
+def test_root_is_told_to_delegate_open_areas_when_workers_are_enabled(state) -> None:
+    seen: list = []
+
+    def capture(req):
+        seen.append(req)
+        return Reply(tool_calls=(_call("finish", 1, summary="x"),))
+
+    _agent(state, RoutedProvider(root=[capture]), parallel=2, workers=2).run()
+    system, briefing = seen[0].messages[0].content, seen[0].messages[1].content
+    assert "expects you to use them" in system and "in the same turn" in system
+    assert "Expected areas not yet recorded (candidates for workers): identity, app-flags" in briefing
+
+
+def test_delegation_guidance_is_absent_without_workers(state) -> None:
+    seen: list = []
+
+    def capture(req):
+        seen.append(req)
+        return Reply(tool_calls=(_call("finish", 1, summary="x"),))
+
+    _agent(state, RoutedProvider(root=[capture]), limits=AgentLimits()).run()
+    assert "expects you to use them" not in seen[0].messages[0].content
+    assert "candidates for workers" not in seen[0].messages[1].content
+
+
+def test_report_shows_workers_allowed_and_flags_unused_delegation(state) -> None:
+    _agent(state, RoutedProvider(root=[Reply(tool_calls=(_call("finish", 1, summary="x"),))]),
+           parallel=2, workers=2).run()
+    report = build_report(state)
+    assert report["runs"][0]["workers_allowed"] == 2 and report["runs"][0]["workers_used"] == 0
+    assert any("did not delegate" in item for item in report["limitations"])
+    assert "| 0 / 2 (up to 2 in parallel) |" in render_markdown(report)
+
+
+def test_report_shows_delegation_off_and_used(state) -> None:
+    # First run without workers stops on no progress (paused); the second, with workers, resumes it.
+    _agent(state, RoutedProvider(root=[Reply(tool_calls=(_call("add_question", 1, question="q?"),)),
+                                       Reply("idle"), Reply("idle"), Reply("idle")]),
+           limits=AgentLimits()).run()
+    provider = RoutedProvider(
+        root=[Reply(tool_calls=(_delegate(1, "task-a"),)), Reply(tool_calls=(_call("finish", 2, summary="d"),))],
+        workers={"task-a": [Reply(tool_calls=(_call("finish", 3, summary="a"),))]},
+    )
+    _agent(state, provider, parallel=1, workers=2).run()
+    report = build_report(state)
+    assert [(r["workers_allowed"], r["workers_used"]) for r in report["runs"]] == [(0, 0), (2, 1)]
+    assert not any("did not delegate" in item for item in report["limitations"])
+    md = render_markdown(report)
+    assert "| off |" in md and "| 1 / 2 |" in md
