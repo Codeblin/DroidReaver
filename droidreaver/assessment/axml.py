@@ -2,10 +2,10 @@
 
 Decision D8 (resolves D2): the manifest is decoded in-process instead of
 depending on apktool/aapt2 being installed. Only what is needed to read
-``AndroidManifest.xml`` is supported: string pool (UTF-8 and UTF-16),
-resource map, namespaces, elements and typed attribute values. Resource
-references (``@0x7f...``) are reported as IDs; resolving them needs
-``resources.arsc`` and is out of scope for now.
+``AndroidManifest.xml`` and resource XML such as the network security config is
+supported: string pool (UTF-8 and UTF-16), resource map, namespaces, elements,
+text content and typed attribute values. Resource references (``@0x7f...``)
+are reported as IDs; ``arsc.py`` resolves them against ``resources.arsc``.
 
 Target files are untrusted. Every offset is bounds-checked, sizes are capped
 and malformed input raises :class:`AxmlError` rather than crashing or looping.
@@ -36,6 +36,7 @@ MAX_INPUT = 8 * 1024 * 1024
 MAX_STRINGS = 500_000
 MAX_NODES = 200_000
 MAX_DEPTH = 64
+MAX_TEXT = 4096
 
 # Framework attribute IDs (frameworks/base/core/res/res/values/public.xml).
 # Android resolves android: attributes by these IDs, not by the name string,
@@ -69,6 +70,7 @@ class Element:
     name: str
     attrs: dict[str, Any] = field(default_factory=dict)
     children: list[Element] = field(default_factory=list)
+    text: str = ""
 
     def iter(self, name: str | None = None):
         if name is None or self.name == name:
@@ -251,6 +253,14 @@ def parse(data: bytes) -> Document:
             stack.append(el)
             if len(stack) > MAX_DEPTH:
                 raise AxmlError(f"elements nested deeper than {MAX_DEPTH}")
+        elif ctype == RES_XML_CDATA:
+            ext = off + chsize
+            if ext + 4 > off + csize:
+                raise AxmlError("truncated text chunk")
+            (text_i,) = struct.unpack_from("<I", data, ext)
+            text = s(text_i)
+            if stack and text and len(stack[-1].text) < MAX_TEXT:
+                stack[-1].text = (stack[-1].text + text)[:MAX_TEXT]
         elif ctype == RES_XML_END_ELEMENT:
             if stack:
                 stack.pop()
@@ -267,6 +277,8 @@ def to_xml(el: Element, indent: int = 0) -> str:
     attrs = "".join(f" {k}={quoteattr(_attr_text(v))}" for k, v in el.attrs.items())
     if indent == 0 and any(k.startswith("android:") for e in el.iter() for k in e.attrs):
         attrs = f' xmlns:android="{ANDROID_NS}"' + attrs
+    if el.text.strip() and not el.children:
+        return f"{pad}<{escape(el.name)}{attrs}>{escape(el.text.strip())}</{escape(el.name)}>\n"
     if not el.children:
         return f"{pad}<{escape(el.name)}{attrs}/>\n"
     inner = "".join(to_xml(c, indent + 1) for c in el.children)

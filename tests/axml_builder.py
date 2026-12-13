@@ -48,6 +48,8 @@ def encode(root: Element, *, utf8: bool = False, rename: dict[str, str] | None =
     mapped: list[str] = []
 
     def collect(el: Element) -> None:
+        if isinstance(el, str):
+            return
         for k in el[1]:
             if k.startswith("android:") and k[8:] in _IDS and k[8:] not in mapped:
                 mapped.append(k[8:])
@@ -94,7 +96,12 @@ def encode(root: Element, *, utf8: bool = False, rename: dict[str, str] | None =
         body.extend(struct.pack("<IIHHHHHH", NO, n, 20, 20, len(attrs), 0, 0, 0))
         body.extend(payload)
         for c in children:
-            element(c)
+            if isinstance(c, str):  # text content -> CDATA chunk
+                t = intern(c)
+                body.extend(struct.pack("<HHIII", 0x0104, 16, 28, 1, NO))
+                body.extend(struct.pack("<IHBBI", t, 8, 0, 0x03, t))
+            else:
+                element(c)
         body.extend(struct.pack("<HHIIIII", 0x0103, 16, 24, 1, NO, NO, n))
 
     element(root)
@@ -184,11 +191,55 @@ def fixture_manifest(package: str = "com.example.app") -> Element:
     )
 
 
+NSC_PATH = "res/xml/network_security_config.xml"
+NSC_ID = 0x7F120000
+CA_ID = 0x7F040000
+
+
+def fixture_network_config() -> Element:
+    """A config with something in every section the analyzer reads."""
+    return (
+        "network-security-config",
+        {},
+        [
+            ("base-config", {"cleartextTrafficPermitted": False}, [
+                ("trust-anchors", {}, [("certificates", {"src": "system"}, [])]),
+            ]),
+            ("domain-config", {"cleartextTrafficPermitted": True}, [
+                ("domain", {"includeSubdomains": True}, ["legacy.example.com"]),
+                ("domain", {}, ["10.0.2.2"]),
+            ]),
+            ("domain-config", {}, [
+                ("domain", {"includeSubdomains": True}, ["api.example.com"]),
+                ("pin-set", {"expiration": "2027-01-01"}, [
+                    ("pin", {"digest": "SHA-256"}, ["7HIpactkIAq2Y49orFOOQKurWxmmSFZhBCoQYcRhJ3Y="]),
+                    ("pin", {"digest": "SHA-256"}, ["fwza0LRMXouZHRC8Ei+4PyuldPDcf3UKgO/04cDM1oE="]),
+                ]),
+                ("trust-anchors", {}, [("certificates", {"src": Ref(CA_ID)}, [])]),
+            ]),
+            ("debug-overrides", {}, [
+                ("trust-anchors", {}, [("certificates", {"src": "user"}, [])]),
+            ]),
+        ],
+    )
+
+
+def fixture_arsc() -> bytes:
+    from tests.arsc_builder import build_arsc
+
+    return build_arsc({
+        NSC_ID: ("network_security_config", NSC_PATH),
+        CA_ID: ("my_ca", "res/raw/my_ca.pem"),
+        0x7F050000: ("app_name", "Example"),
+    })
+
+
 def fixture_apk(manifest: bytes | None = None, extra: dict[str, bytes] | None = None) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr("AndroidManifest.xml", manifest if manifest is not None else encode(fixture_manifest()))
-        z.writestr("resources.arsc", b"r")
+        z.writestr("resources.arsc", fixture_arsc())
+        z.writestr(NSC_PATH, encode(fixture_network_config()))
         z.writestr("classes.dex", b"dex\n035")
         z.writestr("META-INF/CERT.RSA", b"cert")
         z.writestr("META-INF/CERT.SF", b"sf")

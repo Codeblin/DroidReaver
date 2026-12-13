@@ -517,6 +517,14 @@ def session_model_check(session_id: str) -> None:
     )
 
 
+def _agent_tools(state) -> list[str]:
+    from droidreaver.assessment.agent import DEFAULT_TOOLS
+    from droidreaver.assessment.gateway import ToolGateway
+
+    gw = ToolGateway(state)
+    return [t if gw.available(t) else f"[dim]{t} (not installed)[/]" for t in DEFAULT_TOOLS]
+
+
 @session_group.command("run")
 @click.argument("session_id")
 @click.option("--max-steps", type=click.IntRange(1, 200), default=25, show_default=True,
@@ -563,9 +571,10 @@ def session_run(session_id: str, max_steps: int, assume_yes: bool) -> None:
                 f"[bold]Steps[/]     at most {max_steps} model calls",
                 f"[bold]Depth[/]     {state.session().depth.value} "
                 f"({len(profile_for(state.session().depth).areas)} coverage areas expected)",
-                "[bold]Sent[/]      tool results about this APK (manifest, inventory), redacted for secrets "
+                "[bold]Sent[/]      tool results about this APK (manifest, resources, inventory, decompiled code "
+                "excerpts), redacted for secrets "
                 "and e-mail addresses. Each request is kept as a transcript artifact.",
-                "[bold]Tools[/]     apk.inventory, apk.manifest, artifact.read (read-only, no device, no network)",
+                "[bold]Tools[/]     " + ", ".join(_agent_tools(state)) + " (read-only, no device, no network)",
             ]),
             title="Agent run", border_style="cyan",
         ))

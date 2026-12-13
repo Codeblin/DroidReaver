@@ -15,6 +15,7 @@ import json
 import zipfile
 from typing import Any
 
+from droidreaver.assessment.adapters._apkzip import describe_ref, load_resources
 from droidreaver.assessment.axml import AxmlError, Element, parse, to_xml
 from droidreaver.assessment.gateway import (
     OutputFile,
@@ -27,7 +28,7 @@ from droidreaver.assessment.gateway import (
 )
 from droidreaver.assessment.models import ErrorCategory, Risk
 
-VERSION = "1"
+VERSION = "2"
 MANIFEST = "AndroidManifest.xml"
 MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 COMPONENT_TAGS = ("activity", "activity-alias", "service", "receiver", "provider")
@@ -257,6 +258,12 @@ def compact_components(components: list[dict[str, Any]], budget: int = COMPONENT
     return lines, len(components) - len(lines)
 
 
+def _nsc_text(rec: dict[str, Any]) -> str:
+    raw = rec["application"]["networkSecurityConfig"]
+    hit = rec.get("resolved_references", {}).get(raw) if isinstance(raw, str) else None
+    return f"{hit['ref']} ({hit['value']})" if hit and hit.get("ref") else str(raw)
+
+
 def _summary(rec: dict[str, Any], scope_pkg: str) -> str:
     app = rec["application"]
     counts: dict[str, int] = {}
@@ -272,7 +279,7 @@ def _summary(rec: dict[str, Any], scope_pkg: str) -> str:
     return (
         f"Package {rec['package'] or '?'} ({match}), version {rec['version_name']} ({rec['version_code']}), "
         f"minSdk {rec['min_sdk']}, targetSdk {rec['target_sdk']}. Flags: {flags}; "
-        f"networkSecurityConfig={app['networkSecurityConfig']}. {len(rec['uses_permissions'])} permission(s) "
+        f"networkSecurityConfig={_nsc_text(rec)}. {len(rec['uses_permissions'])} permission(s) "
         f"requested, {len(rec['declared_permissions'])} declared. Components: {comp}. "
         f"Exported without a permission: {shown or 'none'}."
     )
@@ -291,6 +298,7 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
             if info.file_size > MAX_MANIFEST_BYTES:
                 raise ToolFailure(f"{MANIFEST} is {info.file_size} bytes (limit {MAX_MANIFEST_BYTES})")
             raw = zf.read(info)[: MAX_MANIFEST_BYTES + 1]
+            table, res_warnings = load_resources(zf)
     except zipfile.BadZipFile as e:
         raise ToolFailure(f"not a valid APK/ZIP archive: {e}") from e
     try:
@@ -299,7 +307,15 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
         raise ToolFailure(f"could not decode {MANIFEST}: {e}") from e
 
     rec, warnings = analyze(doc.root)
-    warnings = doc.warnings + warnings
+    warnings = doc.warnings + warnings + res_warnings
+    refs: dict[str, dict] = {}
+    for el in doc.root.iter():
+        for v in el.attrs.values():
+            if isinstance(v, str) and v.startswith("@0x") and v not in refs and len(refs) < 500:
+                refs[v] = describe_ref(table, v)
+    rec["resources_decoded"] = table is not None
+    rec["resolved_references"] = refs
+    nsc = describe_ref(table, rec["application"]["networkSecurityConfig"])
     scope_pkg = ctx.session.scope.package_name
     rec["package_matches_scope"] = rec["package"] == scope_pkg
     if not rec["package_matches_scope"]:
@@ -319,7 +335,9 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
         "debuggable": rec["application"]["debuggable"]["value"],
         "allow_backup": rec["application"]["allowBackup"]["value"],
         "uses_cleartext_traffic": rec["application"]["usesCleartextTraffic"]["value"],
-        "network_security_config": rec["application"]["networkSecurityConfig"],
+        "network_security_config": (
+            f"{nsc['ref']} ({nsc['value']})" if nsc and nsc["ref"] else rec["application"]["networkSecurityConfig"]
+        ),
         "exported_without_permission": rec["exported_without_permission"][:50],
         "uses_permissions": rec["uses_permissions"][:60],
         "declared_permissions": [f"{p['name']} ({p['protection_level']})" for p in rec["declared_permissions"]][:30],
