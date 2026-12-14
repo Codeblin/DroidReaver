@@ -12,10 +12,17 @@ from typing import Any
 
 from droidreaver.assessment.budget import Ledger
 from droidreaver.assessment.depth import AREAS, profile_for
-from droidreaver.assessment.models import SessionStatus, ToolStatus, utc_now
+from droidreaver.assessment.models import (
+    OPERATOR_ACTOR,
+    Review,
+    SessionStatus,
+    Severity,
+    ToolStatus,
+    utc_now,
+)
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "6"
+REPORT_FORMAT_VERSION = "7"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
@@ -23,14 +30,26 @@ BASE_LIMITATIONS = (
     "as exploitable.",
 )
 
-# Order of the finding sections in the report (decision D14).
+# Order of the finding sections in the report (decisions D13, D14). A finding's
+# section comes from its state and the operator's review (see ``_section``).
 FINDING_SECTIONS = (
+    ("confirmed_accepted", "Confirmed (accepted by the reviewer)"),
     ("confirmed", "Confirmed by the agent (not yet reviewed)"),
     ("hypothesis", "Hypotheses (unverified)"),
     ("inconclusive", "Inconclusive (could not be validated)"),
     ("rejected", "Rejected"),
     ("duplicate", "Duplicates"),
+    ("disputed", "Disputed (the reviewer rejected the agent's conclusion)"),
 )
+SEVERITY_ORDER = {s.value: i for i, s in enumerate(Severity)}
+
+
+def _section(f: dict[str, Any]) -> str:
+    if f["review"] == Review.REJECTED.value:
+        return "disputed"
+    if f["state"] == "confirmed" and f["review"] == Review.ACCEPTED.value:
+        return "confirmed_accepted"
+    return f["state"]
 
 
 def _resolve_evidence(state: SessionState, ref: str) -> dict[str, Any]:
@@ -49,13 +68,26 @@ def _findings(state: SessionState) -> list[dict[str, Any]]:
     out = []
     for f in state.findings():
         history = state.finding_history(f["id"])
+        agent_revs = [h for h in history if h["actor"] != OPERATOR_ACTOR]
+        reviewed = f["review"] != Review.UNREVIEWED.value
+        # The revision that set the current verdict (a later severity-only change keeps it).
+        last_review, previous = None, Review.UNREVIEWED.value
+        for h in history:
+            if h["review"] != previous:
+                last_review, previous = h, h["review"]
         out.append({
             **f,
             "supporting": [_resolve_evidence(state, r) for r in f["supporting"]],
             "refuting": [_resolve_evidence(state, r) for r in f["refuting"]],
             "evidence_problem": state.finding_evidence_problem(f),
-            "reviewed": False,  # operator review arrives in M6 slice 2
-            "history": [{k: h[k] for k in ("rev", "actor", "state", "confidence", "reason", "created_at")}
+            "reviewed": reviewed,
+            "reviewed_at": last_review["created_at"] if reviewed and last_review else None,
+            "review_reason": last_review["reason"] if reviewed and last_review else None,
+            "last_agent_change": ({k: agent_revs[-1][k] for k in ("rev", "actor", "reason")}
+                                  if len(agent_revs) > 1 else None),
+            "section": _section(f),
+            "history": [{k: h[k] for k in ("rev", "actor", "state", "confidence", "reason", "created_at",
+                                           "review", "severity", "cvss", "suggested_severity")}
                         for h in history],
         })
     for f in out:
@@ -217,13 +249,41 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         limitations.append(f"{len(unfinished)} worker task(s) did not complete: {', '.join(unfinished)}.")
 
     by_state: dict[str, int] = {}
+    by_review: dict[str, int] = {}
+    by_severity: dict[str, int] = {}
+    by_suggested: dict[str, int] = {}
     for f in findings:
+        if f["suggested_severity"] and not f["severity"]:
+            by_suggested[f["suggested_severity"]] = by_suggested.get(f["suggested_severity"], 0) + 1
         by_state[f["state"]] = by_state.get(f["state"], 0) + 1
-    if findings:
+        by_review[f["review"]] = by_review.get(f["review"], 0) + 1
+        if f["severity"]:
+            by_severity[f["severity"]] = by_severity.get(f["severity"], 0) + 1
+    unreviewed = [f["id"] for f in findings if not f["reviewed"]]
+    if not findings:
+        limitations.append("No findings were recorded.")
+    elif len(unreviewed) == len(findings):
         limitations.append(f"No finding has been reviewed by a human yet ({len(findings)} recorded). Agent-confirmed "
                            "findings rest on the cited evidence only and need operator review before delivery.")
-    else:
-        limitations.append("No findings were recorded.")
+    elif unreviewed:
+        limitations.append(f"{len(unreviewed)} of {len(findings)} finding(s) are not yet reviewed by a human: "
+                           f"{', '.join(unreviewed)}. Their state is the agent's proposal.")
+    disputed = [f["id"] for f in findings if f["review"] == Review.REJECTED.value]
+    if disputed:
+        limitations.append(f"The reviewer rejected the agent's conclusion for {len(disputed)} finding(s): "
+                           f"{', '.join(disputed)}. They are listed separately as disputed.")
+    no_severity = [f["id"] for f in findings if f["section"] == "confirmed_accepted" and not f["severity"]]
+    if no_severity:
+        limitations.append(f"{len(no_severity)} reviewed confirmed finding(s) have no severity yet: "
+                           f"{', '.join(no_severity)}.")
+    if by_suggested:
+        limitations.append(f"{sum(by_suggested.values())} finding(s) carry only the agent's suggested severity, "
+                           "which is model-written and unverified until the operator sets a severity.")
+    if any(f["cvss"] for f in findings):
+        limitations.append("CVSS vectors were entered by the operator and are shown as written; "
+                           "DroidReaver does not compute CVSS scores.")
+    findings.sort(key=lambda f: ([k for k, _ in FINDING_SECTIONS].index(f["section"]),
+                                 SEVERITY_ORDER.get(f["severity"] or "", len(SEVERITY_ORDER))))
     bad_findings = [f["id"] for f in findings if not f["evidence_valid"]]
     if bad_findings:
         limitations.append(f"{len(bad_findings)} finding(s) cite evidence that no longer resolves: "
@@ -233,6 +293,8 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
     return {
         "format_version": REPORT_FORMAT_VERSION,
         "generated_at": generated_at or utc_now(),
+        # A report is a draft until the operator has reviewed every finding (D14).
+        "draft": not findings or bool(unreviewed),
         "session": {
             "id": s.id,
             "status": s.status.value,
@@ -245,9 +307,16 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         "counts": {
             "observations": len(obs_out),
             "confirmed_findings": by_state.get("confirmed", 0),
+            "confirmed_reviewed_findings": sum(f["section"] == "confirmed_accepted" for f in findings),
             "findings": len(findings),
             "findings_by_state": dict(sorted(by_state.items())),
-            "reviewed_findings": 0,
+            "findings_by_review": dict(sorted(by_review.items())),
+            "findings_by_severity": dict(sorted(by_severity.items(), key=lambda kv: SEVERITY_ORDER[kv[0]])),
+            # Agent suggestions on findings the operator has not given a severity (model-written).
+            "findings_by_suggested_severity": dict(sorted(by_suggested.items(),
+                                                          key=lambda kv: SEVERITY_ORDER[kv[0]])),
+            "reviewed_findings": len(findings) - len(unreviewed),
+            "unreviewed_findings": len(unreviewed),
             "open_questions": len(open_q),
             "resolved_questions": len(questions) - len(open_q),
             "tool_invocations": len(invocations),
@@ -294,15 +363,33 @@ def render_markdown(report: dict[str, Any]) -> str:
     w(f"- **Generated:** {report['generated_at']} by DroidReaver {s['droidreaver_version']} "
       f"(report format {report['format_version']})")
     w("")
-    w("> Draft for human review. Not a deliverable until a tester has reviewed every observation.")
+    if not c["findings"]:
+        w("> Draft for human review. Not a deliverable until a tester has reviewed every observation.")
+    elif c["unreviewed_findings"]:
+        w(f"> **Draft:** {c['unreviewed_findings']} of {c['findings']} finding(s) not yet reviewed by a tester. "
+          "Not a deliverable until every finding is reviewed.")
+    else:
+        w(f"> All {c['findings']} finding(s) reviewed by a tester. Observations and open questions remain "
+          "unverified and are not findings.")
     w("")
 
     w("## Summary")
     w("")
-    w("| Confirmed findings (unreviewed) | Other findings | Observations | Open questions | Tool runs | Agent runs |")
-    w("|---|---|---|---|---|---|")
-    w(f"| {c['confirmed_findings']} | {c['findings'] - c['confirmed_findings']} | {c['observations']} | "
+    confirmed_unreviewed = sum(f["section"] == "confirmed" for f in report["findings"])
+    other = c["findings"] - c["confirmed_reviewed_findings"] - confirmed_unreviewed
+    w("| Confirmed, reviewed | Confirmed, unreviewed | Other findings | Observations | Open questions | Tool runs "
+      "| Agent runs |")
+    w("|---|---|---|---|---|---|---|")
+    w(f"| {c['confirmed_reviewed_findings']} | {confirmed_unreviewed} | {other} | {c['observations']} | "
       f"{c['open_questions']} | {c['tool_invocations']} | {c['agent_runs']} |")
+    if c["findings_by_severity"]:
+        w("")
+        w("Severity (operator-assigned): " + ", ".join(f"{k.capitalize()} {v}"
+                                                       for k, v in c["findings_by_severity"].items()) + ".")
+    if c["findings_by_suggested_severity"]:
+        w("")
+        w("Suggested by the agent, not yet set by a tester *(model-written, unverified)*: " + ", ".join(
+            f"{k.capitalize()} {v}" for k, v in c["findings_by_suggested_severity"].items()) + ".")
     w("")
     if report["runs"] and report["runs"][-1].get("summary"):
         w("Agent summary *(model-written, unverified)*:")
@@ -395,12 +482,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         w("None recorded.")
         w("")
     else:
-        w("Every finding below is unreviewed: the agent's state is a proposal until a tester reviews it. "
-          "Severity is not assessed in this version.")
+        w("Claims and validation notes are model-written. Review verdicts, severity and CVSS vectors are entered "
+          "by the tester only; an unreviewed finding's state is the agent's proposal.")
         w("")
     n = 0
-    for state, heading in FINDING_SECTIONS:
-        group = [f for f in report["findings"] if f["state"] == state]
+    for section, heading in FINDING_SECTIONS:
+        group = [f for f in report["findings"] if f["section"] == section]
         if not group:
             continue
         w(f"### {heading}")
@@ -410,9 +497,23 @@ def render_markdown(report: dict[str, Any]) -> str:
             w(f"#### F{n}. {_md_escape(f['title'])}")
             w("")
             dup = f" of `{f['duplicate_of']}`" if f["duplicate_of"] else ""
-            w(f"`{f['id']}` · {f['state']}{dup} · confidence {f['confidence']} · component: "
+            sev = f"severity {f['severity'].capitalize()}" if f["severity"] else "severity not assessed by a tester"
+            w(f"`{f['id']}` · {f['state']}{dup} · {sev} · confidence {f['confidence']} · component: "
               f"{_md_escape(f['component']) or '-'} · proposed by {f['proposed_by']} · revision {f['rev']} by "
               f"{f['actor']}")
+            w("")
+            if f["reviewed"]:
+                w(f"Review: **{f['review']}** by the tester at {f['reviewed_at']}. "
+                  f"Reason: {_md_escape(f['review_reason'])}")
+            else:
+                w("Review: **not yet reviewed**.")
+            if f["severity"]:
+                w(f"Severity rationale *(tester)*: {_md_escape(f['severity_rationale'])}")
+            if f["suggested_severity"]:
+                w(f"Suggested severity *(model-written, unverified)*: {f['suggested_severity'].capitalize()} — "
+                  f"{_md_escape(f['suggested_severity_rationale'])}")
+            if f["cvss"]:
+                w(f"CVSS vector *(entered by the tester, not scored by DroidReaver)*: `{f['cvss']}`")
             w("")
             w("*Model-written claim:*")
             w("")
@@ -432,9 +533,8 @@ def render_markdown(report: dict[str, Any]) -> str:
                         for e in refs))
             if not f["evidence_valid"]:
                 w(f"- **Evidence problem:** {f['evidence_problem']}")
-            last = f["history"][-1]
-            if len(f["history"]) > 1:
-                w(f"Last change *(model-written reason)*: {_md_escape(last['reason'])}")
+            if f["last_agent_change"]:
+                w(f"Last agent change *(model-written reason)*: {_md_escape(f['last_agent_change']['reason'])}")
             w("")
 
     w("## Observations (unverified)")

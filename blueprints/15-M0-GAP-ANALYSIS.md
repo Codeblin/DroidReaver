@@ -98,7 +98,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M3 — Single supervised agent | Merged (#12); gate met (see §9) |
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
-| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slices 2–7 not started |
+| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) on `feat/m6-review-severity`; slices 3–7 not started |
 | M7 — Reporting and terminal UX | Not started |
 | M8 — External interfaces and evaluation | Not started |
 
@@ -417,3 +417,28 @@ Gate part (from the M6 brief): states are distinct and enforced, and every findi
 - No severity, CVSS, CWE or MASVS fields yet (slice 2).
 - The store checks that evidence resolves, not that it demonstrates the claim. Whether a confirmation is justified is for the operator's review.
 - Duplicate detection is left to the agent (the briefing lists existing findings); the store does not compare claims.
+
+## 18. M6 slice 2 — operator review and severity (on `feat/m6-review-severity`, not merged)
+
+Builds D13 and the review half of D14 without a device. Manual PoC records and `session attach`, listed in the brief's slice 2, are split into slice 2b (maintainer choice, 2026-12-14); approvals (D12) are slice 3. No new dependencies.
+
+| Piece | Where |
+|---|---|
+| `Review` (unreviewed, accepted, rejected), `Severity` (critical, high, medium, low, info), `OPERATOR_ACTOR`, `cvss_problem`: a syntax check of CVSS 3.1 and 4.0 vectors (prefix, mandatory base metrics in order, known optional metrics and values, no repeats). Vectors are stored as written; no score is computed | `droidreaver/assessment/models.py` |
+| Schema v8: `finding_revisions` gains `review`, `severity`, `severity_rationale`, `cvss`, `suggested_severity` and `suggested_severity_rationale` (added in place on v7 databases; older revisions read as unreviewed with no severity). Revisions are inserted by column name so upgraded and new databases both work | `droidreaver/assessment/store.py` |
+| `review_finding`: only actor `operator` may call it; appends a revision that copies state, claim and evidence unchanged and sets the verdict, severity (needs a rationale) and CVSS vector (needs a severity; can be cleared); needs a reason and must change something; `finding.reviewed` event with the previous values. An agent revision after a review puts the finding back to unreviewed (`review_cleared` in the `finding.revised` event) and keeps the operator's severity | `store.py` |
+| Agent-suggested severity (D13, maintainer request 2026-12-14): `propose_finding` and `update_finding` take an optional `suggested_severity` with a required rationale, stored apart from the operator's severity. It never counts as a severity or a review, has no CVSS, and a change to it is an agent revision (so a review lapses). The operator can take it over (`--use-suggested-severity`, with their own rationale or the agent's, labelled), replace it (`--severity`) or remove it (`--clear-suggestion`) | `store.py`, `agent.py` |
+| Agent: no tool takes a final severity, CVSS or a verdict (a test checks every tool offered). The briefing shows the operator's verdict, and the system prompt says revising a reviewed finding makes it unreviewed again | `droidreaver/assessment/agent.py` |
+| `session review f-... (--accept \| --reject) [--severity S --rationale ...] [--cvss V \| --clear-cvss] --reason ... [--session ID]`; `session findings` and `session show` gain Review and Severity columns (an agent suggestion shows as `high? (agent suggestion)`) and count unreviewed findings; `--history` shows who reviewed and the vector | `droidreaver/session_cli.py` |
+| Report format 7: `draft` is true until every finding is reviewed (and when there are none); the banner says how many are unreviewed. Sections: confirmed and accepted, confirmed by the agent (not yet reviewed), hypotheses, inconclusive, rejected, duplicates, and disputed (reviewer rejected the agent's conclusion; the agent's state is shown). Sorted by severity within a section. Each finding shows its review, the tester's reason, severity and rationale, and the CVSS vector labelled as entered by the tester and not scored. Agent suggestions are shown as model-written and unverified, counted separately from operator severities. Counts by review and by severity; limitations for unreviewed, suggestion-only, disputed, and reviewed-confirmed findings without severity, and that CVSS is not scored | `droidreaver/assessment/report.py` |
+| Tests (62) | `tests/test_review.py` |
+
+Gate part (from the M6 brief): human review. A finding cannot leave unreviewed without an operator revision, the agent cannot write a verdict, final severity or CVSS (store refuses any other actor; no agent tool takes them), only a suggestion labelled as such, every review is an append-only revision with a reason, and the report marks the draft and unreviewed findings. Full suite on Linux (Python 3.13): 1212 passed, 27 skipped, 74.3 % coverage.
+
+### Known limitations
+
+- Not run on Windows yet, and not run against a live provider. Whether GLM-4.6 suggests sensible severities, or suggests them at all, is untested.
+- The operator cannot change a finding's state, only accept or reject the agent's conclusion. A rejected review keeps the agent's state for the record and lists the finding as disputed. Changing state by hand would need evidence rules for operator judgement; left for later if needed.
+- The CVSS check is syntax only: it does not check that the vector matches the finding, and it does not compute a score.
+- The review is recorded as actor `operator`; the CLI does not record which person ran it (the session's `authorized_by` is the closest record).
+- Manual PoC records and `session attach` are not built yet (slice 2b).

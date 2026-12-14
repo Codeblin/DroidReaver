@@ -98,7 +98,7 @@ class FindingState(str, Enum):
 
     A finding links observations into a claim. ``hypothesis`` is open; the other
     states are closed. A closed finding can only be reopened to ``hypothesis``
-    with new evidence. Operator review (M6 slice 2) is a separate flag, not a state.
+    with new evidence. Operator review (``Review``) is a separate field, not a state.
     """
 
     HYPOTHESIS = "hypothesis"
@@ -125,6 +125,92 @@ class Confidence(str, Enum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+
+
+class Review(str, Enum):
+    """The operator's verdict on a finding's current state (decision D14).
+
+    ``accepted``: the operator agrees with the state the agent reached.
+    ``rejected``: the operator disagrees; the agent's state is kept for the record
+    but the report lists the finding as disputed. Any later agent revision puts
+    the finding back to ``unreviewed``, because the reviewed snapshot changed.
+    """
+
+    UNREVIEWED = "unreviewed"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+
+
+class Severity(str, Enum):
+    """Qualitative severity, set by the operator only (decision D13)."""
+
+    CRITICAL = "critical"
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    INFO = "info"
+
+
+# Only a person may review a finding or set its severity and CVSS vector (D13, D14).
+OPERATOR_ACTOR = "operator"
+
+# CVSS vector grammar (FIRST specifications 3.1 and 4.0). Base metrics are
+# mandatory and come first, in this order; the others are optional. Vectors are
+# syntax-checked and stored as written: DroidReaver does not compute scores.
+_CVSS31_BASE = (("AV", "NALP"), ("AC", "LH"), ("PR", "NLH"), ("UI", "NR"), ("S", "UC"),
+                ("C", "HLN"), ("I", "HLN"), ("A", "HLN"))
+_CVSS31_OPTIONAL = {
+    "E": "XUPFH", "RL": "XOTWU", "RC": "XURC", "CR": "XLMH", "IR": "XLMH", "AR": "XLMH",
+    "MAV": "XNALP", "MAC": "XLH", "MPR": "XNLH", "MUI": "XNR", "MS": "XUC",
+    "MC": "XNLH", "MI": "XNLH", "MA": "XNLH",
+}
+_CVSS40_BASE = (("AV", "NALP"), ("AC", "LH"), ("AT", "NP"), ("PR", "NLH"), ("UI", "NPA"),
+                ("VC", "HLN"), ("VI", "HLN"), ("VA", "HLN"), ("SC", "HLN"), ("SI", "HLN"), ("SA", "HLN"))
+_CVSS40_OPTIONAL: dict[str, tuple[str, ...] | str] = {
+    "E": "XAPU", "CR": "XHML", "IR": "XHML", "AR": "XHML",
+    "MAV": "XNALP", "MAC": "XLH", "MAT": "XNP", "MPR": "XNLH", "MUI": "XNPA",
+    "MVC": "XHLN", "MVI": "XHLN", "MVA": "XHLN", "MSC": "XHLN", "MSI": "XSHLN", "MSA": "XSHLN",
+    "S": "XNP", "AU": "XNY", "R": "XAUI", "V": "XDC", "RE": "XLMH",
+    "U": ("X", "Clear", "Green", "Amber", "Red"),
+}
+CVSS_MAX_LEN = 200
+
+
+def cvss_problem(vector: str) -> str | None:
+    """Why ``vector`` is not a well-formed CVSS 3.1 or 4.0 vector, or None."""
+    if not isinstance(vector, str) or not vector or len(vector) > CVSS_MAX_LEN:
+        return "a CVSS vector is a non-empty string such as CVSS:3.1/AV:N/AC:L/..."
+    prefix, _, rest = vector.partition("/")
+    if prefix == "CVSS:3.1":
+        base, optional = _CVSS31_BASE, _CVSS31_OPTIONAL
+    elif prefix == "CVSS:4.0":
+        base, optional = _CVSS40_BASE, _CVSS40_OPTIONAL
+    else:
+        return "the vector must start with CVSS:3.1/ or CVSS:4.0/"
+    parts = rest.split("/") if rest else []
+    seen: set[str] = set()
+    for i, part in enumerate(parts):
+        key, sep, value = part.partition(":")
+        if not sep or not key or not value:
+            return f"{part[:20]!r} is not a METRIC:VALUE pair"
+        if key in seen:
+            return f"metric {key} appears twice"
+        seen.add(key)
+        if i < len(base):
+            want, allowed = base[i]
+            if key != want:
+                return f"base metric {want} expected at position {i + 1}, found {key}"
+        elif key in optional:
+            allowed = optional[key]
+        else:
+            return f"unknown or misplaced metric {key} for {prefix}"
+        if value not in (allowed if isinstance(allowed, tuple) else tuple(allowed)):
+            shown = "/".join(allowed) if isinstance(allowed, tuple) else ", ".join(allowed)
+            return f"{key}:{value} is not allowed; {key} takes {shown}"
+    if len(parts) < len(base):
+        missing = ", ".join(k for k, _ in base[len(parts):])
+        return f"missing base metrics: {missing}"
+    return None
 
 
 class Depth(str, Enum):

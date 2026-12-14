@@ -31,6 +31,7 @@ from typing import Any, Iterator
 from droidreaver.assessment.depth import AREAS, EVIDENCE_REQUIRED, CoverageStatus
 from droidreaver.assessment.models import (
     FINDING_TRANSITIONS,
+    OPERATOR_ACTOR,
     STATUS_TRANSITIONS,
     WORKER_ACTIVE,
     ArtifactRef,
@@ -38,13 +39,16 @@ from droidreaver.assessment.models import (
     Depth,
     Event,
     FindingState,
+    Review,
     Scope,
     ScopeError,
     Session,
     SessionStatus,
+    Severity,
     ToolResult,
     ToolStatus,
     WorkerStatus,
+    cvss_problem,
     new_id,
     utc_now,
 )
@@ -54,7 +58,7 @@ SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
 ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
 DB_NAME = "state.db"
 ARTIFACTS_DIR = "artifacts"
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 OBSERVATION_ID_RE = re.compile(r"^o-\d{8}T\d{6}-[0-9a-f]{6}$")
 FINDING_ID_RE = re.compile(r"^f-\d{8}T\d{6}-[0-9a-f]{6}$")
 QUESTION_ID_RE = re.compile(r"^q-\d{8}T\d{6}-[0-9a-f]{6}$")
@@ -230,6 +234,12 @@ CREATE TABLE IF NOT EXISTS finding_revisions (
     duplicate_of TEXT,
     reason TEXT NOT NULL,
     created_at TEXT NOT NULL,
+    review TEXT NOT NULL DEFAULT 'unreviewed',
+    severity TEXT,
+    severity_rationale TEXT NOT NULL DEFAULT '',
+    cvss TEXT,
+    suggested_severity TEXT,
+    suggested_severity_rationale TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (finding_id, rev)
 );
 CREATE TRIGGER IF NOT EXISTS finding_revisions_no_update BEFORE UPDATE ON finding_revisions
@@ -237,6 +247,41 @@ BEGIN SELECT RAISE(ABORT, 'finding revisions are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS finding_revisions_no_delete BEFORE DELETE ON finding_revisions
 BEGIN SELECT RAISE(ABORT, 'finding revisions are append-only'); END;
 """
+
+
+_V8_REVISION_COLUMNS = (
+    ("review", "TEXT NOT NULL DEFAULT 'unreviewed'"),
+    ("severity", "TEXT"),
+    ("severity_rationale", "TEXT NOT NULL DEFAULT ''"),
+    ("cvss", "TEXT"),
+    ("suggested_severity", "TEXT"),
+    ("suggested_severity_rationale", "TEXT NOT NULL DEFAULT ''"),
+)
+_REVISION_COLUMNS = (
+    "finding_id", "rev", "actor", "state", "title", "claim", "component", "confidence", "validation",
+    "observations_json", "supporting_json", "refuting_json", "duplicate_of", "reason", "created_at",
+    "review", "severity", "severity_rationale", "cvss", "suggested_severity", "suggested_severity_rationale",
+)
+MAX_REVIEW_TEXT = 2000
+_SUGGESTION_KEYS = ("suggested_severity", "suggested_severity_rationale")
+
+
+def _suggestion(severity: str | None, rationale: str | None) -> dict[str, Any] | None:
+    """Validate an agent's suggested severity (D13). None when no suggestion was given."""
+    if not severity and not (rationale or "").strip():
+        return None
+    try:
+        value = Severity(severity).value if severity else None
+    except ValueError:
+        raise StoreError(f"suggested_severity must be one of {', '.join(s.value for s in Severity)}") from None
+    if value is None:
+        raise StoreError("suggested_severity_rationale goes with a suggested_severity")
+    text = (rationale or "").strip()
+    if not text:
+        raise StoreError("a suggested severity needs a rationale (suggested_severity_rationale)")
+    if len(text) > MAX_REVIEW_TEXT:
+        raise StoreError(f"the suggested severity rationale is limited to {MAX_REVIEW_TEXT} characters")
+    return {"suggested_severity": value, "suggested_severity_rationale": text}
 
 
 class StoreError(RuntimeError):
@@ -296,6 +341,12 @@ class SessionState:
                 c.execute("ALTER TABLE questions ADD COLUMN resolved_by TEXT")
             if "resolution_evidence_json" not in columns:
                 c.execute("ALTER TABLE questions ADD COLUMN resolution_evidence_json TEXT NOT NULL DEFAULT '[]'")
+            # v8: operator review, severity and CVSS vector on finding revisions (D13, D14).
+            # Older revisions read as unreviewed with no severity.
+            columns = {r["name"] for r in c.execute("PRAGMA table_info(finding_revisions)")}
+            for name, decl in _V8_REVISION_COLUMNS:
+                if name not in columns:
+                    c.execute(f"ALTER TABLE finding_revisions ADD COLUMN {name} {decl}")
             c.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -800,11 +851,16 @@ class SessionState:
         return None
 
     def _insert_revision(self, c: sqlite3.Connection, rev: dict[str, Any]) -> None:
+        # Named columns: databases upgraded from v7 have the v8 columns at the end.
         c.execute(
-            "INSERT INTO finding_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            f"INSERT INTO finding_revisions ({', '.join(_REVISION_COLUMNS)})"
+            f" VALUES ({', '.join('?' * len(_REVISION_COLUMNS))})",
             (rev["id"], rev["rev"], rev["actor"], rev["state"], rev["title"], rev["claim"], rev["component"],
              rev["confidence"], rev["validation"], json.dumps(rev["observations"]), json.dumps(rev["supporting"]),
-             json.dumps(rev["refuting"]), rev.get("duplicate_of"), rev["reason"], rev["created_at"]),
+             json.dumps(rev["refuting"]), rev.get("duplicate_of"), rev["reason"], rev["created_at"],
+             rev.get("review", Review.UNREVIEWED.value), rev.get("severity"),
+             rev.get("severity_rationale", ""), rev.get("cvss"), rev.get("suggested_severity"),
+             rev.get("suggested_severity_rationale", "")),
         )
 
     def propose_finding(
@@ -819,10 +875,17 @@ class SessionState:
         component: str = "",
         validation: str = "",
         supporting: list[str] | None = None,
+        suggested_severity: str | None = None,
+        suggested_severity_rationale: str | None = None,
     ) -> str:
-        """Record a new finding as a hypothesis linked to observations."""
+        """Record a new finding as a hypothesis linked to observations.
+
+        The agent may attach a suggested severity (D13); it is kept apart from the
+        operator's severity and never counts as one.
+        """
         if not title.strip() or not claim.strip():
             raise StoreError("title and claim are required")
+        suggestion = _suggestion(suggested_severity, suggested_severity_rationale)
         try:
             conf = Confidence(confidence)
         except ValueError:
@@ -834,7 +897,7 @@ class SessionState:
             "claim": claim, "component": component, "confidence": conf.value, "validation": validation,
             "observations": list(dict.fromkeys(observations or [])),
             "supporting": list(dict.fromkeys(supporting or [])), "refuting": [],
-            "duplicate_of": None, "reason": "proposed", "created_at": now,
+            "duplicate_of": None, "reason": "proposed", "created_at": now, **(suggestion or {}),
         }
         with self._tx() as c:
             problem = self._check_finding_rules(rev)
@@ -847,7 +910,8 @@ class SessionState:
                 Event(session_id=session_id, actor=actor, action="finding.proposed", result=rev["state"],
                       correlation_id=fid,
                       data={"title": title[:200], "observations": rev["observations"],
-                            "supporting": rev["supporting"], "confidence": conf.value}),
+                            "supporting": rev["supporting"], "confidence": conf.value,
+                            "suggested_severity": rev.get("suggested_severity")}),
             )
         return fid
 
@@ -864,6 +928,8 @@ class SessionState:
         supporting: list[str] | None = None,
         refuting: list[str] | None = None,
         duplicate_of: str | None = None,
+        suggested_severity: str | None = None,
+        suggested_severity_rationale: str | None = None,
     ) -> int:
         """Append a revision. Returns its number.
 
@@ -873,6 +939,7 @@ class SessionState:
         """
         if not reason.strip():
             raise StoreError("a reason is required for every finding change")
+        suggestion = _suggestion(suggested_severity, suggested_severity_rationale)
         with self._tx() as c:
             current = self.finding(finding_id) if FINDING_ID_RE.match(finding_id or "") else None
             if current is None:
@@ -902,11 +969,16 @@ class SessionState:
                 "refuting": self._merge(current["refuting"], list(refuting or [])),
                 "duplicate_of": duplicate_of if new_state is FindingState.DUPLICATE else None,
                 "reason": reason, "created_at": utc_now(),
+                # The operator's severity stays; a review covered the old snapshot, so it lapses.
+                "review": Review.UNREVIEWED.value,
+                **{k: current[k] for k in ("severity", "severity_rationale", "cvss")},
+                **(suggestion or {k: current[k] for k in _SUGGESTION_KEYS}),
             }
             if new_state is FindingState.DUPLICATE and not duplicate_of and old_state is FindingState.DUPLICATE:
                 rev["duplicate_of"] = current["duplicate_of"]
             added = any(len(rev[k]) > len(current[k]) for k in ("observations", "supporting", "refuting"))
-            changed = added or any(rev[k] != current[k] for k in ("state", "claim", "confidence", "duplicate_of"))
+            changed = added or any(rev[k] != current[k] for k in
+                                   ("state", "claim", "confidence", "duplicate_of", *_SUGGESTION_KEYS))
             if not changed:
                 raise StoreError("the revision changes nothing")
             if old_state is not FindingState.HYPOTHESIS and new_state is FindingState.HYPOTHESIS and not added:
@@ -921,8 +993,105 @@ class SessionState:
                       result=new_state.value, correlation_id=finding_id,
                       data={"rev": rev["rev"], "from": old_state.value, "reason": reason[:200],
                             "confidence": conf.value, "duplicate_of": rev["duplicate_of"],
+                            "review_cleared": current["review"] != Review.UNREVIEWED.value,
+                            "suggested_severity": rev["suggested_severity"],
                             "added": {k: rev[k][len(current[k]):] for k in
                                       ("observations", "supporting", "refuting")}}),
+            )
+        return rev["rev"]
+
+    def review_finding(
+        self,
+        finding_id: str,
+        *,
+        actor: str,
+        reason: str,
+        verdict: str | None = None,
+        severity: str | None = None,
+        severity_rationale: str | None = None,
+        cvss: str | None = None,
+        clear_cvss: bool = False,
+        use_suggested: bool = False,
+        clear_suggestion: bool = False,
+    ) -> int:
+        """Append an operator revision: review verdict, severity and CVSS vector (D13, D14).
+
+        Only the operator may call this; the agent's tools never reach it. State,
+        claim and evidence are copied unchanged. Returns the revision number.
+
+        ``use_suggested`` makes the agent's suggested severity the operator's
+        (with the operator's rationale, or the agent's labelled as such);
+        ``clear_suggestion`` removes the agent's suggestion.
+        """
+        if actor != OPERATOR_ACTOR:
+            raise StoreError("only the operator can review a finding or set its severity")
+        reason = (reason or "").strip()
+        if not reason:
+            raise StoreError("a reason is required for every finding change")
+        if len(reason) > MAX_REVIEW_TEXT:
+            raise StoreError(f"the reason is limited to {MAX_REVIEW_TEXT} characters")
+        try:
+            new_verdict = Review(verdict) if verdict else None
+        except ValueError:
+            raise StoreError(f"verdict must be one of {', '.join(r.value for r in Review)}") from None
+        if new_verdict is Review.UNREVIEWED:
+            raise StoreError("a review verdict is accepted or rejected")
+        try:
+            new_severity = Severity(severity).value if severity else None
+        except ValueError:
+            raise StoreError(f"severity must be one of {', '.join(s.value for s in Severity)}") from None
+        rationale = (severity_rationale or "").strip()
+        if len(rationale) > MAX_REVIEW_TEXT:
+            raise StoreError(f"the severity rationale is limited to {MAX_REVIEW_TEXT} characters")
+        if use_suggested and new_severity:
+            raise StoreError("give --severity or use the agent's suggestion, not both")
+        if rationale and not (new_severity or use_suggested):
+            raise StoreError("a severity rationale goes with a severity")
+        if cvss is not None and clear_cvss:
+            raise StoreError("give a CVSS vector or clear it, not both")
+        vector = cvss.strip() if cvss is not None else None
+        if vector is not None:
+            problem = cvss_problem(vector)
+            if problem:
+                raise StoreError(f"invalid CVSS vector: {problem}")
+        with self._tx() as c:
+            current = self.finding(finding_id) if FINDING_ID_RE.match(finding_id or "") else None
+            if current is None:
+                raise StoreError(f"no such finding: {str(finding_id)[:100]}")
+            rev = {**current, "rev": current["rev"] + 1, "actor": actor, "reason": reason, "created_at": utc_now()}
+            if new_verdict:
+                rev["review"] = new_verdict.value
+            if use_suggested:
+                if not current["suggested_severity"]:
+                    raise StoreError("the agent has not suggested a severity for this finding")
+                new_severity = current["suggested_severity"]
+                rationale = rationale or f"Agent's suggestion, accepted by the operator: " \
+                                         f"{current['suggested_severity_rationale']}"
+            if new_severity:
+                if not rationale:
+                    raise StoreError("a severity needs a rationale (--rationale)")
+                rev["severity"], rev["severity_rationale"] = new_severity, rationale
+            if clear_suggestion:
+                rev["suggested_severity"], rev["suggested_severity_rationale"] = None, ""
+            if vector is not None:
+                rev["cvss"] = vector
+            elif clear_cvss:
+                rev["cvss"] = None
+            if rev["cvss"] and not rev["severity"]:
+                raise StoreError("set a qualitative severity before (or with) a CVSS vector")
+            keys = ("review", "severity", "severity_rationale", "cvss", *_SUGGESTION_KEYS)
+            if all(rev[k] == current[k] for k in keys):
+                raise StoreError("the review changes nothing")
+            self._insert_revision(c, rev)
+            self._append_event(
+                c,
+                Event(session_id=current["session_id"], actor=actor, action="finding.reviewed",
+                      result=rev["review"], correlation_id=finding_id,
+                      data={"rev": rev["rev"], "state": current["state"], "reason": reason[:200],
+                            **{k: rev[k] for k in ("review", "severity", "cvss", "suggested_severity")},
+                            "used_suggestion": use_suggested,
+                            "previous": {k: current[k] for k in
+                                         ("review", "severity", "cvss", "suggested_severity")}}),
             )
         return rev["rev"]
 

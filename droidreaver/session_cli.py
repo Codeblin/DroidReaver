@@ -32,10 +32,13 @@ from droidreaver.assessment.gateway import ToolGateway, get_spec, list_specs
 from droidreaver.assessment.models import (
     DEFAULT_DEPTH,
     Depth,
+    OPERATOR_ACTOR,
     FindingState,
     NetworkPolicy,
+    Review,
     Scope,
     ScopeError,
+    Severity,
     ToolStatus,
     utc_now,
 )
@@ -283,11 +286,12 @@ def session_show(session_id: str | None, n_events: int) -> None:
 
         findings = state.findings()
         if findings:
-            t = Table(title="Findings (unreviewed)", header_style="bold cyan")
-            for col in ("ID", "State", "Confidence", "Title", "Observations"):
+            t = Table(title="Findings", header_style="bold cyan")
+            for col in ("ID", "State", "Review", "Severity", "Confidence", "Title", "Observations"):
                 t.add_column(col, overflow="fold")
             for f in findings:
-                t.add_row(f["id"], f["state"], f["confidence"], escape(f["title"]), ", ".join(f["observations"]))
+                t.add_row(f["id"], f["state"], _review_cell(f), _severity_cell(f), f["confidence"],
+                          escape(f["title"]), ", ".join(f["observations"]))
             console.print(t)
 
         open_q = state.questions(status="open")
@@ -751,6 +755,19 @@ def session_stop(session_id: str | None, reason: str, assume_yes: bool) -> None:
         console.print(f"Session {session_id} is now [bold]{state.session().status.value}[/].")
 
 
+def _severity_cell(f: dict[str, Any]) -> str:
+    """The operator's severity, or the agent's suggestion marked as such."""
+    if f["severity"]:
+        return f["severity"]
+    if f.get("suggested_severity"):
+        return f"[dim]{f['suggested_severity']}? (agent suggestion)[/]"
+    return "-"
+
+
+def _review_cell(f: dict[str, Any]) -> str:
+    return {"accepted": "[green]accepted[/]", "rejected": "[red]rejected[/]"}.get(f["review"], "[yellow]unreviewed[/]")
+
+
 @session_group.command("findings")
 @click.argument("session_id", required=False)
 @click.option("--state", "state_filter", type=click.Choice([s.value for s in FindingState]), default=None,
@@ -763,7 +780,7 @@ def session_findings(session_id: str | None, state_filter: str | None, history_i
     """List a session's findings and their current state, or one finding's history.
 
     Findings are proposed and revised by the agent and stay unreviewed until
-    operator review (coming in a later version).
+    you review them with `droidreaver session review`.
     """
     store, _ = _store()
     session_id = _resolve(store, session_id)
@@ -777,11 +794,13 @@ def session_findings(session_id: str | None, state_filter: str | None, history_i
                 click.echo(json.dumps(history, indent=2, sort_keys=True))
                 return
             t = Table(title=f"History of {history_id}", header_style="bold cyan")
-            for col in ("Rev", "Time", "Actor", "State", "Confidence", "Reason", "Supporting", "Refuting"):
+            for col in ("Rev", "Time", "Actor", "State", "Review", "Severity", "Confidence", "Reason",
+                        "Supporting", "Refuting"):
                 t.add_column(col, overflow="fold")
             for h in history:
                 t.add_row(str(h["rev"]), h["created_at"], h["actor"],
                           h["state"] + (f" of {h['duplicate_of']}" if h["duplicate_of"] else ""),
+                          _review_cell(h), _severity_cell(h),
                           h["confidence"], escape(h["reason"]), ", ".join(h["supporting"]) or "-",
                           ", ".join(h["refuting"]) or "-")
             console.print(t)
@@ -791,6 +810,13 @@ def session_findings(session_id: str | None, state_filter: str | None, history_i
             if last["validation"]:
                 console.print(f"[dim]How to validate (model-written):[/] {escape(last['validation'])}")
             console.print(f"Observations: {', '.join(last['observations'])}")
+            if last["severity"]:
+                console.print(f"Severity (operator): {last['severity']} — {escape(last['severity_rationale'])}")
+            if last["suggested_severity"]:
+                console.print(f"[dim]Suggested severity (model-written, unverified):[/] {last['suggested_severity']}"
+                              f" — {escape(last['suggested_severity_rationale'])}")
+            if last["cvss"]:
+                console.print(f"CVSS vector (as entered, not scored): {escape(last['cvss'])}")
             return
         findings = state.findings(state=state_filter)
         if as_json:
@@ -799,16 +825,72 @@ def session_findings(session_id: str | None, state_filter: str | None, history_i
         if not findings:
             console.print("No findings" + (f" in state {state_filter}" if state_filter else "") + ".")
             return
-        t = Table(title="Findings (unreviewed)", header_style="bold cyan")
-        for col in ("ID", "State", "Confidence", "Title", "Component", "Rev", "Evidence"):
+        t = Table(title="Findings", header_style="bold cyan")
+        for col in ("ID", "State", "Review", "Severity", "Confidence", "Title", "Component", "Rev", "Evidence"):
             t.add_column(col, overflow="fold")
         for f in findings:
             problem = state.finding_evidence_problem(f)
             t.add_row(f["id"], f["state"] + (f" of {f['duplicate_of']}" if f["duplicate_of"] else ""),
+                      _review_cell(f), _severity_cell(f),
                       f["confidence"], escape(f["title"]), escape(f["component"]) or "-", str(f["rev"]),
                       "[green]resolves[/]" if problem is None else f"[red]{escape(problem)}[/]")
         console.print(t)
+        unreviewed = sum(f["review"] == Review.UNREVIEWED.value for f in findings)
+        if unreviewed:
+            console.print(f"{unreviewed} of {len(findings)} finding(s) not yet reviewed: "
+                          "droidreaver session review f-... --accept | --reject --reason \"...\"")
         console.print(f"[dim]History of one finding: droidreaver session findings {session_id} --history f-...[/]")
+
+
+@session_group.command("review")
+@click.argument("finding_id")
+@click.option("--accept", is_flag=True, help="You agree with the finding's current state")
+@click.option("--reject", is_flag=True, help="You disagree with the agent's conclusion (listed as disputed)")
+@click.option("--severity", type=click.Choice([s.value for s in Severity]), default=None,
+              help="Qualitative severity (needs --rationale)")
+@click.option("--rationale", default=None, help="Why this severity")
+@click.option("--cvss", default=None, metavar="VECTOR",
+              help="Optional CVSS 3.1 or 4.0 vector, e.g. CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N")
+@click.option("--clear-cvss", is_flag=True, help="Remove the CVSS vector")
+@click.option("--use-suggested-severity", is_flag=True,
+              help="Make the agent's suggested severity yours (--rationale optional)")
+@click.option("--clear-suggestion", is_flag=True, help="Remove the agent's suggested severity")
+@click.option("--reason", "-r", required=True, help="Why (recorded in the finding's history)")
+@click.option("--session", "session_id", default=None, help="Session ID (default: the latest session)")
+def session_review(finding_id: str, accept: bool, reject: bool, severity: str | None, rationale: str | None,
+                   cvss: str | None, clear_cvss: bool, use_suggested_severity: bool, clear_suggestion: bool,
+                   reason: str, session_id: str | None) -> None:
+    """Review a finding (f-...): accept or reject the agent's conclusion, set severity and a CVSS vector.
+
+    Every change is a new revision in the finding's append-only history, with
+    your reason. Severity and CVSS are yours only: the agent can only suggest
+    a severity, which you can take over (--use-suggested-severity), replace
+    (--severity) or remove (--clear-suggestion).
+    DroidReaver checks the CVSS syntax and stores the vector as written; it
+    does not compute a score. If the agent later revises the finding, the
+    review lapses and the finding is unreviewed again.
+    """
+    if accept and reject:
+        raise click.UsageError("use --accept or --reject, not both")
+    if not (accept or reject or severity or cvss or clear_cvss or use_suggested_severity or clear_suggestion):
+        raise click.UsageError("nothing to record: give --accept, --reject, --severity, --use-suggested-severity, "
+                               "--clear-suggestion, --cvss or --clear-cvss")
+    verdict = Review.ACCEPTED.value if accept else Review.REJECTED.value if reject else None
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        try:
+            rev = state.review_finding(finding_id, actor=OPERATOR_ACTOR, reason=reason, verdict=verdict,
+                                       severity=severity, severity_rationale=rationale, cvss=cvss,
+                                       clear_cvss=clear_cvss, use_suggested=use_suggested_severity,
+                                       clear_suggestion=clear_suggestion)
+        except StoreError as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(1)
+        f = state.finding(finding_id) or {}
+    console.print(f"[green]Finding {finding_id} revision {rev}:[/] state {f.get('state')}, review "
+                  f"{f.get('review')}, severity {f.get('severity') or '-'}"
+                  + (f", CVSS {escape(f['cvss'])}" if f.get("cvss") else ""))
 
 
 @session_group.command("resolve")
