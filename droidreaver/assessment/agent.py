@@ -62,6 +62,7 @@ from droidreaver.assessment.models import (
     Event,
     FindingState,
     SessionStatus,
+    Severity,
     ToolStatus,
     WorkerStatus,
 )
@@ -191,6 +192,15 @@ def _gateway_tool_def(tool: str) -> ToolDef:
     )
 
 
+# The agent may suggest a qualitative severity (D13). It is stored apart from the
+# operator's severity and always shown as an unverified, model-written suggestion.
+_SUGGESTION_PROPS: dict[str, Any] = {
+    "suggested_severity": {"type": "string", "enum": [s.value for s in Severity],
+                           "description": "Optional suggestion only; needs suggested_severity_rationale"},
+    "suggested_severity_rationale": {"type": "string",
+                                     "description": f"Why that severity, from the evidence, max {REASON_MAX}"},
+}
+
 INTERNAL_TOOLS: dict[str, ToolDef] = {
     "record_observation": ToolDef(
         name="record_observation",
@@ -245,7 +255,8 @@ INTERNAL_TOOLS: dict[str, ToolDef] = {
         name="propose_finding",
         description=(
             "Propose a security finding as a hypothesis: a claim about a weakness, linked to the observations "
-            "(o-...) it rests on. Say what evidence would confirm or refute it. Do not include severity or CVSS."
+            "(o-...) it rests on. Say what evidence would confirm or refute it. You may suggest a qualitative "
+            "severity with a rationale; the operator decides the final severity. Never give a CVSS vector or score."
         ),
         parameters={
             "type": "object",
@@ -260,6 +271,7 @@ INTERNAL_TOOLS: dict[str, ToolDef] = {
                                "description": f"What evidence would confirm or refute the claim, max {VALIDATION_MAX}"},
                 "supporting": {"type": "array", "items": {"type": "string"},
                                "description": "Optional extra supporting evidence (i-... or a-... IDs)"},
+                **_SUGGESTION_PROPS,
             },
             "required": ["title", "claim", "observations", "confidence"],
             "additionalProperties": False,
@@ -287,6 +299,7 @@ INTERNAL_TOOLS: dict[str, ToolDef] = {
                 "observations": {"type": "array", "items": {"type": "string"},
                                  "description": "More observation IDs (o-...) to link"},
                 "duplicate_of": {"type": "string", "description": "With state duplicate: the finding it duplicates"},
+                **_SUGGESTION_PROPS,
             },
             "required": ["finding_id", "reason"],
             "additionalProperties": False,
@@ -357,7 +370,10 @@ Rules (enforced by the runtime; attempts to bypass them are refused and logged):
   (it starts as a hypothesis). Move it to confirmed only when the cited evidence itself demonstrates the
   claim (static evidence can be enough, for example a manifest attribute). If confirming needs runtime or
   device testing you do not have, mark it inconclusive and say what is missing. Reject it when evidence
-  refutes it. Never assign severity or CVSS: the operator reviews every finding.
+  refutes it. You may suggest a qualitative severity (suggested_severity with a rationale from the
+  evidence); it is shown as an unverified suggestion. Never assign a final severity and never give a CVSS
+  vector or score: the operator reviews every finding and sets those. Revising a finding the operator has
+  reviewed puts it back to unreviewed, so revise one only with new evidence.
 - Do not propose a finding that duplicates one in the briefing; add evidence to the existing one instead.
 - Record a coverage status for every area the requested depth expects, with record_coverage. "gap" is an
   honest answer when the tools cannot examine an area; never mark an area covered without evidence.
@@ -448,6 +464,8 @@ def _findings_lines(state: SessionState) -> list[str]:
     lines = ["", "Findings so far (current state; do not duplicate, revise them with update_finding):"]
     for f in findings[-40:]:
         extra = f" duplicate of {f['duplicate_of']}" if f["duplicate_of"] else ""
+        if f["review"] != "unreviewed":
+            extra += f", operator review: {f['review']}"
         lines.append(f"- {f['id']} [{f['state']}{extra}, {f['confidence']} confidence]: {_clip(f['title'], 160)} "
                      f"[observations: {', '.join(f['observations'])}]")
     return lines
@@ -801,6 +819,13 @@ class SupervisedAgent:
             value = [value]
         return [str(v)[:100] for v in value] if isinstance(value, list) else []
 
+    @staticmethod
+    def _suggestion(args: dict[str, Any]) -> dict[str, Any]:
+        if not args.get("suggested_severity") and not args.get("suggested_severity_rationale"):
+            return {}
+        return {"suggested_severity": str(args.get("suggested_severity") or "")[:20],
+                "suggested_severity_rationale": _clip(args.get("suggested_severity_rationale"), REASON_MAX)}
+
     def _finding_call(self, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         """propose_finding / update_finding. The store enforces the lifecycle and evidence rules."""
         try:
@@ -816,6 +841,7 @@ class SupervisedAgent:
                     confidence=str(args.get("confidence") or ""),
                     validation=_clip(args.get("validation"), VALIDATION_MAX),
                     supporting=self._id_list(args.get("supporting")),
+                    **self._suggestion(args),
                 )
                 payload = {"status": "recorded", "finding_id": fid, "state": FindingState.HYPOTHESIS.value}
             else:
@@ -831,6 +857,7 @@ class SupervisedAgent:
                     supporting=self._id_list(args.get("supporting")),
                     refuting=self._id_list(args.get("refuting")),
                     duplicate_of=str(dup)[:100] if dup else None,
+                    **self._suggestion(args),
                 )
                 current = self.state.finding(fid) or {}
                 payload = {"status": "recorded", "finding_id": fid, "revision": rev, "state": current.get("state")}

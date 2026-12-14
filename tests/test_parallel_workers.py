@@ -32,7 +32,7 @@ from droidreaver.assessment.gateway import ParamSpec, ToolOutcome, ToolSpec, get
 from droidreaver.assessment.llm import AccountedModel
 from droidreaver.assessment.models import Depth, Risk, Scope, SessionStatus, WorkerStatus
 from droidreaver.assessment.report import build_report, render_markdown
-from droidreaver.assessment.store import SessionState, SessionStore, sha256_file
+from droidreaver.assessment.store import SCHEMA_VERSION, SessionState, SessionStore, sha256_file
 from droidreaver.providers import CancelToken, Role, ToolCall
 from droidreaver.providers.base import (
     Capabilities,
@@ -639,7 +639,7 @@ def test_schema_v5_databases_gain_the_invocation_actor_column(state) -> None:
         cols = [r["name"] for r in reopened._conn.execute("PRAGMA table_info(tool_invocations)")]
         assert cols.count("actor") == 1
         version = reopened._conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
-        assert version == "7"
+        assert version == str(SCHEMA_VERSION)
     with SessionState(state.dir) as again:  # idempotent
         assert again.invocations()[0]["actor"] == "system"
 
@@ -659,7 +659,7 @@ def test_report_counts_tool_runs_per_worker(state) -> None:
     _agent(state, provider, parallel=2).run()
     report = build_report(state)
     assert [w["tool_runs"] for w in report["workers"]] == [1, 0]
-    assert report["format_version"] == "6"
+    assert report["format_version"] == "7"
     md = render_markdown(report)
     assert "| Tool runs |" in md
 

@@ -343,8 +343,9 @@ Read-only static analysis of an APK you are authorized to test, by a model you c
 | `droidreaver session pause [ID]` | Pause a running session from another terminal; the agent and its workers stop at their next step |
 | `droidreaver session findings [ID] [--state confirmed] [--history f-...]` | List the agent's findings and their state, or every revision of one finding |
 | `droidreaver session resolve q-... --resolution "..."` | Answer an open question; the agent sees the answer on its next run |
+| `droidreaver session review f-... --accept --severity high --rationale "..." --reason "..."` | Review a finding: `--accept` or `--reject` the agent's conclusion, set a severity (critical, high, medium, low, info) and optionally a CVSS 3.1 or 4.0 vector with `--cvss` |
 
-The agent links observations into findings (hypothesis, confirmed, inconclusive, rejected, duplicate). It may confirm a finding only when the cited evidence demonstrates it, and it never sets severity. Every finding stays unreviewed and the report stays a draft until a tester reviews it.
+The agent links observations into findings (hypothesis, confirmed, inconclusive, rejected, duplicate). It may confirm a finding only when the cited evidence demonstrates it. It may suggest a severity, shown as an unverified suggestion, but never sets the final severity or a CVSS vector: take its suggestion over with `--use-suggested-severity`, replace it with `--severity`, or remove it with `--clear-suggestion`. Every finding stays unreviewed and the report stays a draft until a tester reviews it with `session review`. Each review is a new revision in the finding's history with your reason; if the agent revises a reviewed finding later, it is unreviewed again. CVSS vectors are syntax-checked and shown as written; DroidReaver does not compute scores.
 
 ## Profiles
 

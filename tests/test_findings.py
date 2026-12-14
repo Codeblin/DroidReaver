@@ -22,7 +22,7 @@ from droidreaver.assessment.models import (
     ToolStatus,
 )
 from droidreaver.assessment.report import build_report, render_markdown
-from droidreaver.assessment.store import SessionState, SessionStore, StoreError, sha256_file
+from droidreaver.assessment.store import SCHEMA_VERSION, SessionState, SessionStore, StoreError, sha256_file
 from droidreaver.providers import ToolCall
 from droidreaver.providers.mock import MockProvider, Reply
 from tests.axml_builder import fixture_apk
@@ -264,7 +264,7 @@ def test_resolve_question_records_who_and_evidence(state) -> None:
 # -- migration -----------------------------------------------------------------------------
 
 
-def test_schema_v6_databases_upgrade_to_v7(state) -> None:
+def test_schema_v6_databases_upgrade_to_current(state) -> None:
     sid = state.session().id
     q = state.add_question(session_id=sid, actor="root", text="old question")
     db = state.dir / "state.db"
@@ -279,7 +279,7 @@ def test_schema_v6_databases_upgrade_to_v7(state) -> None:
     for _ in range(2):  # idempotent
         with SessionState(state.dir) as reopened:
             version = reopened._conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
-            assert version == "7"
+            assert version == str(SCHEMA_VERSION)
             [old] = reopened.questions()
             assert old["id"] == q and old["resolved_by"] is None and old["resolution_evidence"] == []
             assert reopened.findings() == []
@@ -348,7 +348,9 @@ def test_agent_proposes_confirms_and_resolves(state) -> None:
     assert findings["Debuggable build"]["state"] == "confirmed"
     assert findings["Provider leaks data"]["state"] == "inconclusive"
     assert len(result.findings) == 2 and all(f["actor"] == "root" for f in findings.values())
-    assert "severity" not in json.dumps(state.finding_history(findings["Debuggable build"]["id"]))
+    # The agent never sets severity, CVSS or a review verdict (D13, D14), even when it tries.
+    for h in state.finding_history(findings["Debuggable build"]["id"]):
+        assert (h["severity"], h["severity_rationale"], h["cvss"], h["review"]) == (None, "", None, "unreviewed")
     # The invalid rejection came back as an error and was logged; nothing changed.
     payloads = _tool_payloads(provider.requests[-1])
     assert any(p.get("status") == "rejected" and "refuting evidence" in p.get("error", "") for p in payloads)
@@ -358,7 +360,7 @@ def test_agent_proposes_confirms_and_resolves(state) -> None:
     stopped = state.events(action="agent.stopped")[-1]
     assert sorted(stopped.data["findings"]) == sorted(result.findings)
     # The system prompt carries the findings rules.
-    assert "Never assign severity or CVSS" in provider.requests[0].messages[0].content
+    assert "Never assign a final severity and never give a CVSS" in provider.requests[0].messages[0].content
 
 
 def test_agent_needs_evidence_to_resolve_a_question(state) -> None:
@@ -484,7 +486,7 @@ def test_cli_findings_and_resolve(cli_env, sid) -> None:
     assert _cli("findings", sid, "--history", "f-20260101T000000-abcdef").exit_code == 1
 
     r = _cli("show", sid)
-    assert r.exit_code == 0 and "Findings (unreviewed)" in r.output and fid in r.output
+    assert r.exit_code == 0 and "Findings" in r.output and "unreviewed" in r.output and fid in r.output
 
     r = _cli("resolve", q, "--resolution", "No", "--session", sid)
     assert r.exit_code == 0 and "resolved" in r.output
