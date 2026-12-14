@@ -96,6 +96,8 @@ Over a run the agent can read a large share of the app's decompiled code, one ex
 
 The APK file itself, the full decompiled source tree and the raw files on disk are never uploaded as a whole.
 
+Files you attach with `session attach` and your PoC records and results (`session poc ...`) are never sent: the briefing leaves attachments out, `artifact.read` cannot read them and the gateway refuses them as tool input. They stay in the session folder, which you should handle like any other engagement evidence.
+
 ### Redaction and its limits
 
 `AccountedModel` (`droidreaver/assessment/llm.py`) redacts every outgoing message, including tool-call arguments, with the patterns in `droidreaver/assessment/redact.py` before the request is built. There is no code path to the provider that skips it. It replaces:

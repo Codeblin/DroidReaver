@@ -151,6 +151,23 @@ class Severity(str, Enum):
     INFO = "info"
 
 
+class PocOutcome(str, Enum):
+    """What happened when a PoC was carried out (doc 07, M6 slice 2b).
+
+    A PoC record (what to do and what to expect) is kept apart from its results
+    (what was observed when it was carried out). ``succeeded`` needs evidence;
+    a PoC without results has not been run.
+    """
+
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    INCONCLUSIVE = "inconclusive"
+
+
+# Files the operator attaches to a session (screenshots, scripts, captures). They
+# are the operator's evidence for PoC records, never tool input or agent evidence.
+ATTACHMENT_KIND = "attachment"
+
 # Only a person may review a finding or set its severity and CVSS vector (D13, D14).
 OPERATOR_ACTOR = "operator"
 

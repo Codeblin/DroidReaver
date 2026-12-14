@@ -22,7 +22,7 @@ from droidreaver.assessment.models import (
 )
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "7"
+REPORT_FORMAT_VERSION = "8"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
@@ -53,6 +53,10 @@ def _section(f: dict[str, Any]) -> str:
 
 
 def _resolve_evidence(state: SessionState, ref: str) -> dict[str, Any]:
+    att = state.attachment(ref)
+    if att is not None:
+        return {"id": ref, "type": "attachment", "filename": att["filename"], "note": att["note"],
+                "sha256": att["sha256"], "path": att["path"], "intact": att["intact"]}
     inv = state.invocation(ref)
     if inv is not None:
         return {"id": ref, "type": "invocation", "tool": inv["tool"], "tool_version": inv["tool_version"],
@@ -64,9 +68,36 @@ def _resolve_evidence(state: SessionState, ref: str) -> dict[str, Any]:
     return {"id": ref, "type": "unresolved"}
 
 
+def _pocs(state: SessionState, finding_id: str) -> list[dict[str, Any]]:
+    """A finding's PoC records with their results; files and evidence resolved and hash-checked."""
+    out = []
+    for p in state.pocs(finding_id=finding_id):
+        problem = state.poc_evidence_problem(p)
+        out.append({
+            **p,
+            "files": [_resolve_evidence(state, r) for r in p["files"]],
+            "results": [{**r, "evidence": [_resolve_evidence(state, e) for e in r["evidence"]]}
+                        for r in p["results"]],
+            "current": p["superseded_by"] is None,
+            "evidence_problem": problem,
+            "evidence_valid": problem is None,
+        })
+    return out
+
+
+def _poc_status(pocs: list[dict[str, Any]]) -> str:
+    """One word for a finding's demonstration status, from its current (not superseded) PoCs."""
+    outcomes = {p["outcome"] for p in pocs if p["current"]}
+    for word in ("succeeded", "failed", "inconclusive", "not_run"):
+        if word in outcomes:
+            return word
+    return "none"
+
+
 def _findings(state: SessionState) -> list[dict[str, Any]]:
     out = []
     for f in state.findings():
+        pocs = _pocs(state, f["id"])
         history = state.finding_history(f["id"])
         agent_revs = [h for h in history if h["actor"] != OPERATOR_ACTOR]
         reviewed = f["review"] != Review.UNREVIEWED.value
@@ -86,6 +117,8 @@ def _findings(state: SessionState) -> list[dict[str, Any]]:
             "last_agent_change": ({k: agent_revs[-1][k] for k in ("rev", "actor", "reason")}
                                   if len(agent_revs) > 1 else None),
             "section": _section(f),
+            "pocs": pocs,
+            "poc_status": _poc_status(pocs),
             "history": [{k: h[k] for k in ("rev", "actor", "state", "confidence", "reason", "created_at",
                                            "review", "severity", "cvss", "suggested_severity")}
                         for h in history],
@@ -198,6 +231,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         skills_used = _skills_used(state)
         workers = _workers(state, observations, usage)
         findings = _findings(state)
+        attachments = state.attachments()
 
     by_status: dict[str, int] = {}
     tools_used: dict[str, str] = {}
@@ -207,6 +241,10 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
             tools_used[r["tool"]] = r["tool_version"]
 
     limitations = list(BASE_LIMITATIONS)
+    all_pocs = [p for f in findings for p in f["pocs"]]
+    if any(p["results"] for p in all_pocs):
+        limitations[0] = ("DroidReaver performed static analysis of the APK only; the PoC results in this report "
+                          "were carried out and recorded by the tester, not by DroidReaver.")
     if s.status is not SessionStatus.COMPLETED:
         limitations.insert(0, f"The assessment is not complete: session status is {s.status.value}.")
     if runs and runs[-1]["reason"] not in ("finished",):
@@ -289,6 +327,28 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         limitations.append(f"{len(bad_findings)} finding(s) cite evidence that no longer resolves: "
                            f"{', '.join(bad_findings)}.")
 
+    current_pocs = [p for p in all_pocs if p["current"]]
+    by_outcome: dict[str, int] = {}
+    for p in current_pocs:
+        by_outcome[p["outcome"]] = by_outcome.get(p["outcome"], 0) + 1
+    if all_pocs:
+        limitations.append("PoC records and results were entered by the tester. DroidReaver stores attached files "
+                           "and checks their hashes; it does not inspect them or re-run the PoC.")
+    not_run = [p["id"] for p in current_pocs if p["outcome"] == "not_run"]
+    if not_run:
+        limitations.append(f"{len(not_run)} PoC(s) have no recorded result and are proposals only: "
+                           f"{', '.join(not_run)}.")
+    disagree = [f["id"] for f in findings
+                if (f["poc_status"] == "succeeded" and f["section"] in ("rejected", "disputed"))
+                or (f["poc_status"] == "failed" and f["section"] in ("confirmed", "confirmed_accepted"))]
+    if disagree:
+        limitations.append(f"PoC results disagree with the finding's state for {len(disagree)} finding(s): "
+                           f"{', '.join(disagree)}. Review them.")
+    bad_pocs = [p["id"] for p in all_pocs if not p["evidence_valid"]]
+    if bad_pocs:
+        limitations.append(f"{len(bad_pocs)} PoC record(s) cite files or evidence that no longer resolve or match "
+                           f"their hash: {', '.join(bad_pocs)}.")
+
     open_q = [q for q in questions if q["status"] == "open"]
     return {
         "format_version": REPORT_FORMAT_VERSION,
@@ -317,6 +377,11 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
                                                           key=lambda kv: SEVERITY_ORDER[kv[0]])),
             "reviewed_findings": len(findings) - len(unreviewed),
             "unreviewed_findings": len(unreviewed),
+            "pocs": len(all_pocs),
+            # Current (not superseded) PoCs by their latest result; not_run means no result yet.
+            "pocs_by_outcome": dict(sorted(by_outcome.items())),
+            "findings_with_succeeded_poc": sum(f["poc_status"] == "succeeded" for f in findings),
+            "attachments": len(attachments),
             "open_questions": len(open_q),
             "resolved_questions": len(questions) - len(open_q),
             "tool_invocations": len(invocations),
@@ -334,6 +399,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         "observations": obs_out,
         "findings": findings,
         "questions": questions,
+        "attachments": attachments,
         "usage": usage,
         "limitations": limitations,
     }
@@ -341,6 +407,54 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
 
 def _md_escape(text: Any) -> str:
     return str(text if text is not None else "").replace("|", "\\|").replace("\n", " ")
+
+
+def _md_ref(e: dict[str, Any]) -> str:
+    """One evidence reference for the PoC sections."""
+    if e["type"] == "attachment":
+        return (f"`{e['id']}` ({_md_escape(e['filename'])}, sha256 `{(e['sha256'] or '')[:16]}…`"
+                + ("" if e["intact"] else ", MODIFIED OR MISSING") + ")")
+    if e["type"] == "invocation":
+        return f"`{e['id']}` ({e['tool']})"
+    if e["type"] == "artifact":
+        return f"`{e['id']}` ({e['kind']}{'' if e['intact'] else ', MODIFIED OR MISSING'})"
+    return f"`{e['id']}` (does not resolve)"
+
+
+_POC_STATUS_TEXT = {
+    "succeeded": "demonstrated by the tester",
+    "failed": "the tester's PoC failed",
+    "inconclusive": "the tester's PoC was inconclusive",
+    "not_run": "PoC proposed, not yet run",
+}
+
+
+def _render_pocs(w, f: dict[str, Any]) -> None:
+    w(f"PoC *(tester)*: {_POC_STATUS_TEXT[f['poc_status']]}.")
+    w("")
+    for p in f["pocs"]:
+        state = "" if p["current"] else f" — superseded by `{p['superseded_by']}`"
+        w(f"- **PoC `{p['id']}`: {_md_escape(p['title'])}** — latest result: "
+          f"**{p['outcome'].replace('_', ' ')}**{state}")
+        for label, key in (("Purpose", "purpose"), ("Prerequisites", "prerequisites"),
+                           ("Environment", "environment"), ("Steps", "steps"), ("Expected result", "expected"),
+                           ("Limitations", "limitations")):
+            if p[key]:
+                w(f"  - {label}: {_md_escape(p[key])}")
+        if p["supersedes"]:
+            w(f"  - Supersedes `{p['supersedes']}`")
+        if p["files"]:
+            w("  - Files: " + ", ".join(_md_ref(e) for e in p["files"]))
+        for r in p["results"]:
+            env = f" in {_md_escape(r['environment'])}" if r["environment"] else ""
+            ev = ("; evidence " + ", ".join(_md_ref(e) for e in r["evidence"])) if r["evidence"] else ""
+            w(f"  - Result `{r['id']}` *(tester)*: **{r['outcome']}** at {r['created_at']}{env}. "
+              f"Observed: {_md_escape(r['observed'])}{ev}")
+        if not p["results"]:
+            w("  - No result recorded: this PoC has not been run.")
+        if not p["evidence_valid"]:
+            w(f"  - **Evidence problem:** {_md_escape(p['evidence_problem'])}")
+    w("")
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -390,6 +504,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         w("")
         w("Suggested by the agent, not yet set by a tester *(model-written, unverified)*: " + ", ".join(
             f"{k.capitalize()} {v}" for k, v in c["findings_by_suggested_severity"].items()) + ".")
+    if c["pocs"]:
+        w("")
+        w(f"PoC records *(tester)*: {c['pocs']}; current ones by latest result: "
+          + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in c["pocs_by_outcome"].items())
+          + f". Findings demonstrated by a PoC: {c['findings_with_succeeded_poc']}.")
     w("")
     if report["runs"] and report["runs"][-1].get("summary"):
         w("Agent summary *(model-written, unverified)*:")
@@ -536,6 +655,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             if f["last_agent_change"]:
                 w(f"Last agent change *(model-written reason)*: {_md_escape(f['last_agent_change']['reason'])}")
             w("")
+            if f["pocs"]:
+                _render_pocs(w, f)
 
     w("## Observations (unverified)")
     w("")
@@ -582,6 +703,19 @@ def render_markdown(report: dict[str, Any]) -> str:
             ev = q.get("resolution_evidence") or []
             w(f"- `{q['id']}` {_md_escape(q['text'])} — resolved by {q.get('resolved_by') or '?'}: "
               f"{_md_escape(q['resolution'])}" + (f" (evidence {', '.join(f'`{e}`' for e in ev)})" if ev else ""))
+        w("")
+
+    if report["attachments"]:
+        w("## Attachments")
+        w("")
+        w("Files attached by the tester. Stored in the session and hash-checked; not inspected by DroidReaver "
+          "and never sent to the model provider.")
+        w("")
+        w("| ID | File | Note | SHA-256 | Intact |")
+        w("|---|---|---|---|---|")
+        for a in report["attachments"]:
+            w(f"| `{a['id']}` | {_md_escape(a['filename'])} | {_md_escape(a['note']) or '-'} | "
+              f"`{(a['sha256'] or '')[:16]}…` | {'yes' if a['intact'] else 'MODIFIED OR MISSING'} |")
         w("")
 
     u = report["usage"]
