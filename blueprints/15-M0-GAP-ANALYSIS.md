@@ -1,6 +1,6 @@
 # M0 — Repository audit and gap analysis
 
-Status: living document. Last updated 2026-12-14 against branch `feat/m6-findings` (v0.2.1; M1–M5 merged to `master`, M6 slice 1 on the branch).
+Status: living document. Last updated 2026-12-14 against `master` `261b2a4` (v0.2.1; M1–M5 and M6 slice 1 merged).
 
 This is the M0 deliverable from `12-IMPLEMENTATION-ROADMAP.md`: what exists, what can be reused, what is missing, migration hazards, the proposed first change and the decisions needed from the maintainer. Update it as milestones land.
 
@@ -97,8 +97,8 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M2 — Provider and accounting | Merged (#11); gate met (see §8) |
 | M3 — Single supervised agent | Merged (#12); gate met (see §9) |
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
-| M5 — Dynamic flat delegation | Slice 1 (sequential workers, §12) merged (#16) and slice 2 (bounded parallel workers, §14) merged (#17), gate met with the mock provider on Linux, macOS and Windows CI. In the first live run (§15) GLM-4.6 did not delegate; stronger delegation guidance on `feat/m5-delegation-guidance`. Live delegation still unproven |
-| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §16) on `feat/m6-findings`; slices 2–7 not started |
+| M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
+| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slices 2–7 not started |
 | M7 — Reporting and terminal UX | Not started |
 | M8 — External interfaces and evaluation | Not started |
 
@@ -291,7 +291,7 @@ Gate (mock provider only): follow-up delegation works on fixture data (a second 
 
 ### Known limitations
 
-- Not run against a live provider. Whether GLM-4.6 delegates sensibly, and what delegation costs compared with a single agent, is unmeasured.
+- ~~Not run against a live provider~~ — GLM-4.6 delegated in the §16 live run. What delegation costs compared with a single agent is still unmeasured.
 - ~~Workers run one at a time~~ — slice 2 adds bounded parallel workers (§14).
 - ~~Tool invocations are recorded with actor `system`~~ — since slice 2 the invocation row and its event name the root or worker that ran the tool (schema v6).
 - Allocations are a share of what is left, so later workers get less. ~~There is no per-worker floor~~ — since slice 2 an allocation covers at least two worst-case worker calls, or the worker is refused.
@@ -336,8 +336,8 @@ Gate (mock provider only, Linux): workers really overlap (barriers that only pas
 
 ### Known limitations
 
-- **Delegation has never run against a live provider.** Neither slice 1 (sequential) nor slice 2 (parallel) has been tried with GLM-4.6. Unknown: whether the model delegates sensibly, whether it issues several `delegate` calls in one turn (parallelism only happens then), how Z.ai handles concurrent requests on one key (rate limits), and what delegation costs compared with a single agent.
-- The provider object is shared by all worker threads. The OpenAI-compatible provider uses one `requests.Session`; concurrent POSTs on it are expected to work but were only exercised with the mock.
+- ~~**Delegation has never run against a live provider.**~~ Since §16, GLM-4.6 has delegated live, with two `delegate` calls in one turn that ran in parallel on one Z.ai key. Still unknown: rate limits at higher parallelism, and what delegation costs compared with a single agent on the same app.
+- The provider object is shared by all worker threads. The OpenAI-compatible provider uses one `requests.Session`; two concurrent workers on it worked in the §16 live run, higher parallelism has only run with the mock.
 - A pause or stop reaches a worker at its next step. A model call in flight finishes (bounded by the provider timeout) and is paid for; a tool in flight finishes too (`code.decompile` can take up to 900 s). A worker waiting for an identical call that another worker is running waits for it.
 - A second Ctrl+C aborts the run but still waits for the worker threads to finish their current step before the process exits.
 - The root waits for all workers of a turn before its next model call; it cannot start new work while a long worker runs.
@@ -345,7 +345,7 @@ Gate (mock provider only, Linux): workers really overlap (barriers that only pas
 - Session databases now use SQLite WAL mode with a 30 s busy timeout (was the default rollback journal, 10 s). The first push failed on the Windows CI runner: in the nine-writer ledger test some `BEGIN IMMEDIATE` calls timed out, and the transaction helper then tried to roll back a transaction that never started, so the error read "cannot rollback - no transaction is active". The helper now only rolls back an open transaction, and in WAL mode readers no longer block writers (on Linux the longest wait for the write lock in that test fell from 0.73 s to 0.23 s). WAL needs the session folder on a local disk, not a network share, and adds `state.db-wal` / `state.db-shm` files next to `state.db` while it is open.
 - The parallel tests use thread barriers with a 10 s safety timeout; they pass in under 3 s on Linux.
 
-## 15. First live delegation check (2026-12-13) and follow-up
+## 15. First live delegation check (2026-12-13) and follow-up (merged, #18)
 
 Run by the operator on Windows at master `271ab99`: `droidreaver assess <apk> --package com.example.manager --depth extended --workers 2 --parallel 2 --budget-usd 0.50 -y` (session `s-20261213T163348-a8e6de`, Z.ai GLM-4.6).
 
@@ -370,9 +370,31 @@ Follow-up (maintainer choice: stronger prompt plus report line; the root still d
 | Report format 5: the agent-runs table shows workers used / allowed (and the parallel limit) or "off"; a limitation says when delegation was enabled but not used | `droidreaver/assessment/report.py` |
 | Tests (4) | `tests/test_parallel_workers.py` |
 
-Not tested live: whether the stronger guidance makes GLM-4.6 delegate. A small app may still not justify it; a larger APK is the better live check.
+~~Not tested live: whether the stronger guidance makes GLM-4.6 delegate.~~ Tested in §16: it delegates on a larger app; on the small Manager.apk it still, correctly, did not.
 
-## 16. M6 slice 1 — findings lifecycle (branch `feat/m6-findings`)
+## 16. Live delegation run (M5 gate met)
+
+Run by the operator on Windows with Z.ai GLM-4.6 after #18: `droidreaver assess` with `--workers 2 --parallel 2` and a $0.50 limit, on a larger app (`com.nbaimd.gametime.nba2011`, 2,774 entries, 7 DEX).
+
+| | Result |
+|---|---|
+| Delegation | Report's "Workers used / allowed" column: 2/2 (parallel 2) |
+| How the root split the work | After triage, the exported-component review was split into two non-overlapping worker groups, delegated in one turn and run in parallel |
+| Cost | $0.29 of the $0.50 limit |
+| End | Paused at the max-steps limit before the workers finished |
+| Observations / coverage | None recorded; the component-code coverage area came back not_recorded |
+
+The earlier run on the six-class Manager.apk (§15) correctly did not delegate: a few tool calls were enough there.
+
+**Gate met** for M5: the root delegated live, chose non-overlapping tasks, ran two workers in parallel within the worker and budget limits, and the report showed the delegation. Together with the mock-provider gate evidence in §12 and §14 (no overspend, no duplicated spend, no lost evidence, no recursive spawning), M5 is complete. One run on one app: evidence, not a benchmark.
+
+### Known limitations and tuning notes
+
+- **Step limits on large apps.** The run used the default step limits (`--max-steps 25` for the root, at most 12 steps per worker) and paused before the workers finished, so it produced no observations. This is a tuning matter, not a delegation failure. A paused session can be resumed with `session run` and a higher `--max-steps` (D9). Defaults that scale with app size, or guidance for choosing them, are open.
+- Which limit was hit first (the root's or a worker's) is not recorded here; the session's `agent.stopped` and `worker.ended` events and the workers table in `session show` on the operator's machine have it.
+- Delegation cost versus a single agent on the same large app is still unmeasured.
+
+## 17. M6 slice 1 — findings lifecycle (merged, #19)
 
 Builds D14 without a device: the agent can turn observations into findings and move them through the lifecycle, and the report separates them by state. Review, severity and CVSS (D13) are slice 2; approvals (D12) are slice 3.
 
@@ -395,4 +417,3 @@ Gate part (from the M6 brief): states are distinct and enforced, and every findi
 - No severity, CVSS, CWE or MASVS fields yet (slice 2).
 - The store checks that evidence resolves, not that it demonstrates the claim. Whether a confirmation is justified is for the operator's review.
 - Duplicate detection is left to the agent (the briefing lists existing findings); the store does not compare claims.
-
