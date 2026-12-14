@@ -58,6 +58,7 @@ from droidreaver.assessment.depth import AREAS, CoverageStatus, profile_for
 from droidreaver.assessment.gateway import ACTIVE_STATUSES, ToolGateway, get_spec
 from droidreaver.assessment.llm import AccountedModel, SessionInactive
 from droidreaver.assessment.models import (
+    ATTACHMENT_KIND,
     Confidence,
     Event,
     FindingState,
@@ -626,7 +627,8 @@ class SupervisedAgent:
                 lines.append(f"- {sk.id} v{sk.version}: {sk.summary} [areas: {areas}]")
         lines += ["", "Artifacts:"]
         for ref in self.state.artifacts():
-            if ref.kind != "transcript":
+            # Transcripts and operator attachments are not for the agent.
+            if ref.kind not in ("transcript", ATTACHMENT_KIND):
                 lines.append(f"- {ref.id} ({ref.kind}, from {ref.origin})")
         ok = [r for r in self.state.invocations() if r["status"] == ToolStatus.OK.value]
         if ok:

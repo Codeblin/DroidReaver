@@ -98,7 +98,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M3 — Single supervised agent | Merged (#12); gate met (see §9) |
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
-| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) on `feat/m6-review-severity`; slices 3–7 not started |
+| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) on `feat/m6-poc-evidence`; slices 3–7 not started |
 | M7 — Reporting and terminal UX | Not started |
 | M8 — External interfaces and evaluation | Not started |
 
@@ -418,7 +418,7 @@ Gate part (from the M6 brief): states are distinct and enforced, and every findi
 - The store checks that evidence resolves, not that it demonstrates the claim. Whether a confirmation is justified is for the operator's review.
 - Duplicate detection is left to the agent (the briefing lists existing findings); the store does not compare claims.
 
-## 18. M6 slice 2 — operator review and severity (on `feat/m6-review-severity`, not merged)
+## 18. M6 slice 2 — operator review and severity (merged, #22)
 
 Builds D13 and the review half of D14 without a device. Manual PoC records and `session attach`, listed in the brief's slice 2, are split into slice 2b (maintainer choice, 2026-12-14); approvals (D12) are slice 3. No new dependencies.
 
@@ -441,4 +441,31 @@ Gate part (from the M6 brief): human review. A finding cannot leave unreviewed w
 - The operator cannot change a finding's state, only accept or reject the agent's conclusion. A rejected review keeps the agent's state for the record and lists the finding as disputed. Changing state by hand would need evidence rules for operator judgement; left for later if needed.
 - The CVSS check is syntax only: it does not check that the vector matches the finding, and it does not compute a score.
 - The review is recorded as actor `operator`; the CLI does not record which person ran it (the session's `authorized_by` is the closest record).
-- Manual PoC records and `session attach` are not built yet (slice 2b).
+- Manual PoC records and `session attach` were split off into slice 2b (§19).
+
+## 19. M6 slice 2b — attachments and PoC records (on `feat/m6-poc-evidence`, not merged)
+
+Builds the PoC half of doc 07 without a device: the tester attaches files they made and records proofs of concept for findings, kept apart from their results. Approvals (D12) are slice 3; system-run PoCs need them and come with slice 5. No new dependencies.
+
+| Piece | Where |
+|---|---|
+| `PocOutcome` (succeeded, failed, inconclusive) and `ATTACHMENT_KIND` | `droidreaver/assessment/models.py` |
+| Schema v9: `attachments` (immutable), `pocs` (immutable records) and `poc_results` (append-only); triggers refuse UPDATE and DELETE. New tables only, so v8 databases upgrade by opening them | `droidreaver/assessment/store.py` |
+| `attach_file`: operator only; copies the file into the session (artifact kind `attachment`, origin `operator`, SHA-256 recorded), 256 MiB limit, optional note, `attachment.added` event | `store.py` |
+| `add_poc`: operator only; linked to one finding; title, purpose and expected result required, steps as text or in an attached file, optional prerequisites, environment, limitations and files. A record says nothing about whether it worked. Corrections are new records that supersede an earlier one of the same finding (once). `poc.recorded` event | `store.py` |
+| `add_poc_result`: operator only; outcome and observed result required, optional environment; **succeeded needs evidence** (doc 07). Evidence and PoC files are the tester's attachments (hash must still match) or successful tool work. Results are kept in order and the latest counts; a PoC without results is "not run". `poc.result` event. PoCs and results never change a finding's state or review | `store.py` |
+| Attachments are never agent evidence (`check_evidence` keeps requiring tool work), never tool input (the gateway denies them) and not listed in the agent's briefing; PoC records are not sent either. The agent has no PoC or attach tool | `gateway.py`, `agent.py` |
+| `session attach FILE... [--note]`, `session poc add f-... --title --purpose --expected [--steps] [--prerequisites] [--environment] [--limitations] [--file a-...] [--attach PATH] [--supersedes p-...]`, `session poc result p-... --outcome ... --observed ... [--evidence ID] [--attach PATH] [--environment]`, `session poc list [f-...] [--json]`, `session poc show p-...`; `session findings` gains a PoC column and `session show` a PoC table | `droidreaver/session_cli.py` |
+| Report format 8: each finding lists its PoC records with purpose, prerequisites, environment, steps, expected result, files (hash-checked), every result with its evidence, and a status (demonstrated by the tester, failed, inconclusive, proposed and not run). Counts of PoCs by latest result (superseded ones not counted), findings demonstrated by a PoC and attachments; an Attachments appendix. Limitations: PoC results were entered by the tester and not re-run by DroidReaver (the static-only line changes to say so once a result exists), PoCs with no result, PoC results that disagree with the finding's state (succeeded on a rejected or disputed finding, failed on a confirmed one), and files or evidence that no longer resolve or match their hash | `droidreaver/assessment/report.py` |
+| Tests (41) | `tests/test_poc.py` |
+
+Gate part (from the M6 brief): PoC kept separate from result. A PoC record has no outcome of its own; results are separate append-only rows; a success cannot be recorded without evidence that resolves; the report labels everything as entered by the tester and lists unrun PoCs as proposals. Full suite on Linux (Python 3.13): 1253 passed, 27 skipped, 75.0 % coverage.
+
+### Known limitations
+
+- Not run on Windows yet.
+- PoCs are entered by the tester only. Whether a result is true is the tester's word plus the evidence they attach; DroidReaver checks that the evidence exists and is unchanged, not what it shows.
+- Attached files are not inspected, redacted or size-checked beyond the 256 MiB limit; they stay in the session folder and are reported by name and hash.
+- The agent does not see PoC results, so it cannot revise a finding because a PoC failed; the report flags the disagreement for the tester instead.
+- There is no separate review of a PoC record: the tester who records it is its reviewer. System-run PoCs (slice 5) will need one.
+- The actor is recorded as `operator`, not the person who ran the command (same as reviews).

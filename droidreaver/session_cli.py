@@ -35,6 +35,7 @@ from droidreaver.assessment.models import (
     OPERATOR_ACTOR,
     FindingState,
     NetworkPolicy,
+    PocOutcome,
     Review,
     Scope,
     ScopeError,
@@ -292,6 +293,17 @@ def session_show(session_id: str | None, n_events: int) -> None:
             for f in findings:
                 t.add_row(f["id"], f["state"], _review_cell(f), _severity_cell(f), f["confidence"],
                           escape(f["title"]), ", ".join(f["observations"]))
+            console.print(t)
+
+        pocs = state.pocs()
+        if pocs:
+            t = Table(title="PoC records (entered by the tester)", header_style="bold cyan")
+            for col in ("ID", "Finding", "Title", "Latest result", "Results"):
+                t.add_column(col, overflow="fold")
+            for p in pocs:
+                t.add_row(p["id"], p["finding_id"], escape(p["title"]),
+                          p["outcome"].replace("_", " ") + (" (superseded)" if p["superseded_by"] else ""),
+                          str(len(p["results"])))
             console.print(t)
 
         open_q = state.questions(status="open")
@@ -764,6 +776,12 @@ def _severity_cell(f: dict[str, Any]) -> str:
     return "-"
 
 
+def _poc_cell(state, finding_id: str) -> str:
+    """Latest results of a finding's current PoCs, e.g. ``succeeded`` or ``not run, failed``."""
+    outcomes = [p["outcome"].replace("_", " ") for p in state.pocs(finding_id=finding_id) if not p["superseded_by"]]
+    return ", ".join(outcomes) or "-"
+
+
 def _review_cell(f: dict[str, Any]) -> str:
     return {"accepted": "[green]accepted[/]", "rejected": "[red]rejected[/]"}.get(f["review"], "[yellow]unreviewed[/]")
 
@@ -826,13 +844,15 @@ def session_findings(session_id: str | None, state_filter: str | None, history_i
             console.print("No findings" + (f" in state {state_filter}" if state_filter else "") + ".")
             return
         t = Table(title="Findings", header_style="bold cyan")
-        for col in ("ID", "State", "Review", "Severity", "Confidence", "Title", "Component", "Rev", "Evidence"):
+        for col in ("ID", "State", "Review", "Severity", "Confidence", "Title", "Component", "Rev", "PoC",
+                    "Evidence"):
             t.add_column(col, overflow="fold")
         for f in findings:
             problem = state.finding_evidence_problem(f)
             t.add_row(f["id"], f["state"] + (f" of {f['duplicate_of']}" if f["duplicate_of"] else ""),
                       _review_cell(f), _severity_cell(f),
                       f["confidence"], escape(f["title"]), escape(f["component"]) or "-", str(f["rev"]),
+                      _poc_cell(state, f["id"]),
                       "[green]resolves[/]" if problem is None else f"[red]{escape(problem)}[/]")
         console.print(t)
         unreviewed = sum(f["review"] == Review.UNREVIEWED.value for f in findings)
@@ -909,6 +929,188 @@ def session_resolve(question_id: str, resolution: str, session_id: str | None) -
             sys.exit(1)
     console.print(f"[green]Question {question_id} resolved.[/]")
 
+
+# -- attachments and PoC records (M6 slice 2b) ------------------------------------------
+
+
+def _attach_paths(state, session_id: str, paths: tuple[Path, ...], note: str = "") -> list[str]:
+    ids = []
+    for path in paths:
+        try:
+            ref = state.attach_file(path, session_id=session_id, actor=OPERATOR_ACTOR, note=note)
+        except StoreError as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(1)
+        console.print(f"[dim]Attached {escape(path.name)} as {ref.id} (sha256 {ref.sha256[:16]}…)[/]")
+        ids.append(ref.id)
+    return ids
+
+
+@session_group.command("attach")
+@click.argument("files", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--note", default="", help="What the file shows (kept with the attachment)")
+@click.option("--session", "session_id", default=None, help="Session ID (default: the latest session)")
+def session_attach(files: tuple[Path, ...], note: str, session_id: str | None) -> None:
+    """Attach files you made (screenshots, scripts, logs, captures) to a session.
+
+    Each file is copied into the session and hash-checked, and gets an a-... ID
+    to cite in `session poc add --file` or `session poc result --evidence`.
+    Attachments are never shown or sent to the agent and are not tool input.
+    """
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        ids = _attach_paths(state, state.session().id, files, note)
+    for path, aid in zip(files, ids):
+        click.echo(f"{aid}  {path.name}")
+
+
+@session_group.group("poc")
+def session_poc() -> None:
+    """Record proofs of concept for findings and what happened when you ran them.
+
+    A PoC record says what to do and what should happen; results say what
+    happened. A result of "succeeded" needs evidence (an attachment or tool work).
+    """
+
+
+@session_poc.command("add")
+@click.argument("finding_id")
+@click.option("--title", required=True, help="Short name of the demonstration")
+@click.option("--purpose", required=True, help="What the PoC demonstrates about the finding")
+@click.option("--expected", required=True, help="The result that would demonstrate the finding")
+@click.option("--steps", default="", help="How to carry it out (or attach a file that holds the steps)")
+@click.option("--prerequisites", default="", help="What must be in place first (device, build, account)")
+@click.option("--environment", default="", help="Where it applies, e.g. 'Pixel 6 emulator, API 34, app 1.2.0'")
+@click.option("--limitations", default="", help="What the PoC does not show")
+@click.option("--file", "file_ids", multiple=True, metavar="ID", help="An attachment (a-...) of the PoC (repeatable)")
+@click.option("--attach", "attach_paths", multiple=True, type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Attach a file and add it to the PoC (repeatable)")
+@click.option("--supersedes", default=None, metavar="POC_ID", help="A PoC (p-...) of the same finding this replaces")
+@click.option("--session", "session_id", default=None, help="Session ID (default: the latest session)")
+def session_poc_add(finding_id: str, title: str, purpose: str, expected: str, steps: str, prerequisites: str,
+                    environment: str, limitations: str, file_ids: tuple[str, ...], attach_paths: tuple[Path, ...],
+                    supersedes: str | None, session_id: str | None) -> None:
+    """Record a PoC for a finding (f-...). It has no result until you add one with `session poc result`."""
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        if state.finding(finding_id) is None:
+            console.print(f"[red]No finding {escape(finding_id)} in session {session_id}.[/]")
+            sys.exit(1)
+        files = list(file_ids) + _attach_paths(state, state.session().id, attach_paths, f"PoC: {title}")
+        try:
+            pid = state.add_poc(session_id=state.session().id, actor=OPERATOR_ACTOR, finding_id=finding_id,
+                                title=title, purpose=purpose, expected=expected, steps=steps,
+                                prerequisites=prerequisites, environment=environment, limitations=limitations,
+                                files=files, supersedes=supersedes)
+        except StoreError as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(1)
+    console.print(f"[green]PoC {pid} recorded for {finding_id}[/] (not run yet). Record what happened with: "
+                  f"droidreaver session poc result {pid} --outcome succeeded|failed|inconclusive --observed \"...\"")
+
+
+@session_poc.command("result")
+@click.argument("poc_id")
+@click.option("--outcome", required=True, type=click.Choice([o.value for o in PocOutcome]),
+              help="What happened when you carried out the PoC")
+@click.option("--observed", required=True, help="What you observed")
+@click.option("--evidence", "evidence_ids", multiple=True, metavar="ID",
+              help="An attachment (a-...) or tool work (i-..., a-...) that shows it (repeatable)")
+@click.option("--attach", "attach_paths", multiple=True, type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="Attach a file as evidence (repeatable)")
+@click.option("--environment", default="", help="Where you ran it, e.g. 'emulator-5554, API 34, app 1.2.0'")
+@click.option("--session", "session_id", default=None, help="Session ID (default: the latest session)")
+def session_poc_result(poc_id: str, outcome: str, observed: str, evidence_ids: tuple[str, ...],
+                       attach_paths: tuple[Path, ...], environment: str, session_id: str | None) -> None:
+    """Record the result of carrying out a PoC (p-...). Results are kept in order; the latest counts."""
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        poc = state.poc(poc_id)
+        if poc is None:
+            console.print(f"[red]No PoC {escape(poc_id)} in session {session_id}.[/]")
+            sys.exit(1)
+        if outcome == PocOutcome.SUCCEEDED.value and not (evidence_ids or attach_paths):
+            console.print("[red]A succeeded result needs evidence: --attach a screenshot, capture or log, "
+                          "or --evidence a-.../i-...[/]")
+            sys.exit(1)
+        evidence = list(evidence_ids) + _attach_paths(state, state.session().id, attach_paths,
+                                                      f"PoC {poc_id} result")
+        try:
+            rid = state.add_poc_result(poc_id, actor=OPERATOR_ACTOR, outcome=outcome, observed=observed,
+                                       evidence=evidence, environment=environment)
+        except StoreError as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(1)
+    console.print(f"[green]Result {rid} recorded:[/] {poc_id} ({poc['finding_id']}) {outcome}")
+
+
+@session_poc.command("list")
+@click.argument("finding_id", required=False)
+@click.option("--session", "session_id", default=None, help="Session ID (default: the latest session)")
+@click.option("--json", "as_json", is_flag=True, help="Print the PoC records and results as JSON")
+def session_poc_list(finding_id: str | None, session_id: str | None, as_json: bool) -> None:
+    """List PoC records (all, or one finding's) with their latest result."""
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        pocs = state.pocs(finding_id=finding_id)
+        if as_json:
+            click.echo(json.dumps(pocs, indent=2, sort_keys=True))
+            return
+        if not pocs:
+            console.print("No PoC records" + (f" for {escape(finding_id)}" if finding_id else "") + ".")
+            return
+        t = Table(title="PoC records", header_style="bold cyan")
+        for col in ("ID", "Finding", "Title", "Latest result", "Results", "Files", "Evidence"):
+            t.add_column(col, overflow="fold")
+        for p in pocs:
+            problem = state.poc_evidence_problem(p)
+            outcome = p["outcome"].replace("_", " ") + (f" (superseded by {p['superseded_by']})"
+                                                        if p["superseded_by"] else "")
+            t.add_row(p["id"], p["finding_id"], escape(p["title"]), outcome, str(len(p["results"])),
+                      ", ".join(p["files"]) or "-",
+                      "[green]resolves[/]" if problem is None else f"[red]{escape(problem)}[/]")
+        console.print(t)
+        console.print("[dim]Details of one PoC: droidreaver session poc show p-...[/]")
+
+
+@session_poc.command("show")
+@click.argument("poc_id")
+@click.option("--session", "session_id", default=None, help="Session ID (default: the latest session)")
+def session_poc_show(poc_id: str, session_id: str | None) -> None:
+    """Show one PoC record and every result recorded for it."""
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        p = state.poc(poc_id)
+        if p is None:
+            console.print(f"[red]No PoC {escape(poc_id)} in session {session_id}.[/]")
+            sys.exit(1)
+        console.print(f"[bold]{escape(p['title'])}[/]  {p['id']} for {p['finding_id']}, recorded {p['created_at']}")
+        for label, key in (("Purpose", "purpose"), ("Prerequisites", "prerequisites"), ("Environment", "environment"),
+                           ("Steps", "steps"), ("Expected", "expected"), ("Limitations", "limitations")):
+            if p[key]:
+                console.print(f"[bold]{label}:[/] {escape(p[key])}")
+        for aid in p["files"]:
+            att = state.attachment(aid)
+            console.print(f"[bold]File:[/] {aid}" + (f" {escape(att['filename'])}" if att else ""))
+        if p["supersedes"]:
+            console.print(f"Supersedes {p['supersedes']}")
+        if p["superseded_by"]:
+            console.print(f"[yellow]Superseded by {p['superseded_by']}[/]")
+        if not p["results"]:
+            console.print("[yellow]No result yet: this PoC has not been run.[/]")
+            return
+        t = Table(title="Results", header_style="bold cyan")
+        for col in ("ID", "Time", "Outcome", "Observed", "Environment", "Evidence"):
+            t.add_column(col, overflow="fold")
+        for r in p["results"]:
+            t.add_row(r["id"], r["created_at"], r["outcome"], escape(r["observed"]), escape(r["environment"]) or "-",
+                      ", ".join(r["evidence"]) or "-")
+        console.print(t)
 
 @session_group.command("report")
 @click.argument("session_id", required=False)

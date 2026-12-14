@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from droidreaver.assessment.models import (
+    ATTACHMENT_KIND,
     ArtifactRef,
     ErrorCategory,
     Risk,
@@ -289,6 +290,12 @@ class ToolGateway:
                     return deny(
                         ErrorCategory.OUT_OF_SCOPE,
                         f"{pname}: artifact {value!r} does not belong to this session",
+                        v,
+                    )
+                if ref.kind == ATTACHMENT_KIND:
+                    return deny(
+                        ErrorCategory.POLICY_DENIED,
+                        f"{pname}: {value} is an operator attachment, which is not tool input",
                         v,
                     )
                 if not self.state.verify_artifact(ref):

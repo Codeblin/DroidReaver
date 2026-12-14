@@ -4,8 +4,10 @@ Layout (under the workspace's sessions root)::
 
     <session-id>/
         state.db          sessions, events, artifacts, tool invocations, observations,
-                          findings and their revisions, questions, coverage, workers
-        artifacts/        original inputs and tool outputs, addressed by artifact ID
+                          findings and their revisions, questions, coverage, workers,
+                          operator attachments, PoC records and their results
+        artifacts/        original inputs, tool outputs and operator attachments,
+                          addressed by artifact ID
 
 Design notes (blueprint 06):
 - The session, not a chat transcript, is the source of truth.
@@ -14,6 +16,8 @@ Design notes (blueprint 06):
 - Artifacts are verified by SHA-256 before use; raw evidence is never rewritten.
 - Findings (M6) are an immutable header plus append-only revisions; the latest
   revision is the current state, and every revision cites resolvable evidence.
+- PoC records (M6 slice 2b) are kept apart from their results; a success needs
+  evidence. Both are the operator's and never reach the agent.
 """
 
 from __future__ import annotations
@@ -30,6 +34,7 @@ from typing import Any, Iterator
 
 from droidreaver.assessment.depth import AREAS, EVIDENCE_REQUIRED, CoverageStatus
 from droidreaver.assessment.models import (
+    ATTACHMENT_KIND,
     FINDING_TRANSITIONS,
     OPERATOR_ACTOR,
     STATUS_TRANSITIONS,
@@ -39,6 +44,7 @@ from droidreaver.assessment.models import (
     Depth,
     Event,
     FindingState,
+    PocOutcome,
     Review,
     Scope,
     ScopeError,
@@ -58,12 +64,18 @@ SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
 ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
 DB_NAME = "state.db"
 ARTIFACTS_DIR = "artifacts"
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 OBSERVATION_ID_RE = re.compile(r"^o-\d{8}T\d{6}-[0-9a-f]{6}$")
 FINDING_ID_RE = re.compile(r"^f-\d{8}T\d{6}-[0-9a-f]{6}$")
 QUESTION_ID_RE = re.compile(r"^q-\d{8}T\d{6}-[0-9a-f]{6}$")
 MAX_FINDING_OBSERVATIONS = 20
 INVOCATION_ID_RE = re.compile(r"^i-\d{8}T\d{6}-[0-9a-f]{6}$")
+POC_ID_RE = re.compile(r"^p-\d{8}T\d{6}-[0-9a-f]{6}$")
+POC_RESULT_ID_RE = re.compile(r"^r-\d{8}T\d{6}-[0-9a-f]{6}$")
+MAX_ATTACHMENT_BYTES = 256 * 1024 * 1024
+MAX_POC_TEXT = 4000
+MAX_POC_TITLE = 200
+MAX_POC_FILES = 20
 MAX_EVIDENCE_REFS = 20
 # How long a connection waits for another writer before "database is locked".
 BUSY_TIMEOUT_S = 30
@@ -246,6 +258,53 @@ CREATE TRIGGER IF NOT EXISTS finding_revisions_no_update BEFORE UPDATE ON findin
 BEGIN SELECT RAISE(ABORT, 'finding revisions are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS finding_revisions_no_delete BEFORE DELETE ON finding_revisions
 BEGIN SELECT RAISE(ABORT, 'finding revisions are append-only'); END;
+CREATE TABLE IF NOT EXISTS attachments (
+    artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id),
+    session_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS attachments_no_update BEFORE UPDATE ON attachments
+BEGIN SELECT RAISE(ABORT, 'attachments are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS attachments_no_delete BEFORE DELETE ON attachments
+BEGIN SELECT RAISE(ABORT, 'attachments are immutable'); END;
+CREATE TABLE IF NOT EXISTS pocs (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    finding_id TEXT NOT NULL REFERENCES findings(id),
+    actor TEXT NOT NULL,
+    title TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    prerequisites TEXT NOT NULL,
+    steps TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    expected TEXT NOT NULL,
+    limitations TEXT NOT NULL,
+    files_json TEXT NOT NULL,
+    supersedes TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS pocs_no_update BEFORE UPDATE ON pocs
+BEGIN SELECT RAISE(ABORT, 'PoC records are immutable; record a new PoC that supersedes it'); END;
+CREATE TRIGGER IF NOT EXISTS pocs_no_delete BEFORE DELETE ON pocs
+BEGIN SELECT RAISE(ABORT, 'PoC records are immutable; record a new PoC that supersedes it'); END;
+CREATE TABLE IF NOT EXISTS poc_results (
+    id TEXT PRIMARY KEY,
+    poc_id TEXT NOT NULL REFERENCES pocs(id),
+    session_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    observed TEXT NOT NULL,
+    environment TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS poc_results_no_update BEFORE UPDATE ON poc_results
+BEGIN SELECT RAISE(ABORT, 'PoC results are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS poc_results_no_delete BEFORE DELETE ON poc_results
+BEGIN SELECT RAISE(ABORT, 'PoC results are append-only'); END;
 """
 
 
@@ -486,31 +545,34 @@ class SessionState:
 
     def _register_artifact(self, ref: ArtifactRef, session_id: str) -> None:
         with self._tx() as c:
-            c.execute(
-                "INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    ref.id,
-                    session_id,
-                    ref.sha256,
-                    ref.kind,
-                    ref.origin,
-                    ref.path,
-                    ref.size,
-                    ref.created_at,
-                    ref.sensitivity,
-                ),
-            )
-            self._append_event(
-                c,
-                Event(
-                    session_id=session_id,
-                    actor="system",
-                    action="artifact.stored",
-                    result="ok",
-                    correlation_id=ref.origin,
-                    data={"artifact": ref.id, "kind": ref.kind, "sha256": ref.sha256},
-                ),
-            )
+            self._insert_artifact(c, ref, session_id)
+
+    def _insert_artifact(self, c: sqlite3.Connection, ref: ArtifactRef, session_id: str) -> None:
+        c.execute(
+            "INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                ref.id,
+                session_id,
+                ref.sha256,
+                ref.kind,
+                ref.origin,
+                ref.path,
+                ref.size,
+                ref.created_at,
+                ref.sensitivity,
+            ),
+        )
+        self._append_event(
+            c,
+            Event(
+                session_id=session_id,
+                actor="system",
+                action="artifact.stored",
+                result="ok",
+                correlation_id=ref.origin,
+                data={"artifact": ref.id, "kind": ref.kind, "sha256": ref.sha256},
+            ),
+        )
 
     def _new_artifact_path(self, artifact_id: str, filename: str) -> tuple[Path, str]:
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename).name)[:80] or "blob"
@@ -1135,6 +1197,260 @@ class SessionState:
                 problem = self.check_evidence(finding[key])
                 if problem:
                     return f"{key} evidence: {problem}"
+        return None
+
+    # -- attachments and PoC records (M6 slice 2b) -------------------------------
+
+    def attach_file(self, src: Path, *, session_id: str, actor: str, note: str = "") -> ArtifactRef:
+        """Copy an operator's file (screenshot, script, capture) into the session.
+
+        Attachments are hash-checked like every artifact. They are the operator's
+        evidence for PoC records only: they are not tool input, the agent is not
+        told about them and they never count as evidence for agent claims.
+        """
+        if actor != OPERATOR_ACTOR:
+            raise StoreError("only the operator can attach files")
+        note = (note or "").strip()
+        if len(note) > MAX_POC_TEXT:
+            raise StoreError(f"the note is limited to {MAX_POC_TEXT} characters")
+        src = Path(src)
+        if not src.is_file():
+            raise StoreError(f"not a file: {src}")
+        size = src.stat().st_size
+        if size > MAX_ATTACHMENT_BYTES:
+            raise StoreError(f"{src.name} is {size:,} bytes; attachments are limited to "
+                             f"{MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB")
+        artifact_id = new_id("a")
+        dest, rel = self._new_artifact_path(artifact_id, src.name)
+        self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, dest)
+        ref = ArtifactRef(id=artifact_id, sha256=sha256_file(dest), kind=ATTACHMENT_KIND, origin=OPERATOR_ACTOR,
+                          path=rel, size=dest.stat().st_size)
+        filename = src.name[:200]
+        with self._tx() as c:
+            self._insert_artifact(c, ref, session_id)
+            c.execute("INSERT INTO attachments VALUES (?, ?, ?, ?, ?, ?)",
+                      (ref.id, session_id, actor, filename, note, ref.created_at))
+            self._append_event(
+                c,
+                Event(session_id=session_id, actor=actor, action="attachment.added", result="ok",
+                      correlation_id=ref.id,
+                      data={"filename": filename, "sha256": ref.sha256, "size": ref.size, "note": note[:200]}),
+            )
+        return ref
+
+    def _attachment_from_row(self, r: sqlite3.Row) -> dict[str, Any]:
+        ref = self.artifact(r["artifact_id"])
+        out = {"id": r["artifact_id"], "actor": r["actor"], "filename": r["filename"], "note": r["note"],
+               "created_at": r["created_at"]}
+        if ref is not None:
+            out.update(sha256=ref.sha256, size=ref.size, path=ref.path, intact=self.verify_artifact(ref))
+        else:
+            out.update(sha256=None, size=None, path=None, intact=False)
+        return out
+
+    def attachment(self, artifact_id: str) -> dict[str, Any] | None:
+        if not ARTIFACT_ID_RE.match(artifact_id or ""):
+            return None
+        row = self._conn.execute("SELECT * FROM attachments WHERE artifact_id = ?", (artifact_id,)).fetchone()
+        return self._attachment_from_row(row) if row else None
+
+    def attachments(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM attachments ORDER BY created_at, rowid")
+        return [self._attachment_from_row(r) for r in rows]
+
+    def check_operator_evidence(self, refs: list[str]) -> str | None:
+        """Why ``refs`` cannot back a PoC record or result, or None.
+
+        The operator may cite their own attachments as well as anything that is
+        evidence for the agent (successful tool work). Attachments must still
+        match their recorded hash.
+        """
+        if len(refs) > MAX_EVIDENCE_REFS:
+            return f"at most {MAX_EVIDENCE_REFS} evidence references"
+        for ref in refs:
+            if not isinstance(ref, str):
+                return f"evidence reference {ref!r} is not a string"
+            att = self.attachment(ref)
+            if att is not None:
+                if not att["intact"]:
+                    return f"attachment {ref} no longer matches its recorded hash"
+                continue
+            problem = self.check_evidence([ref])
+            if problem:
+                return f"{ref[:100]!r} is not an attachment or successful tool work of this session ({problem})"
+        return None
+
+    @staticmethod
+    def _poc_text(name: str, value: str | None, *, required: bool, limit: int = MAX_POC_TEXT) -> str:
+        text = (value or "").strip()
+        if required and not text:
+            raise StoreError(f"{name} is required")
+        if len(text) > limit:
+            raise StoreError(f"{name} is limited to {limit} characters")
+        return text
+
+    def add_poc(
+        self,
+        *,
+        session_id: str,
+        actor: str,
+        finding_id: str,
+        title: str,
+        purpose: str,
+        expected: str,
+        steps: str = "",
+        prerequisites: str = "",
+        environment: str = "",
+        limitations: str = "",
+        files: list[str] | None = None,
+        supersedes: str | None = None,
+    ) -> str:
+        """Record a proof of concept for a finding: what to do and what should happen.
+
+        The record says nothing about whether it worked; results are added with
+        ``add_poc_result``. Records are immutable: a corrected PoC is a new record
+        that supersedes the old one (same finding). Operator only in this slice;
+        system-run PoCs need approvals (D12).
+        """
+        if actor != OPERATOR_ACTOR:
+            raise StoreError("only the operator can record a PoC")
+        rec = {
+            "title": self._poc_text("title", title, required=True, limit=MAX_POC_TITLE),
+            "purpose": self._poc_text("purpose", purpose, required=True),
+            "expected": self._poc_text("expected result", expected, required=True),
+            "steps": self._poc_text("steps", steps, required=False),
+            "prerequisites": self._poc_text("prerequisites", prerequisites, required=False),
+            "environment": self._poc_text("environment", environment, required=False),
+            "limitations": self._poc_text("limitations", limitations, required=False),
+        }
+        files = list(dict.fromkeys(files or []))
+        if len(files) > MAX_POC_FILES:
+            raise StoreError(f"at most {MAX_POC_FILES} files per PoC")
+        if not rec["steps"] and not files:
+            raise StoreError("give the steps, or attach a file that holds them")
+        problem = self.check_operator_evidence(files)
+        if problem:
+            raise StoreError(f"files: {problem}")
+        pid = new_id("p")
+        now = utc_now()
+        with self._tx() as c:
+            finding = self.finding(finding_id) if FINDING_ID_RE.match(finding_id or "") else None
+            if finding is None:
+                raise StoreError(f"no such finding: {str(finding_id)[:100]}")
+            if supersedes:
+                old = self.poc(supersedes) if POC_ID_RE.match(supersedes) else None
+                if old is None:
+                    raise StoreError(f"no such PoC: {supersedes[:100]}")
+                if old["finding_id"] != finding_id:
+                    raise StoreError(f"{supersedes} belongs to {old['finding_id']}, not {finding_id}")
+                if old["superseded_by"]:
+                    raise StoreError(f"{supersedes} is already superseded by {old['superseded_by']}")
+            c.execute(
+                "INSERT INTO pocs (id, session_id, finding_id, actor, title, purpose, prerequisites, steps,"
+                " environment, expected, limitations, files_json, supersedes, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (pid, session_id, finding_id, actor, rec["title"], rec["purpose"], rec["prerequisites"],
+                 rec["steps"], rec["environment"], rec["expected"], rec["limitations"], json.dumps(files),
+                 supersedes or None, now),
+            )
+            self._append_event(
+                c,
+                Event(session_id=session_id, actor=actor, action="poc.recorded", result="ok", correlation_id=pid,
+                      data={"finding": finding_id, "title": rec["title"][:200], "files": files,
+                            "supersedes": supersedes or None}),
+            )
+        return pid
+
+    def add_poc_result(
+        self,
+        poc_id: str,
+        *,
+        actor: str,
+        outcome: str,
+        observed: str,
+        evidence: list[str] | None = None,
+        environment: str = "",
+    ) -> str:
+        """Record what happened when a PoC was carried out. Append-only.
+
+        ``succeeded`` needs evidence (an attachment or successful tool work):
+        a PoC is never reported as working on someone's word alone (doc 07).
+        """
+        if actor != OPERATOR_ACTOR:
+            raise StoreError("only the operator can record a PoC result")
+        try:
+            result = PocOutcome(outcome)
+        except ValueError:
+            raise StoreError(f"outcome must be one of {', '.join(o.value for o in PocOutcome)}") from None
+        observed = self._poc_text("observed result", observed, required=True)
+        environment = self._poc_text("environment", environment, required=False)
+        evidence = list(dict.fromkeys(evidence or []))
+        if result is PocOutcome.SUCCEEDED and not evidence:
+            raise StoreError("a succeeded result needs evidence: attach a screenshot, capture or log, "
+                             "or cite tool work (a-... or i-...)")
+        problem = self.check_operator_evidence(evidence)
+        if problem:
+            raise StoreError(f"evidence: {problem}")
+        rid = new_id("r")
+        now = utc_now()
+        with self._tx() as c:
+            poc = self.poc(poc_id) if POC_ID_RE.match(poc_id or "") else None
+            if poc is None:
+                raise StoreError(f"no such PoC: {str(poc_id)[:100]}")
+            c.execute("INSERT INTO poc_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                      (rid, poc_id, poc["session_id"], actor, result.value, observed, environment,
+                       json.dumps(evidence), now))
+            self._append_event(
+                c,
+                Event(session_id=poc["session_id"], actor=actor, action="poc.result", result=result.value,
+                      correlation_id=rid,
+                      data={"poc": poc_id, "finding": poc["finding_id"], "evidence": evidence}),
+            )
+        return rid
+
+    def _poc_from_row(self, r: sqlite3.Row) -> dict[str, Any]:
+        out = dict(r)
+        out["files"] = json.loads(out.pop("files_json"))
+        later = self._conn.execute("SELECT id FROM pocs WHERE supersedes = ? ORDER BY created_at, rowid",
+                                   (out["id"],)).fetchone()
+        out["superseded_by"] = later["id"] if later else None
+        results = []
+        for row in self._conn.execute("SELECT * FROM poc_results WHERE poc_id = ? ORDER BY created_at, rowid",
+                                      (out["id"],)):
+            res = dict(row)
+            res["evidence"] = json.loads(res.pop("evidence_json"))
+            results.append(res)
+        out["results"] = results
+        # The latest result is the PoC's current outcome; no result means it has not been run.
+        out["outcome"] = results[-1]["outcome"] if results else "not_run"
+        return out
+
+    def poc(self, poc_id: str) -> dict[str, Any] | None:
+        if not POC_ID_RE.match(poc_id or ""):
+            return None
+        row = self._conn.execute("SELECT * FROM pocs WHERE id = ?", (poc_id,)).fetchone()
+        return self._poc_from_row(row) if row else None
+
+    def pocs(self, *, finding_id: str | None = None) -> list[dict[str, Any]]:
+        if finding_id:
+            rows = self._conn.execute("SELECT * FROM pocs WHERE finding_id = ? ORDER BY created_at, rowid",
+                                      (finding_id,))
+        else:
+            rows = self._conn.execute("SELECT * FROM pocs ORDER BY created_at, rowid")
+        return [self._poc_from_row(r) for r in rows]
+
+    def poc_evidence_problem(self, poc: dict[str, Any]) -> str | None:
+        """Re-check a stored PoC (for reports): do its files and result evidence still resolve?"""
+        problem = self.check_operator_evidence(poc["files"])
+        if problem:
+            return f"files: {problem}"
+        for res in poc["results"]:
+            problem = self.check_operator_evidence(res["evidence"])
+            if problem:
+                return f"result {res['id']}: {problem}"
         return None
 
     # -- coverage records --------------------------------------------------------
