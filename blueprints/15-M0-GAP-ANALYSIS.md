@@ -1,6 +1,6 @@
 # M0 — Repository audit and gap analysis
 
-Status: living document. Last updated 2026-12-13 against branch `feat/m5-parallel-workers` (v0.2.1; M1–M4 and M5 slice 1 merged to `master`).
+Status: living document. Last updated 2026-12-13 against branch `feat/m5-delegation-guidance` (v0.2.1; M1–M4 and M5 slices 1–2 merged to `master`).
 
 This is the M0 deliverable from `12-IMPLEMENTATION-ROADMAP.md`: what exists, what can be reused, what is missing, migration hazards, the proposed first change and the decisions needed from the maintainer. Update it as milestones land.
 
@@ -92,7 +92,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M2 — Provider and accounting | Merged (#11); gate met (see §8) |
 | M3 — Single supervised agent | Merged (#12); gate met (see §9) |
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
-| M5 — Dynamic flat delegation | Slice 1 (sequential workers, §12) merged (#16), gate met with the mock provider; slice 2 (bounded parallel workers, §14) on `feat/m5-parallel-workers`, gate met with the mock provider. Delegation has never run against a live model |
+| M5 — Dynamic flat delegation | Slice 1 (sequential workers, §12) merged (#16) and slice 2 (bounded parallel workers, §14) merged (#17), gate met with the mock provider on Linux, macOS and Windows CI. In the first live run (§15) GLM-4.6 did not delegate; stronger delegation guidance on `feat/m5-delegation-guidance`. Live delegation still unproven |
 | M6 — Findings and controlled validation | Not started |
 | M7 — Reporting and terminal UX | Not started |
 | M8 — External interfaces and evaluation | Not started |
@@ -311,7 +311,7 @@ No new dependencies. The step-by-step `session` commands are unchanged apart fro
 - Suggested prices are a dated snapshot and go stale; existing configs are never changed by an update.
 - `assess` uses only the default scope options (no devices, lab hosts or exclusions); use `session init` for those.
 
-## 14. M5 slice 2 — bounded parallel workers
+## 14. M5 slice 2 — bounded parallel workers (merged, #17)
 
 No new dependencies (stdlib `threading` and `concurrent.futures`). Parallelism is off unless the operator passes `--parallel N` (1–4, default 1) together with `--workers`; with the default, workers run one after another exactly as in slice 1.
 
@@ -327,7 +327,7 @@ No new dependencies (stdlib `threading` and `concurrent.futures`). Parallelism i
 | Report format 4: tool runs per worker. CLI: `session run --parallel`, `assess --parallel` | `droidreaver/assessment/report.py`, `session_cli.py`, `assess_cli.py` |
 | Tests (21), with a thread-safe routed mock provider and barriers that force workers to overlap | `tests/test_parallel_workers.py` |
 
-Gate (mock provider only, Linux): workers really overlap (barriers that only pass when they run at the same time) on separate connections from pool threads, and never more than the limit; **no overspend**: eight workers and the root reserving at once on nine connections never pass the work budget, no worker passes its allocation, the root never touches earmarked budget, and every reservation is closed exactly once; parallel agent workers stop as budget-exhausted within their allocations; **no duplicated spend**: three workers asking for the same slow tool at the same moment run it once; **no lost evidence**: after Ctrl+C, a pause or a stop during parallel work, observations recorded before the stop are kept, nothing recorded after it, no reservation or earmark is left outstanding and no worker stays active; **no recursive spawning**: parallel workers that call `delegate` are refused and logged, no grandchild rows. Two mutation checks confirmed the tests catch a missing per-call lock and a missing status watch. Full suite on Linux (Python 3.13): 1079 passed, 27 skipped, 72.1 % coverage. Windows: the first CI run failed one test (see the WAL note below); the fix is not yet confirmed on Windows.
+Gate (mock provider only, Linux): workers really overlap (barriers that only pass when they run at the same time) on separate connections from pool threads, and never more than the limit; **no overspend**: eight workers and the root reserving at once on nine connections never pass the work budget, no worker passes its allocation, the root never touches earmarked budget, and every reservation is closed exactly once; parallel agent workers stop as budget-exhausted within their allocations; **no duplicated spend**: three workers asking for the same slow tool at the same moment run it once; **no lost evidence**: after Ctrl+C, a pause or a stop during parallel work, observations recorded before the stop are kept, nothing recorded after it, no reservation or earmark is left outstanding and no worker stays active; **no recursive spawning**: parallel workers that call `delegate` are refused and logged, no grandchild rows. Two mutation checks confirmed the tests catch a missing per-call lock and a missing status watch. Full suite on Linux (Python 3.13): 1079 passed, 27 skipped, 72.1 % coverage. Windows: the first CI run failed one test (see the WAL note below); after the fix CI passed on Windows too (1079 passed, 27 skipped).
 
 ### Known limitations
 
@@ -339,4 +339,31 @@ Gate (mock provider only, Linux): workers really overlap (barriers that only pas
 - Allocations are carved in call order, so in one turn later workers still get a share of what earlier ones left (the floor stops them from getting too little to work).
 - Session databases now use SQLite WAL mode with a 30 s busy timeout (was the default rollback journal, 10 s). The first push failed on the Windows CI runner: in the nine-writer ledger test some `BEGIN IMMEDIATE` calls timed out, and the transaction helper then tried to roll back a transaction that never started, so the error read "cannot rollback - no transaction is active". The helper now only rolls back an open transaction, and in WAL mode readers no longer block writers (on Linux the longest wait for the write lock in that test fell from 0.73 s to 0.23 s). WAL needs the session folder on a local disk, not a network share, and adds `state.db-wal` / `state.db-shm` files next to `state.db` while it is open.
 - The parallel tests use thread barriers with a 10 s safety timeout; they pass in under 3 s on Linux.
+
+## 15. First live delegation check (2026-12-13) and follow-up
+
+Run by the operator on Windows at master `271ab99`: `droidreaver assess <apk> --package com.example.manager --depth extended --workers 2 --parallel 2 --budget-usd 0.50 -y` (session `s-20261213T163348-a8e6de`, Z.ai GLM-4.6).
+
+| | Result |
+|---|---|
+| Steps / end | 9, finished |
+| Workers | none created |
+| Coverage | 12 areas recorded (9 expected): covered or not_applicable, no gaps |
+| Observations / questions | 8 / 3, all by the root |
+| Tool runs / cost | 14 / $0.034 |
+
+Diagnosis: the flags reached the run. Replaying the same `assess` command with the mock provider records `max_workers: 2, max_parallel_workers: 2` in `agent.started`, offers `delegate` to the model and puts the worker and parallel lines in the briefing. The model chose not to delegate on a six-class app it could finish in nine steps. It does issue several tool calls in one turn (three observations recorded within milliseconds), so parallel delegation is possible once it delegates. Confirmed from the session on the operator's machine: `max_workers: 2, max_parallel_workers: 2`, `delegate` offered in 9 of 9 calls, called 0 times, no worker events.
+
+What it means for the gate: the M5 gate is stated on fixture data and is met with the mock provider. Live evidence that GLM-4.6 delegates, and what delegation costs, is still missing. The report could not show whether workers had been allowed.
+
+Follow-up (maintainer choice: stronger prompt plus report line; the root still decides, per doc 03):
+
+| Piece | Where |
+|---|---|
+| With workers enabled, the root's delegation rules say the operator expects workers to be used: triage first, then split the open expected areas into non-overlapping groups (e.g. configuration vs code-level) and delegate them in one turn so they run in parallel; skip only when a few tool calls remain, and say so in the finish summary. Without workers the system message is unchanged | `droidreaver/assessment/agent.py` |
+| The root briefing lists the expected areas not yet recorded as candidates for workers | `agent.py` |
+| Report format 5: the agent-runs table shows workers used / allowed (and the parallel limit) or "off"; a limitation says when delegation was enabled but not used | `droidreaver/assessment/report.py` |
+| Tests (4) | `tests/test_parallel_workers.py` |
+
+Not tested live: whether the stronger guidance makes GLM-4.6 delegate. A small app may still not justify it; a larger APK is the better live check.
 
