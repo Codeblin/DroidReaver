@@ -18,6 +18,11 @@ Design notes (blueprint 06):
   revision is the current state, and every revision cites resolvable evidence.
 - PoC records (M6 slice 2b) are kept apart from their results; a success needs
   evidence. Both are the operator's and never reach the agent.
+- Approvals (M6 slice 3, D12): a request to run a consequential action is an
+  immutable record bound to the exact tool, version, parameter hash, device and
+  risk. Operator decisions are appended; a consumption row (one per request,
+  enforced by the primary key) is written before the action runs, so an
+  approval is used at most once and a crash never replays it.
 """
 
 from __future__ import annotations
@@ -29,16 +34,20 @@ import re
 import shutil
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 from droidreaver.assessment.depth import AREAS, EVIDENCE_REQUIRED, CoverageStatus
 from droidreaver.assessment.models import (
+    APPROVAL_TTL_MINUTES,
     ATTACHMENT_KIND,
+    TERMINAL_STATUSES,
     FINDING_TRANSITIONS,
     OPERATOR_ACTOR,
     STATUS_TRANSITIONS,
     WORKER_ACTIVE,
+    ApprovalStatus,
     ArtifactRef,
     Confidence,
     Depth,
@@ -64,7 +73,7 @@ SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
 ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
 DB_NAME = "state.db"
 ARTIFACTS_DIR = "artifacts"
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 OBSERVATION_ID_RE = re.compile(r"^o-\d{8}T\d{6}-[0-9a-f]{6}$")
 FINDING_ID_RE = re.compile(r"^f-\d{8}T\d{6}-[0-9a-f]{6}$")
 QUESTION_ID_RE = re.compile(r"^q-\d{8}T\d{6}-[0-9a-f]{6}$")
@@ -72,6 +81,9 @@ MAX_FINDING_OBSERVATIONS = 20
 INVOCATION_ID_RE = re.compile(r"^i-\d{8}T\d{6}-[0-9a-f]{6}$")
 POC_ID_RE = re.compile(r"^p-\d{8}T\d{6}-[0-9a-f]{6}$")
 POC_RESULT_ID_RE = re.compile(r"^r-\d{8}T\d{6}-[0-9a-f]{6}$")
+APPROVAL_ID_RE = re.compile(r"^ap-\d{8}T\d{6}-[0-9a-f]{6}$")
+MAX_APPROVAL_REASON = 1000
+MAX_APPROVAL_PREVIEW = 2000
 MAX_ATTACHMENT_BYTES = 256 * 1024 * 1024
 MAX_POC_TEXT = 4000
 MAX_POC_TITLE = 200
@@ -305,6 +317,49 @@ CREATE TRIGGER IF NOT EXISTS poc_results_no_update BEFORE UPDATE ON poc_results
 BEGIN SELECT RAISE(ABORT, 'PoC results are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS poc_results_no_delete BEFORE DELETE ON poc_results
 BEGIN SELECT RAISE(ABORT, 'PoC results are append-only'); END;
+CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    tool TEXT NOT NULL,
+    tool_version TEXT NOT NULL,
+    risk TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    params_hash TEXT NOT NULL,
+    device TEXT,
+    preview TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    request_invocation TEXT NOT NULL,
+    requested_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS approvals_no_update BEFORE UPDATE ON approvals
+BEGIN SELECT RAISE(ABORT, 'approval requests are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS approvals_no_delete BEFORE DELETE ON approvals
+BEGIN SELECT RAISE(ABORT, 'approval requests are immutable'); END;
+CREATE TABLE IF NOT EXISTS approval_decisions (
+    approval_id TEXT NOT NULL REFERENCES approvals(id),
+    seq INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    expires_at TEXT,
+    PRIMARY KEY (approval_id, seq)
+);
+CREATE TRIGGER IF NOT EXISTS approval_decisions_no_update BEFORE UPDATE ON approval_decisions
+BEGIN SELECT RAISE(ABORT, 'approval decisions are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS approval_decisions_no_delete BEFORE DELETE ON approval_decisions
+BEGIN SELECT RAISE(ABORT, 'approval decisions are append-only'); END;
+CREATE TABLE IF NOT EXISTS approval_consumptions (
+    approval_id TEXT PRIMARY KEY REFERENCES approvals(id),
+    session_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    invocation_id TEXT NOT NULL,
+    consumed_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS approval_consumptions_no_update BEFORE UPDATE ON approval_consumptions
+BEGIN SELECT RAISE(ABORT, 'an approval is consumed once'); END;
+CREATE TRIGGER IF NOT EXISTS approval_consumptions_no_delete BEFORE DELETE ON approval_consumptions
+BEGIN SELECT RAISE(ABORT, 'an approval is consumed once'); END;
 """
 
 
@@ -341,6 +396,15 @@ def _suggestion(severity: str | None, rationale: str | None) -> dict[str, Any] |
     if len(text) > MAX_REVIEW_TEXT:
         raise StoreError(f"the suggested severity rationale is limited to {MAX_REVIEW_TEXT} characters")
     return {"suggested_severity": value, "suggested_severity_rationale": text}
+
+
+def _clock() -> datetime:
+    """Current UTC time for approval expiry (tests replace it)."""
+    return datetime.now(timezone.utc)
+
+
+def _iso(dt: datetime) -> str:
+    return dt.isoformat(timespec="milliseconds")
 
 
 class StoreError(RuntimeError):
@@ -1452,6 +1516,190 @@ class SessionState:
             if problem:
                 return f"result {res['id']}: {problem}"
         return None
+
+    # -- approvals (M6 slice 3, decision D12) --------------------------------------
+
+    def _approval_status(self, c: sqlite3.Connection, approval_id: str, now: datetime) -> tuple[ApprovalStatus, dict[str, Any] | None]:
+        """Derived status of a request and its latest decision (if any)."""
+        if c.execute("SELECT 1 FROM approval_consumptions WHERE approval_id = ?", (approval_id,)).fetchone():
+            latest = c.execute("SELECT * FROM approval_decisions WHERE approval_id = ? ORDER BY seq DESC LIMIT 1",
+                               (approval_id,)).fetchone()
+            return ApprovalStatus.CONSUMED, dict(latest) if latest else None
+        latest = c.execute("SELECT * FROM approval_decisions WHERE approval_id = ? ORDER BY seq DESC LIMIT 1",
+                           (approval_id,)).fetchone()
+        if latest is None:
+            return ApprovalStatus.PENDING, None
+        if latest["decision"] == ApprovalStatus.DENIED.value:
+            return ApprovalStatus.DENIED, dict(latest)
+        if now >= datetime.fromisoformat(latest["expires_at"]):
+            return ApprovalStatus.EXPIRED, dict(latest)
+        return ApprovalStatus.APPROVED, dict(latest)
+
+    def request_approval(
+        self,
+        *,
+        session_id: str,
+        tool: str,
+        tool_version: str,
+        risk: str,
+        params: dict[str, Any],
+        params_hash: str,
+        device: str | None,
+        preview: str,
+        actor: str,
+        invocation_id: str,
+    ) -> dict[str, Any]:
+        """Queue a consequential call for the operator, or return the request it repeats.
+
+        An identical request (same tool, version, parameter hash and device) that is
+        still pending or approved is returned instead of a new one. When the latest
+        identical request was denied, that one is returned: the gateway refuses the
+        call with the operator's reason rather than asking again. Expired and consumed
+        requests do not block a new one, because an approval is single use.
+        """
+        now = _clock()
+        with self._tx() as c:
+            rows = c.execute(
+                "SELECT id FROM approvals WHERE tool = ? AND tool_version = ? AND params_hash = ?"
+                " AND coalesce(device, '') = ? ORDER BY requested_at DESC, rowid DESC",
+                (tool, tool_version, params_hash, device or ""),
+            ).fetchall()
+            for r in rows:
+                status, _ = self._approval_status(c, r["id"], now)
+                if status in (ApprovalStatus.PENDING, ApprovalStatus.APPROVED):
+                    return {"id": r["id"], "status": status.value, "created": False}
+            if rows:
+                status, latest = self._approval_status(c, rows[0]["id"], now)
+                if status is ApprovalStatus.DENIED:
+                    return {"id": rows[0]["id"], "status": status.value, "created": False,
+                            "reason": (latest or {}).get("reason", "")}
+            approval_id = new_id("ap")
+            c.execute(
+                "INSERT INTO approvals(id, session_id, tool, tool_version, risk, params_json, params_hash, device,"
+                " preview, requested_by, request_invocation, requested_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (approval_id, session_id, tool, tool_version, risk, json.dumps(params, sort_keys=True, default=str),
+                 params_hash, device, preview[:MAX_APPROVAL_PREVIEW], actor, invocation_id, _iso(now)),
+            )
+            self._append_event(c, Event(
+                session_id=session_id, actor=actor, action="approval.requested", result="pending",
+                correlation_id=approval_id,
+                data={"tool": tool, "tool_version": tool_version, "risk": risk, "params_hash": params_hash,
+                      "device": device, "invocation": invocation_id},
+            ))
+        return {"id": approval_id, "status": ApprovalStatus.PENDING.value, "created": True}
+
+    def decide_approval(self, approval_id: str, *, actor: str, approve: bool, reason: str = "") -> dict[str, Any]:
+        """The operator approves or denies a request. Denying an approved, unused request revokes it.
+
+        Only actor ``operator`` may decide: the agent can never approve its own request.
+        An approval is valid for ``APPROVAL_TTL_MINUTES`` from now.
+        """
+        if actor != OPERATOR_ACTOR:
+            raise StoreError("only the operator can approve or deny an action")
+        reason = (reason or "").strip()
+        if len(reason) > MAX_APPROVAL_REASON:
+            raise StoreError(f"the reason is limited to {MAX_APPROVAL_REASON} characters")
+        if not approve and not reason:
+            raise StoreError("a denial needs a reason (it is shown to the agent)")
+        if not APPROVAL_ID_RE.match(approval_id or ""):
+            raise StoreError(f"{approval_id!r} is not an approval ID (ap-...)")
+        now = _clock()
+        with self._tx() as c:
+            row = c.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+            if row is None:
+                raise StoreError(f"no approval request {approval_id} in this session")
+            session_status = SessionStatus(c.execute("SELECT status FROM sessions").fetchone()["status"])
+            status, _ = self._approval_status(c, approval_id, now)
+            if approve:
+                if session_status in TERMINAL_STATUSES:
+                    raise StoreError(f"the session is {session_status.value}; nothing will run")
+                if status is not ApprovalStatus.PENDING:
+                    raise StoreError(f"{approval_id} is {status.value}; only a pending request can be approved")
+            elif status not in (ApprovalStatus.PENDING, ApprovalStatus.APPROVED):
+                raise StoreError(f"{approval_id} is {status.value}; only a pending or approved request can be denied")
+            seq = c.execute("SELECT count(*) FROM approval_decisions WHERE approval_id = ?",
+                            (approval_id,)).fetchone()[0] + 1
+            decision = ApprovalStatus.APPROVED if approve else ApprovalStatus.DENIED
+            expires = _iso(now + timedelta(minutes=APPROVAL_TTL_MINUTES)) if approve else None
+            c.execute(
+                "INSERT INTO approval_decisions(approval_id, seq, decision, actor, reason, decided_at, expires_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (approval_id, seq, decision.value, actor, reason, _iso(now), expires),
+            )
+            self._append_event(c, Event(
+                session_id=row["session_id"], actor=actor, action=f"approval.{decision.value}",
+                result=decision.value, correlation_id=approval_id,
+                data={"tool": row["tool"], "params_hash": row["params_hash"], "device": row["device"],
+                      "reason": reason, "expires_at": expires,
+                      "revoked": not approve and status is ApprovalStatus.APPROVED},
+            ))
+        return self.approval(approval_id) or {}
+
+    def consume_approval(self, approval_id: str, *, actor: str, invocation_id: str) -> dict[str, Any]:
+        """Mark an approved request as used, before it runs. Raises unless it is approved and unexpired."""
+        now = _clock()
+        with self._tx() as c:
+            row = c.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+            if row is None:
+                raise StoreError(f"no approval request {approval_id} in this session")
+            status, _ = self._approval_status(c, approval_id, now)
+            if status is not ApprovalStatus.APPROVED:
+                raise StoreError(f"{approval_id} is {status.value}; it cannot run")
+            c.execute(
+                "INSERT INTO approval_consumptions(approval_id, session_id, actor, invocation_id, consumed_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (approval_id, row["session_id"], actor, invocation_id, _iso(now)),
+            )
+            self._append_event(c, Event(
+                session_id=row["session_id"], actor=actor, action="approval.consumed", result="consumed",
+                correlation_id=approval_id, data={"tool": row["tool"], "invocation": invocation_id},
+            ))
+        return self.approval(approval_id) or {}
+
+    def _approval_from_row(self, r: sqlite3.Row, now: datetime) -> dict[str, Any]:
+        status, latest = self._approval_status(self._conn, r["id"], now)
+        decisions = [dict(d) for d in self._conn.execute(
+            "SELECT decision, actor, reason, decided_at, expires_at FROM approval_decisions"
+            " WHERE approval_id = ? ORDER BY seq", (r["id"],))]
+        used = self._conn.execute("SELECT actor, invocation_id, consumed_at FROM approval_consumptions"
+                                  " WHERE approval_id = ?", (r["id"],)).fetchone()
+        result = self.invocation(used["invocation_id"]) if used else None
+        approved = [d for d in decisions if d["decision"] == ApprovalStatus.APPROVED.value]
+        return {
+            "id": r["id"],
+            "session_id": r["session_id"],
+            "tool": r["tool"],
+            "tool_version": r["tool_version"],
+            "risk": r["risk"],
+            "params": json.loads(r["params_json"]),
+            "params_hash": r["params_hash"],
+            "device": r["device"],
+            "preview": r["preview"],
+            "requested_by": r["requested_by"],
+            "request_invocation": r["request_invocation"],
+            "requested_at": r["requested_at"],
+            "status": status.value,
+            "decisions": decisions,
+            "revoked": status is ApprovalStatus.DENIED and bool(approved),
+            "reason": (latest or {}).get("reason", ""),
+            "expires_at": approved[-1]["expires_at"] if approved else None,
+            "consumed": dict(used) if used else None,
+            "result": {k: result.get(k) for k in ("invocation_id", "status", "summary", "error_category",
+                                                  "artifacts")} if result else None,
+        }
+
+    def approval(self, approval_id: str) -> dict[str, Any] | None:
+        if not APPROVAL_ID_RE.match(approval_id or ""):
+            return None
+        row = self._conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        return self._approval_from_row(row, _clock()) if row else None
+
+    def approvals(self, *, status: str | None = None) -> list[dict[str, Any]]:
+        """Every request in the order it was made; ``status`` filters on the derived status."""
+        now = _clock()
+        rows = self._conn.execute("SELECT * FROM approvals ORDER BY requested_at, rowid").fetchall()
+        out = [self._approval_from_row(r, now) for r in rows]
+        return [a for a in out if a["status"] == status] if status else out
 
     # -- coverage records --------------------------------------------------------
 
