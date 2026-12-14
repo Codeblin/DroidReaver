@@ -15,12 +15,21 @@ from droidreaver.assessment.depth import AREAS, profile_for
 from droidreaver.assessment.models import SessionStatus, ToolStatus, utc_now
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "5"
+REPORT_FORMAT_VERSION = "6"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
-    "No findings are confirmed. Observations are unverified facts about the package and need human review; "
-    "none has been validated as exploitable.",
+    "Observations are unverified facts about the package and need human review; none has been validated "
+    "as exploitable.",
+)
+
+# Order of the finding sections in the report (decision D14).
+FINDING_SECTIONS = (
+    ("confirmed", "Confirmed by the agent (not yet reviewed)"),
+    ("hypothesis", "Hypotheses (unverified)"),
+    ("inconclusive", "Inconclusive (could not be validated)"),
+    ("rejected", "Rejected"),
+    ("duplicate", "Duplicates"),
 )
 
 
@@ -34,6 +43,24 @@ def _resolve_evidence(state: SessionState, ref: str) -> dict[str, Any]:
         return {"id": ref, "type": "artifact", "kind": art.kind, "sha256": art.sha256, "path": art.path,
                 "origin": art.origin, "intact": state.verify_artifact(art)}
     return {"id": ref, "type": "unresolved"}
+
+
+def _findings(state: SessionState) -> list[dict[str, Any]]:
+    out = []
+    for f in state.findings():
+        history = state.finding_history(f["id"])
+        out.append({
+            **f,
+            "supporting": [_resolve_evidence(state, r) for r in f["supporting"]],
+            "refuting": [_resolve_evidence(state, r) for r in f["refuting"]],
+            "evidence_problem": state.finding_evidence_problem(f),
+            "reviewed": False,  # operator review arrives in M6 slice 2
+            "history": [{k: h[k] for k in ("rev", "actor", "state", "confidence", "reason", "created_at")}
+                        for h in history],
+        })
+    for f in out:
+        f["evidence_valid"] = f["evidence_problem"] is None
+    return out
 
 
 def _runs(state: SessionState) -> list[dict[str, Any]]:
@@ -138,6 +165,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         coverage = _coverage(state, s.depth)
         skills_used = _skills_used(state)
         workers = _workers(state, observations, usage)
+        findings = _findings(state)
 
     by_status: dict[str, int] = {}
     tools_used: dict[str, str] = {}
@@ -188,6 +216,19 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
     if unfinished:
         limitations.append(f"{len(unfinished)} worker task(s) did not complete: {', '.join(unfinished)}.")
 
+    by_state: dict[str, int] = {}
+    for f in findings:
+        by_state[f["state"]] = by_state.get(f["state"], 0) + 1
+    if findings:
+        limitations.append(f"No finding has been reviewed by a human yet ({len(findings)} recorded). Agent-confirmed "
+                           "findings rest on the cited evidence only and need operator review before delivery.")
+    else:
+        limitations.append("No findings were recorded.")
+    bad_findings = [f["id"] for f in findings if not f["evidence_valid"]]
+    if bad_findings:
+        limitations.append(f"{len(bad_findings)} finding(s) cite evidence that no longer resolves: "
+                           f"{', '.join(bad_findings)}.")
+
     open_q = [q for q in questions if q["status"] == "open"]
     return {
         "format_version": REPORT_FORMAT_VERSION,
@@ -203,7 +244,10 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         "target": {"apk": apk, "manifest": _manifest_facts(invocations)},
         "counts": {
             "observations": len(obs_out),
-            "confirmed_findings": 0,
+            "confirmed_findings": by_state.get("confirmed", 0),
+            "findings": len(findings),
+            "findings_by_state": dict(sorted(by_state.items())),
+            "reviewed_findings": 0,
             "open_questions": len(open_q),
             "resolved_questions": len(questions) - len(open_q),
             "tool_invocations": len(invocations),
@@ -219,7 +263,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         "runs": runs,
         "workers": workers,
         "observations": obs_out,
-        "findings": [],
+        "findings": findings,
         "questions": questions,
         "usage": usage,
         "limitations": limitations,
@@ -255,10 +299,10 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     w("## Summary")
     w("")
-    w(f"| Confirmed findings | Observations | Open questions | Tool runs | Agent runs |")
-    w("|---|---|---|---|---|")
-    w(f"| {c['confirmed_findings']} | {c['observations']} | {c['open_questions']} | "
-      f"{c['tool_invocations']} | {c['agent_runs']} |")
+    w("| Confirmed findings (unreviewed) | Other findings | Observations | Open questions | Tool runs | Agent runs |")
+    w("|---|---|---|---|---|---|")
+    w(f"| {c['confirmed_findings']} | {c['findings'] - c['confirmed_findings']} | {c['observations']} | "
+      f"{c['open_questions']} | {c['tool_invocations']} | {c['agent_runs']} |")
     w("")
     if report["runs"] and report["runs"][-1].get("summary"):
         w("Agent summary *(model-written, unverified)*:")
@@ -347,8 +391,51 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     w("## Findings")
     w("")
-    w("None confirmed. Finding validation is not available in this version; see the observations below.")
-    w("")
+    if not report["findings"]:
+        w("None recorded.")
+        w("")
+    else:
+        w("Every finding below is unreviewed: the agent's state is a proposal until a tester reviews it. "
+          "Severity is not assessed in this version.")
+        w("")
+    n = 0
+    for state, heading in FINDING_SECTIONS:
+        group = [f for f in report["findings"] if f["state"] == state]
+        if not group:
+            continue
+        w(f"### {heading}")
+        w("")
+        for f in group:
+            n += 1
+            w(f"#### F{n}. {_md_escape(f['title'])}")
+            w("")
+            dup = f" of `{f['duplicate_of']}`" if f["duplicate_of"] else ""
+            w(f"`{f['id']}` · {f['state']}{dup} · confidence {f['confidence']} · component: "
+              f"{_md_escape(f['component']) or '-'} · proposed by {f['proposed_by']} · revision {f['rev']} by "
+              f"{f['actor']}")
+            w("")
+            w("*Model-written claim:*")
+            w("")
+            for line in str(f["claim"]).splitlines():
+                w(f"> {line}")
+            w("")
+            if f["validation"]:
+                w(f"How to validate *(model-written)*: {_md_escape(f['validation'])}")
+                w("")
+            w(f"Observations: {', '.join(f'`{o}`' for o in f['observations'])}")
+            for label, refs in (("Supporting evidence", f["supporting"]), ("Refuting evidence", f["refuting"])):
+                if refs:
+                    w(f"{label}: " + ", ".join(
+                        f"`{e['id']}`" + (f" ({e['tool']})" if e["type"] == "invocation" else
+                                          f" ({e['kind']}{'' if e['intact'] else ', MODIFIED OR MISSING'})"
+                                          if e["type"] == "artifact" else " (does not resolve)")
+                        for e in refs))
+            if not f["evidence_valid"]:
+                w(f"- **Evidence problem:** {f['evidence_problem']}")
+            last = f["history"][-1]
+            if len(f["history"]) > 1:
+                w(f"Last change *(model-written reason)*: {_md_escape(last['reason'])}")
+            w("")
 
     w("## Observations (unverified)")
     w("")
@@ -387,6 +474,15 @@ def render_markdown(report: dict[str, Any]) -> str:
     for q in open_q:
         w(f"- `{q['id']}` {_md_escape(q['text'])}")
     w("")
+    done_q = [q for q in report["questions"] if q["status"] == "resolved"]
+    if done_q:
+        w("Resolved questions:")
+        w("")
+        for q in done_q:
+            ev = q.get("resolution_evidence") or []
+            w(f"- `{q['id']}` {_md_escape(q['text'])} — resolved by {q.get('resolved_by') or '?'}: "
+              f"{_md_escape(q['resolution'])}" + (f" (evidence {', '.join(f'`{e}`' for e in ev)})" if ev else ""))
+        w("")
 
     u = report["usage"]
     lim = u["limits"]

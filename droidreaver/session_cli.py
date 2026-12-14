@@ -32,6 +32,7 @@ from droidreaver.assessment.gateway import ToolGateway, get_spec, list_specs
 from droidreaver.assessment.models import (
     DEFAULT_DEPTH,
     Depth,
+    FindingState,
     NetworkPolicy,
     Scope,
     ScopeError,
@@ -278,6 +279,15 @@ def session_show(session_id: str | None, n_events: int) -> None:
                           w["status"] + (f" ({w['stop_reason']})" if w["stop_reason"] and w["status"] != "completed" else ""),
                           f"{w['steps']}/{w['max_steps']}",
                           escape("; ".join(w["result"].get("follow_ups", []))[:200]) or "-")
+            console.print(t)
+
+        findings = state.findings()
+        if findings:
+            t = Table(title="Findings (unreviewed)", header_style="bold cyan")
+            for col in ("ID", "State", "Confidence", "Title", "Observations"):
+                t.add_column(col, overflow="fold")
+            for f in findings:
+                t.add_row(f["id"], f["state"], f["confidence"], escape(f["title"]), ", ".join(f["observations"]))
             console.print(t)
 
         open_q = state.questions(status="open")
@@ -664,6 +674,8 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
     if result.detail:
         console.print(f"[dim]{result.detail}[/]")
     console.print(f"Observations recorded by the agent: {len(result.observations)}; questions: {len(result.questions)}"
+                  + (f"; findings proposed or revised: {len(result.findings)} (see session findings)"
+                     if result.findings else "")
                   + (f"; workers: {len(result.workers)} (see session show)" if result.workers else "") + ".")
     if result.status.value == "paused":
         console.print(f"Resume with [cyan]droidreaver session run {session_id}[/] or end it with "
@@ -737,6 +749,83 @@ def session_stop(session_id: str | None, reason: str, assume_yes: bool) -> None:
             console.print(f"[red]{escape(str(e))}[/]")
             sys.exit(1)
         console.print(f"Session {session_id} is now [bold]{state.session().status.value}[/].")
+
+
+@session_group.command("findings")
+@click.argument("session_id", required=False)
+@click.option("--state", "state_filter", type=click.Choice([s.value for s in FindingState]), default=None,
+              help="Only findings in this state")
+@click.option("--history", "history_id", default=None, metavar="FINDING_ID",
+              help="Show every revision of one finding (f-...)")
+@click.option("--json", "as_json", is_flag=True, help="Print the findings as JSON")
+def session_findings(session_id: str | None, state_filter: str | None, history_id: str | None,
+                     as_json: bool) -> None:
+    """List a session's findings and their current state, or one finding's history.
+
+    Findings are proposed and revised by the agent and stay unreviewed until
+    operator review (coming in a later version).
+    """
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        if history_id:
+            history = state.finding_history(history_id)
+            if not history:
+                console.print(f"[red]No finding {escape(history_id)} in session {session_id}.[/]")
+                sys.exit(1)
+            if as_json:
+                click.echo(json.dumps(history, indent=2, sort_keys=True))
+                return
+            t = Table(title=f"History of {history_id}", header_style="bold cyan")
+            for col in ("Rev", "Time", "Actor", "State", "Confidence", "Reason", "Supporting", "Refuting"):
+                t.add_column(col, overflow="fold")
+            for h in history:
+                t.add_row(str(h["rev"]), h["created_at"], h["actor"],
+                          h["state"] + (f" of {h['duplicate_of']}" if h["duplicate_of"] else ""),
+                          h["confidence"], escape(h["reason"]), ", ".join(h["supporting"]) or "-",
+                          ", ".join(h["refuting"]) or "-")
+            console.print(t)
+            last = history[-1]
+            console.print(f"[bold]{escape(last['title'])}[/]")
+            console.print(f"[dim]Claim (model-written):[/] {escape(last['claim'])}")
+            if last["validation"]:
+                console.print(f"[dim]How to validate (model-written):[/] {escape(last['validation'])}")
+            console.print(f"Observations: {', '.join(last['observations'])}")
+            return
+        findings = state.findings(state=state_filter)
+        if as_json:
+            click.echo(json.dumps(findings, indent=2, sort_keys=True))
+            return
+        if not findings:
+            console.print("No findings" + (f" in state {state_filter}" if state_filter else "") + ".")
+            return
+        t = Table(title="Findings (unreviewed)", header_style="bold cyan")
+        for col in ("ID", "State", "Confidence", "Title", "Component", "Rev", "Evidence"):
+            t.add_column(col, overflow="fold")
+        for f in findings:
+            problem = state.finding_evidence_problem(f)
+            t.add_row(f["id"], f["state"] + (f" of {f['duplicate_of']}" if f["duplicate_of"] else ""),
+                      f["confidence"], escape(f["title"]), escape(f["component"]) or "-", str(f["rev"]),
+                      "[green]resolves[/]" if problem is None else f"[red]{escape(problem)}[/]")
+        console.print(t)
+        console.print(f"[dim]History of one finding: droidreaver session findings {session_id} --history f-...[/]")
+
+
+@session_group.command("resolve")
+@click.argument("question_id")
+@click.option("--resolution", "-r", required=True, help="The answer to the question")
+@click.option("--session", "session_id", default=None, help="Session ID (default: the latest session)")
+def session_resolve(question_id: str, resolution: str, session_id: str | None) -> None:
+    """Answer an open question (q-...). The agent sees the answer on its next run."""
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        try:
+            state.resolve_question(question_id, actor="operator", resolution=resolution)
+        except StoreError as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(1)
+    console.print(f"[green]Question {question_id} resolved.[/]")
 
 
 @session_group.command("report")

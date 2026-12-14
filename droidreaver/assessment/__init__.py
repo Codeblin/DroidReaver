@@ -10,9 +10,11 @@ Manual DroidReaver workflows do not depend on anything in here.
 
 from droidreaver.assessment.models import (
     ArtifactRef,
+    Confidence,
     Depth,
     ErrorCategory,
     Event,
+    FindingState,
     NetworkPolicy,
     Risk,
     Scope,
@@ -25,9 +27,11 @@ from droidreaver.assessment.models import (
 
 __all__ = [
     "ArtifactRef",
+    "Confidence",
     "Depth",
     "ErrorCategory",
     "Event",
+    "FindingState",
     "NetworkPolicy",
     "Risk",
     "Scope",

@@ -3,7 +3,8 @@
 Layout (under the workspace's sessions root)::
 
     <session-id>/
-        state.db          sessions, events, artifacts, tool invocations
+        state.db          sessions, events, artifacts, tool invocations, observations,
+                          findings and their revisions, questions, coverage, workers
         artifacts/        original inputs and tool outputs, addressed by artifact ID
 
 Design notes (blueprint 06):
@@ -11,6 +12,8 @@ Design notes (blueprint 06):
 - Events are append-only; the database refuses UPDATE/DELETE on them.
 - Status changes are compare-and-set so concurrent writers cannot skip states.
 - Artifacts are verified by SHA-256 before use; raw evidence is never rewritten.
+- Findings (M6) are an immutable header plus append-only revisions; the latest
+  revision is the current state, and every revision cites resolvable evidence.
 """
 
 from __future__ import annotations
@@ -27,11 +30,14 @@ from typing import Any, Iterator
 
 from droidreaver.assessment.depth import AREAS, EVIDENCE_REQUIRED, CoverageStatus
 from droidreaver.assessment.models import (
+    FINDING_TRANSITIONS,
     STATUS_TRANSITIONS,
     WORKER_ACTIVE,
     ArtifactRef,
+    Confidence,
     Depth,
     Event,
+    FindingState,
     Scope,
     ScopeError,
     Session,
@@ -48,8 +54,11 @@ SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
 ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
 DB_NAME = "state.db"
 ARTIFACTS_DIR = "artifacts"
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 OBSERVATION_ID_RE = re.compile(r"^o-\d{8}T\d{6}-[0-9a-f]{6}$")
+FINDING_ID_RE = re.compile(r"^f-\d{8}T\d{6}-[0-9a-f]{6}$")
+QUESTION_ID_RE = re.compile(r"^q-\d{8}T\d{6}-[0-9a-f]{6}$")
+MAX_FINDING_OBSERVATIONS = 20
 INVOCATION_ID_RE = re.compile(r"^i-\d{8}T\d{6}-[0-9a-f]{6}$")
 MAX_EVIDENCE_REFS = 20
 # How long a connection waits for another writer before "database is locked".
@@ -195,6 +204,38 @@ CREATE TABLE IF NOT EXISTS workers (
 );
 CREATE TRIGGER IF NOT EXISTS workers_no_delete BEFORE DELETE ON workers
 BEGIN SELECT RAISE(ABORT, 'worker records are kept'); END;
+CREATE TABLE IF NOT EXISTS findings (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS findings_no_update BEFORE UPDATE ON findings
+BEGIN SELECT RAISE(ABORT, 'findings are immutable; add a revision'); END;
+CREATE TRIGGER IF NOT EXISTS findings_no_delete BEFORE DELETE ON findings
+BEGIN SELECT RAISE(ABORT, 'findings are immutable; add a revision'); END;
+CREATE TABLE IF NOT EXISTS finding_revisions (
+    finding_id TEXT NOT NULL REFERENCES findings(id),
+    rev INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    state TEXT NOT NULL,
+    title TEXT NOT NULL,
+    claim TEXT NOT NULL,
+    component TEXT NOT NULL,
+    confidence TEXT NOT NULL,
+    validation TEXT NOT NULL,
+    observations_json TEXT NOT NULL,
+    supporting_json TEXT NOT NULL,
+    refuting_json TEXT NOT NULL,
+    duplicate_of TEXT,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (finding_id, rev)
+);
+CREATE TRIGGER IF NOT EXISTS finding_revisions_no_update BEFORE UPDATE ON finding_revisions
+BEGIN SELECT RAISE(ABORT, 'finding revisions are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS finding_revisions_no_delete BEFORE DELETE ON finding_revisions
+BEGIN SELECT RAISE(ABORT, 'finding revisions are append-only'); END;
 """
 
 
@@ -249,6 +290,12 @@ class SessionState:
             columns = {r["name"] for r in c.execute("PRAGMA table_info(tool_invocations)")}
             if "actor" not in columns:
                 c.execute("ALTER TABLE tool_invocations ADD COLUMN actor TEXT NOT NULL DEFAULT 'system'")
+            # v7: questions record who resolved them and the evidence the resolution cites.
+            columns = {r["name"] for r in c.execute("PRAGMA table_info(questions)")}
+            if "resolved_by" not in columns:
+                c.execute("ALTER TABLE questions ADD COLUMN resolved_by TEXT")
+            if "resolution_evidence_json" not in columns:
+                c.execute("ALTER TABLE questions ADD COLUMN resolution_evidence_json TEXT NOT NULL DEFAULT '[]'")
             c.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', ?)",
                 (str(SCHEMA_VERSION),),
@@ -636,7 +683,7 @@ class SessionState:
         qid = new_id("q")
         with self._tx() as c:
             c.execute(
-                "INSERT INTO questions VALUES (?, ?, ?, ?, 'open', ?, NULL, NULL)",
+                "INSERT INTO questions(id, session_id, actor, text, status, created_at) VALUES (?, ?, ?, ?, 'open', ?)",
                 (qid, session_id, actor, text, utc_now()),
             )
             self._append_event(
@@ -646,7 +693,19 @@ class SessionState:
             )
         return qid
 
-    def resolve_question(self, question_id: str, *, actor: str, resolution: str) -> None:
+    def resolve_question(
+        self, question_id: str, *, actor: str, resolution: str, evidence: list[str] | None = None
+    ) -> None:
+        """Close an open question. Evidence is optional, but every reference given must resolve."""
+        if not QUESTION_ID_RE.match(question_id or ""):
+            raise StoreError(f"no such question: {str(question_id)[:100]}")
+        if not resolution.strip():
+            raise StoreError("a resolution is required")
+        evidence = list(evidence or [])
+        if evidence:
+            problem = self.check_evidence(evidence)
+            if problem:
+                raise StoreError(problem)
         with self._tx() as c:
             row = c.execute("SELECT session_id, status FROM questions WHERE id = ?", (question_id,)).fetchone()
             if row is None:
@@ -654,13 +713,15 @@ class SessionState:
             if row["status"] != "open":
                 raise StoreError(f"question {question_id} is already {row['status']}")
             c.execute(
-                "UPDATE questions SET status = 'resolved', resolved_at = ?, resolution = ? WHERE id = ?",
-                (utc_now(), resolution, question_id),
+                "UPDATE questions SET status = 'resolved', resolved_at = ?, resolution = ?, resolved_by = ?,"
+                " resolution_evidence_json = ? WHERE id = ? AND status = 'open'",
+                (utc_now(), resolution, actor, json.dumps(evidence), question_id),
             )
             self._append_event(
                 c,
                 Event(session_id=row["session_id"], actor=actor, action="question.resolved",
-                      result="resolved", correlation_id=question_id, data={"resolution": resolution[:200]}),
+                      result="resolved", correlation_id=question_id,
+                      data={"resolution": resolution[:200], "evidence": evidence}),
             )
 
     def questions(self, *, status: str | None = None) -> list[dict[str, Any]]:
@@ -670,7 +731,242 @@ class SessionState:
             )
         else:
             rows = self._conn.execute("SELECT * FROM questions ORDER BY created_at, rowid")
-        return [dict(r) for r in rows]
+        out = []
+        for r in rows:
+            q = dict(r)
+            q["resolution_evidence"] = json.loads(q.pop("resolution_evidence_json") or "[]")
+            out.append(q)
+        return out
+
+    # -- findings (M6, decision D14) -----------------------------------------------
+    # A finding is an immutable header plus append-only revisions. Each revision is
+    # a full snapshot, so the latest one is the current state and history is never
+    # rewritten. Evidence lists are cumulative: a revision can add references, not
+    # remove them.
+
+    def _observation_evidence(self, observation_ids: list[str]) -> list[str]:
+        refs: list[str] = []
+        for oid in observation_ids:
+            row = self._conn.execute("SELECT evidence_json FROM observations WHERE id = ?", (oid,)).fetchone()
+            if row is not None:
+                refs.extend(r for r in json.loads(row["evidence_json"]) if r not in refs)
+        return refs
+
+    def _check_observations(self, observation_ids: list[str]) -> str | None:
+        if len(observation_ids) > MAX_FINDING_OBSERVATIONS:
+            return f"at most {MAX_FINDING_OBSERVATIONS} observations per finding"
+        for oid in observation_ids:
+            if not isinstance(oid, str) or not OBSERVATION_ID_RE.match(oid):
+                return f"{str(oid)[:100]!r} is not an observation ID (o-...)"
+            if self._conn.execute("SELECT 1 FROM observations WHERE id = ?", (oid,)).fetchone() is None:
+                return f"observation {oid} does not exist in this session"
+        return None
+
+    @staticmethod
+    def _merge(old: list[str], new: list[str]) -> list[str]:
+        return old + [r for r in new if r not in old]
+
+    def _check_finding_rules(self, rev: dict[str, Any]) -> str | None:
+        """Why a finding snapshot cannot be stored, or None."""
+        problem = self._check_observations(rev["observations"])
+        if problem:
+            return problem
+        if not rev["observations"]:
+            return "a finding must link at least one observation (o-...)"
+        for key in ("supporting", "refuting"):
+            if rev[key]:
+                problem = self.check_evidence(rev[key])
+                if problem:
+                    return f"{key} evidence: {problem}"
+        state = FindingState(rev["state"])
+        if state is FindingState.CONFIRMED:
+            support = self._merge(self._observation_evidence(rev["observations"]), rev["supporting"])
+            problem = self.check_evidence(support)
+            if problem:
+                return f"confirmed needs resolvable supporting evidence: {problem}"
+        if state is FindingState.REJECTED and not rev["refuting"]:
+            return "rejected needs refuting evidence (i-... or a-... IDs) that shows the claim is false"
+        if state is FindingState.DUPLICATE:
+            target = rev.get("duplicate_of") or ""
+            if target == rev["id"]:
+                return "a finding cannot duplicate itself"
+            current = self.finding(target) if FINDING_ID_RE.match(target) else None
+            if current is None:
+                return f"duplicate_of must name another finding of this session, got {target[:100]!r}"
+            if current["state"] == FindingState.DUPLICATE.value:
+                return f"{target} is itself a duplicate; point at {current['duplicate_of']}"
+        elif rev.get("duplicate_of"):
+            return "duplicate_of is only allowed with state duplicate"
+        return None
+
+    def _insert_revision(self, c: sqlite3.Connection, rev: dict[str, Any]) -> None:
+        c.execute(
+            "INSERT INTO finding_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (rev["id"], rev["rev"], rev["actor"], rev["state"], rev["title"], rev["claim"], rev["component"],
+             rev["confidence"], rev["validation"], json.dumps(rev["observations"]), json.dumps(rev["supporting"]),
+             json.dumps(rev["refuting"]), rev.get("duplicate_of"), rev["reason"], rev["created_at"]),
+        )
+
+    def propose_finding(
+        self,
+        *,
+        session_id: str,
+        actor: str,
+        title: str,
+        claim: str,
+        observations: list[str],
+        confidence: str,
+        component: str = "",
+        validation: str = "",
+        supporting: list[str] | None = None,
+    ) -> str:
+        """Record a new finding as a hypothesis linked to observations."""
+        if not title.strip() or not claim.strip():
+            raise StoreError("title and claim are required")
+        try:
+            conf = Confidence(confidence)
+        except ValueError:
+            raise StoreError(f"confidence must be one of {', '.join(c.value for c in Confidence)}") from None
+        fid = new_id("f")
+        now = utc_now()
+        rev = {
+            "id": fid, "rev": 1, "actor": actor, "state": FindingState.HYPOTHESIS.value, "title": title,
+            "claim": claim, "component": component, "confidence": conf.value, "validation": validation,
+            "observations": list(dict.fromkeys(observations or [])),
+            "supporting": list(dict.fromkeys(supporting or [])), "refuting": [],
+            "duplicate_of": None, "reason": "proposed", "created_at": now,
+        }
+        with self._tx() as c:
+            problem = self._check_finding_rules(rev)
+            if problem:
+                raise StoreError(problem)
+            c.execute("INSERT INTO findings VALUES (?, ?, ?, ?)", (fid, session_id, actor, now))
+            self._insert_revision(c, rev)
+            self._append_event(
+                c,
+                Event(session_id=session_id, actor=actor, action="finding.proposed", result=rev["state"],
+                      correlation_id=fid,
+                      data={"title": title[:200], "observations": rev["observations"],
+                            "supporting": rev["supporting"], "confidence": conf.value}),
+            )
+        return fid
+
+    def update_finding(
+        self,
+        finding_id: str,
+        *,
+        actor: str,
+        reason: str,
+        state: str | None = None,
+        confidence: str | None = None,
+        claim: str | None = None,
+        observations: list[str] | None = None,
+        supporting: list[str] | None = None,
+        refuting: list[str] | None = None,
+        duplicate_of: str | None = None,
+    ) -> int:
+        """Append a revision. Returns its number.
+
+        The state machine is ``FINDING_TRANSITIONS``. Reopening a closed finding
+        needs a new reference (observation or evidence); every revision needs a
+        reason and must change something.
+        """
+        if not reason.strip():
+            raise StoreError("a reason is required for every finding change")
+        with self._tx() as c:
+            current = self.finding(finding_id) if FINDING_ID_RE.match(finding_id or "") else None
+            if current is None:
+                raise StoreError(f"no such finding: {str(finding_id)[:100]}")
+            old_state = FindingState(current["state"])
+            try:
+                new_state = FindingState(state) if state else old_state
+            except ValueError:
+                raise StoreError(f"state must be one of {', '.join(s.value for s in FindingState)}") from None
+            if duplicate_of and new_state is not FindingState.DUPLICATE:
+                raise StoreError("duplicate_of is only allowed with state duplicate")
+            if new_state not in FINDING_TRANSITIONS[old_state]:
+                raise StoreError(
+                    f"cannot move a {old_state.value} finding to {new_state.value}; reopen it as hypothesis first"
+                )
+            try:
+                conf = Confidence(confidence) if confidence else Confidence(current["confidence"])
+            except ValueError:
+                raise StoreError(f"confidence must be one of {', '.join(c.value for c in Confidence)}") from None
+            rev = {
+                **{k: current[k] for k in ("id", "title", "component", "validation")},
+                "rev": current["rev"] + 1, "actor": actor, "state": new_state.value,
+                "claim": claim.strip() if claim and claim.strip() else current["claim"],
+                "confidence": conf.value,
+                "observations": self._merge(current["observations"], list(observations or [])),
+                "supporting": self._merge(current["supporting"], list(supporting or [])),
+                "refuting": self._merge(current["refuting"], list(refuting or [])),
+                "duplicate_of": duplicate_of if new_state is FindingState.DUPLICATE else None,
+                "reason": reason, "created_at": utc_now(),
+            }
+            if new_state is FindingState.DUPLICATE and not duplicate_of and old_state is FindingState.DUPLICATE:
+                rev["duplicate_of"] = current["duplicate_of"]
+            added = any(len(rev[k]) > len(current[k]) for k in ("observations", "supporting", "refuting"))
+            changed = added or any(rev[k] != current[k] for k in ("state", "claim", "confidence", "duplicate_of"))
+            if not changed:
+                raise StoreError("the revision changes nothing")
+            if old_state is not FindingState.HYPOTHESIS and new_state is FindingState.HYPOTHESIS and not added:
+                raise StoreError("reopening a closed finding needs new evidence or a new observation")
+            problem = self._check_finding_rules(rev)
+            if problem:
+                raise StoreError(problem)
+            self._insert_revision(c, rev)
+            self._append_event(
+                c,
+                Event(session_id=current["session_id"], actor=actor, action="finding.revised",
+                      result=new_state.value, correlation_id=finding_id,
+                      data={"rev": rev["rev"], "from": old_state.value, "reason": reason[:200],
+                            "confidence": conf.value, "duplicate_of": rev["duplicate_of"],
+                            "added": {k: rev[k][len(current[k]):] for k in
+                                      ("observations", "supporting", "refuting")}}),
+            )
+        return rev["rev"]
+
+    @staticmethod
+    def _revision_from_row(r: sqlite3.Row) -> dict[str, Any]:
+        out = dict(r)
+        out["id"] = out.pop("finding_id")
+        for key in ("observations", "supporting", "refuting"):
+            out[key] = json.loads(out.pop(f"{key}_json"))
+        return out
+
+    def finding_history(self, finding_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM finding_revisions WHERE finding_id = ? ORDER BY rev", (finding_id,)
+        )
+        return [self._revision_from_row(r) for r in rows]
+
+    _CURRENT_SQL = (
+        "SELECT f.session_id, f.actor AS proposed_by, f.created_at AS proposed_at, r.* FROM findings f"
+        " JOIN finding_revisions r ON r.finding_id = f.id"
+        " AND r.rev = (SELECT MAX(rev) FROM finding_revisions WHERE finding_id = f.id)"
+    )
+
+    def finding(self, finding_id: str) -> dict[str, Any] | None:
+        """Current state of a finding: its latest revision plus who proposed it and when."""
+        row = self._conn.execute(self._CURRENT_SQL + " WHERE f.id = ?", (finding_id,)).fetchone()
+        return self._revision_from_row(row) if row else None
+
+    def findings(self, *, state: str | None = None) -> list[dict[str, Any]]:
+        rows = self._conn.execute(self._CURRENT_SQL + " ORDER BY f.created_at, f.rowid")
+        out = [self._revision_from_row(r) for r in rows]
+        return [f for f in out if f["state"] == state] if state else out
+
+    def finding_evidence_problem(self, finding: dict[str, Any]) -> str | None:
+        """Re-check a stored finding (for reports): does everything it cites still resolve?"""
+        problem = self._check_observations(finding["observations"])
+        if problem:
+            return problem
+        for key in ("supporting", "refuting"):
+            if finding[key]:
+                problem = self.check_evidence(finding[key])
+                if problem:
+                    return f"{key} evidence: {problem}"
+        return None
 
     # -- coverage records --------------------------------------------------------
 

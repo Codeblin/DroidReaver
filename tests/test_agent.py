@@ -126,7 +126,8 @@ def test_full_run_records_evidence_backed_observations(state) -> None:
     names = {t.name for t in first.tools}
     base = {
         "apk_inventory", "apk_manifest", "apk_network_config", "artifact_read", "record_observation",
-        "add_question", "finish", "load_skill", "record_coverage",
+        "add_question", "finish", "load_skill", "record_coverage", "resolve_question", "propose_finding",
+        "update_finding",
     }
     # Code tools appear only where JADX is installed.
     assert base <= names and names - base <= {"code_decompile", "code_list", "code_search", "code_read"}
@@ -246,7 +247,9 @@ def test_budget_exhaustion_uses_one_closing_call(state) -> None:
     result = agent.run()
     assert result.reason is StopReason.BUDGET and result.status is SessionStatus.PAUSED
     assert len(provider.requests) == 1  # only the closing call reached the provider
-    assert {t.name for t in provider.requests[0].tools} == {"record_observation", "add_question", "record_coverage", "finish"}
+    assert {t.name for t in provider.requests[0].tools} == {
+        "record_observation", "add_question", "record_coverage", "resolve_question", "propose_finding",
+        "update_finding", "finish"}
     entries = Ledger(state).entries()
     assert [e["purpose"] for e in entries] == ["closing"]
     assert len(state.questions()) == 1
@@ -384,7 +387,7 @@ def test_report_counts_match_records_and_evidence_resolves(state) -> None:
     for heading in ("## Summary", "## Scope and authorization", "## Limitations", "## Findings",
                     "## Observations (unverified)", "## Open questions", "## Model usage"):
         assert heading in md
-    assert "None confirmed" in md and "model-written, unverified" in md
+    assert "## Findings\n\nNone recorded." in md and "model-written, unverified" in md
     assert API_KEY not in md
 
 

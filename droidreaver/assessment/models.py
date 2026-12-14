@@ -93,6 +93,40 @@ class WorkerStatus(str, Enum):
 WORKER_ACTIVE = frozenset({WorkerStatus.QUEUED, WorkerStatus.RUNNING})
 
 
+class FindingState(str, Enum):
+    """Lifecycle of a finding (blueprint 07, decision D14).
+
+    A finding links observations into a claim. ``hypothesis`` is open; the other
+    states are closed. A closed finding can only be reopened to ``hypothesis``
+    with new evidence. Operator review (M6 slice 2) is a separate flag, not a state.
+    """
+
+    HYPOTHESIS = "hypothesis"
+    CONFIRMED = "confirmed"
+    INCONCLUSIVE = "inconclusive"
+    REJECTED = "rejected"
+    DUPLICATE = "duplicate"
+
+
+FINDING_CLOSED = frozenset(
+    {FindingState.CONFIRMED, FindingState.INCONCLUSIVE, FindingState.REJECTED, FindingState.DUPLICATE}
+)
+
+# Allowed state changes. A revision may also keep the state (e.g. to add evidence).
+FINDING_TRANSITIONS: dict[FindingState, frozenset[FindingState]] = {
+    FindingState.HYPOTHESIS: frozenset(FindingState),
+    **{s: frozenset({s, FindingState.HYPOTHESIS}) for s in FINDING_CLOSED},
+}
+
+
+class Confidence(str, Enum):
+    """How strongly the cited evidence supports the claim. Separate from severity (doc 06)."""
+
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
 class Depth(str, Enum):
     """Thoroughness intent (blueprint 05). Never changes authorization.
 

@@ -639,7 +639,7 @@ def test_schema_v5_databases_gain_the_invocation_actor_column(state) -> None:
         cols = [r["name"] for r in reopened._conn.execute("PRAGMA table_info(tool_invocations)")]
         assert cols.count("actor") == 1
         version = reopened._conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
-        assert version == "6"
+        assert version == "7"
     with SessionState(state.dir) as again:  # idempotent
         assert again.invocations()[0]["actor"] == "system"
 
@@ -659,7 +659,7 @@ def test_report_counts_tool_runs_per_worker(state) -> None:
     _agent(state, provider, parallel=2).run()
     report = build_report(state)
     assert [w["tool_runs"] for w in report["workers"]] == [1, 0]
-    assert report["format_version"] == "5"
+    assert report["format_version"] == "6"
     md = render_markdown(report)
     assert "| Tool runs |" in md
 
