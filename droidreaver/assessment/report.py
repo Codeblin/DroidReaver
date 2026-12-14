@@ -22,7 +22,7 @@ from droidreaver.assessment.models import (
 )
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "8"
+REPORT_FORMAT_VERSION = "9"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
@@ -232,6 +232,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         workers = _workers(state, observations, usage)
         findings = _findings(state)
         attachments = state.attachments()
+        approvals = state.approvals()
 
     by_status: dict[str, int] = {}
     tools_used: dict[str, str] = {}
@@ -349,6 +350,23 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         limitations.append(f"{len(bad_pocs)} PoC record(s) cite files or evidence that no longer resolve or match "
                            f"their hash: {', '.join(bad_pocs)}.")
 
+    by_approval: dict[str, int] = {}
+    for a in approvals:
+        by_approval[a["status"]] = by_approval.get(a["status"], 0) + 1
+    ran = [a["id"] for a in approvals if a["result"]]
+    if ran:
+        limitations.append(f"{len(ran)} consequential action(s) were run by the system after operator approval: "
+                           f"{', '.join(ran)}. See Approvals for exactly what ran and its result.")
+    waiting = [a["id"] for a in approvals if a["status"] in ("pending", "approved")]
+    if waiting:
+        limitations.append(f"{len(waiting)} requested action(s) have not run yet (awaiting approval or the next "
+                           f"resume): {', '.join(waiting)}.")
+    not_run_approvals = [a["id"] for a in approvals if a["status"] in ("denied", "expired")
+                         or (a["status"] == "consumed" and not a["result"])]
+    if not_run_approvals:
+        limitations.append(f"{len(not_run_approvals)} requested action(s) did not run (denied, expired, or "
+                           f"interrupted after being taken to run): {', '.join(not_run_approvals)}.")
+
     open_q = [q for q in questions if q["status"] == "open"]
     return {
         "format_version": REPORT_FORMAT_VERSION,
@@ -382,6 +400,8 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
             "pocs_by_outcome": dict(sorted(by_outcome.items())),
             "findings_with_succeeded_poc": sum(f["poc_status"] == "succeeded" for f in findings),
             "attachments": len(attachments),
+            "approvals": len(approvals),
+            "approvals_by_status": dict(sorted(by_approval.items())),
             "open_questions": len(open_q),
             "resolved_questions": len(questions) - len(open_q),
             "tool_invocations": len(invocations),
@@ -400,6 +420,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         "findings": findings,
         "questions": questions,
         "attachments": attachments,
+        "approvals": approvals,
         "usage": usage,
         "limitations": limitations,
     }
@@ -703,6 +724,24 @@ def render_markdown(report: dict[str, Any]) -> str:
             ev = q.get("resolution_evidence") or []
             w(f"- `{q['id']}` {_md_escape(q['text'])} — resolved by {q.get('resolved_by') or '?'}: "
               f"{_md_escape(q['resolution'])}" + (f" (evidence {', '.join(f'`{e}`' for e in ev)})" if ev else ""))
+        w("")
+
+    if report["approvals"]:
+        w("## Approvals")
+        w("")
+        w("Consequential actions requested in this session. Each approval covered exactly the action shown, ran "
+          "at most once, was run by DroidReaver (not by the model), and expired if unused.")
+        w("")
+        w("| ID | Action | Requested by | Status | Decided | Result |")
+        w("|---|---|---|---|---|---|")
+        for a in report["approvals"]:
+            decided = "; ".join(f"{d['decision']} by {d['actor']} at {d['decided_at']}"
+                                + (f" ({_md_escape(d['reason'])})" if d["reason"] else "")
+                                for d in a["decisions"]) or "-"
+            result = (f"`{a['result']['invocation_id']}` {a['result']['status']}: "
+                      f"{_md_escape((a['result']['summary'] or '')[:200])}" if a["result"] else "-")
+            status = a["status"] + (" (revoked)" if a["revoked"] else "")
+            w(f"| `{a['id']}` | {_md_escape(a['preview'])} | {a['requested_by']} | {status} | {decided} | {result} |")
         w("")
 
     if report["attachments"]:

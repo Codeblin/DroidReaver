@@ -303,10 +303,11 @@ def test_device_outside_scope_is_denied(state, fake_tools) -> None:
     assert ok.ok and ok.data == {"n": 2}
 
 
-def test_consequential_tool_is_denied_without_approval(state, fake_tools) -> None:
+def test_consequential_tool_does_not_run_without_approval(state, fake_tools) -> None:
+    # M6 slice 3 (D12): the call is queued for the operator instead of refused outright.
     r = ToolGateway(state, prereq_check=_ok_prereqs).invoke("test.write")
-    assert r.status is ToolStatus.DENIED
-    assert r.error_category is ErrorCategory.POLICY_DENIED
+    assert r.status is ToolStatus.PENDING
+    assert r.data["approval_id"].startswith("ap-")
     assert fake_tools == []
 
 

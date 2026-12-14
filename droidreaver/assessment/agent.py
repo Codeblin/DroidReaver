@@ -38,6 +38,13 @@ supporting evidence, rejected needs refuting evidence, reopening needs new
 evidence. The agent never sets severity or CVSS; every finding stays unreviewed
 until the operator reviews it. ``resolve_question`` closes open questions.
 
+M6 slice 3 adds approvals (decision D12). Calling a consequential tool only
+queues a request; the agent carries on. A run that would finish while requests
+wait for the operator (or approved ones wait to run) pauses instead. When the
+session is resumed, the system, not the model, runs each approved action once
+before the first model call, and the briefing lists the results with their
+invocation IDs, plus what is pending, denied or expired.
+
 A stopped run pauses the session so the operator can raise the budget and
 resume, or end it with ``session stop``.
 """
@@ -59,9 +66,11 @@ from droidreaver.assessment.gateway import ACTIVE_STATUSES, ToolGateway, get_spe
 from droidreaver.assessment.llm import AccountedModel, SessionInactive
 from droidreaver.assessment.models import (
     ATTACHMENT_KIND,
+    ApprovalStatus,
     Confidence,
     Event,
     FindingState,
+    Risk,
     SessionStatus,
     Severity,
     ToolStatus,
@@ -123,6 +132,8 @@ class StopReason(str, Enum):
     NO_PROGRESS = "no-progress"
     PROVIDER_ERROR = "provider-error"
     SESSION_INACTIVE = "session-inactive"
+    # The agent finished, but consequential actions wait for the operator (D12).
+    AWAITING_APPROVAL = "awaiting-approval"
 
 
 @dataclass(frozen=True)
@@ -181,9 +192,14 @@ def _gateway_tool_def(tool: str) -> ToolDef:
         }
         for name, p in spec.params.items()
     }
+    description = spec.description
+    if spec.risk is not Risk.READ_ONLY:
+        description += (" [Consequential: calling it does not run it. The call is queued for operator approval; "
+                        "if approved, the system runs it once when the session is resumed and the result appears "
+                        "in your briefing.]")
     return ToolDef(
         name=_wire_name(tool),
-        description=spec.description,
+        description=description,
         parameters={
             "type": "object",
             "properties": props,
@@ -452,6 +468,42 @@ WORKER_SYSTEM_PROMPT = SYSTEM_PROMPT.replace(
 - Record coverage only for the areas assigned to you."""
 
 
+APPROVAL_RULES = """
+Consequential tools (offered in this run):
+- A tool marked consequential changes device or target state. Calling it only queues a request for the
+  operator; it never runs during your turn and its pending result is not evidence. Ask only for what the
+  objective needs, with exact parameters, and do not repeat a request.
+- The operator approves or denies each request. Approved actions are run once by the system when the session
+  is resumed; their invocation IDs in the briefing are evidence like any other tool call. A denied request is
+  final: do not ask for it again; record what could not be checked."""
+
+
+def _approval_lines(state: SessionState) -> list[str]:
+    approvals = state.approvals()
+    if not approvals:
+        return []
+    lines: list[str] = []
+    ran = [a for a in approvals if a["status"] == ApprovalStatus.CONSUMED.value and a["result"]]
+    if ran:
+        lines += ["", "Approved actions run by the system (cite the invocation IDs as evidence when they succeeded):"]
+        for a in ran[-20:]:
+            r = a["result"]
+            lines.append(f"- {a['id']} {a['tool']} -> {r['invocation_id']} [{r['status']}]: {_clip(r['summary'], 300)}")
+    waiting = [a for a in approvals if a["status"] in (ApprovalStatus.PENDING.value, ApprovalStatus.APPROVED.value)]
+    if waiting:
+        lines += ["", "Requests waiting for the operator or for the next resume (do not repeat them):"]
+        for a in waiting[-20:]:
+            lines.append(f"- {a['id']} [{a['status']}] {_clip(a['preview'], 200)}")
+    closed = [a for a in approvals if a["status"] in (ApprovalStatus.DENIED.value, ApprovalStatus.EXPIRED.value)]
+    if closed:
+        lines += ["", "Requests that will not run:"]
+        for a in closed[-20:]:
+            why = f": {_clip(a['reason'], 200)}" if a["status"] == ApprovalStatus.DENIED.value and a["reason"] else ""
+            lines.append(f"- {a['id']} [{a['status']}{' (revoked)' if a['revoked'] else ''}] "
+                         f"{_clip(a['preview'], 160)}{why}")
+    return lines
+
+
 def _clip(value: Any, limit: int) -> str:
     text = value if isinstance(value, str) else ("" if value is None else str(value))
     text = text.strip()
@@ -589,8 +641,14 @@ class SupervisedAgent:
         defs = tuple(INTERNAL_TOOLS.values())
         return defs + (DELEGATE_TOOL,) if self.delegation else defs
 
+    @property
+    def consequential(self) -> bool:
+        """Any offered tool needs operator approval."""
+        return any(get_spec(t).risk is not Risk.READ_ONLY for t in self._tools)
+
     def _system_prompt(self) -> str:
-        return SYSTEM_PROMPT + DELEGATION_RULES if self.delegation else SYSTEM_PROMPT
+        prompt = SYSTEM_PROMPT + DELEGATION_RULES if self.delegation else SYSTEM_PROMPT
+        return prompt + APPROVAL_RULES if self.consequential else prompt
 
     # -- helpers ---------------------------------------------------------------
 
@@ -641,6 +699,7 @@ class SupervisedAgent:
             for o in obs[-50:]:
                 lines.append(f"- {o['id']}: {_clip(o['title'], 160)} [evidence: {', '.join(o['evidence'])}]")
         lines += _findings_lines(self.state)
+        lines += _approval_lines(self.state)
         qs = self.state.questions(status="open")
         if qs:
             lines += ["", "Open questions (resolve with resolve_question when evidence answers them):"]
@@ -940,6 +999,15 @@ class SupervisedAgent:
             reconciled_reservations=reconciled,
             stale_workers=stale_workers,
         )
+        # D12: the system runs approved actions before the model's first call, once each.
+        executed = self.gateway.run_approved(actor="system")
+        if executed or self.state.approvals():
+            self._event(
+                "approvals.resumed", "ok",
+                executed=[{"approval": a["id"], "invocation": r.invocation_id, "status": r.status.value}
+                          for a, r in executed],
+                pending=[a["id"] for a in self.state.approvals(status=ApprovalStatus.PENDING.value)],
+            )
 
     def _run_locked(self) -> RunResult:
         self._start()
@@ -1166,6 +1234,12 @@ class SupervisedAgent:
 
     def _close(self, reason: StopReason, detail: str) -> RunResult:
         current = self.state.session().status
+        waiting = [a["id"] for a in self.state.approvals()
+                   if a["status"] in (ApprovalStatus.PENDING.value, ApprovalStatus.APPROVED.value)]
+        if reason is StopReason.FINISHED and waiting:
+            # D12: never complete while actions wait for the operator; resume runs the approved ones.
+            reason = StopReason.AWAITING_APPROVAL
+            detail = f"{len(waiting)} action(s) wait for operator approval or for the next resume: {', '.join(waiting)}"
         if reason is StopReason.FINISHED and current is SessionStatus.RUNNING:
             new = SessionStatus.COMPLETED
         elif current is SessionStatus.RUNNING:
@@ -1242,7 +1316,7 @@ class WorkerAgent(SupervisedAgent):
         return self.worker_defs()
 
     def _system_prompt(self) -> str:
-        return WORKER_SYSTEM_PROMPT
+        return WORKER_SYSTEM_PROMPT + APPROVAL_RULES if self.consequential else WORKER_SYSTEM_PROMPT
 
     def _briefing(self) -> str:
         s = self.state.session()
@@ -1283,6 +1357,8 @@ class WorkerAgent(SupervisedAgent):
             for sk in relevant:
                 mark = " (suggested by the root)" if sk.id in w["skills"] else ""
                 lines.append(f"- {sk.id} v{sk.version}{mark}: {sk.summary}")
+        if self.consequential:
+            lines += _approval_lines(self.state)
         lines += ["", f"You have at most {w['max_steps']} steps and a fixed budget allocation. Begin."]
         return "\n".join(lines)
 

@@ -8,6 +8,13 @@ and stores large outputs as artifacts so only a bounded summary is returned.
 
 Nothing in here executes arbitrary commands, and nothing a tool returns can
 change the policy.
+
+Consequential tools (decision D12) never run when they are called. The gateway
+checks the call like any other (parameters, scope, prerequisites), then queues
+an approval request bound to the exact tool, version, parameter hash, device
+and risk, and returns ``pending``. Only ``run_approved`` executes them: once per
+operator approval, consumed before the handler starts, with the binding checked
+again against the registered tool.
 """
 
 from __future__ import annotations
@@ -21,17 +28,20 @@ from typing import Any, Callable
 
 from droidreaver.assessment.models import (
     ATTACHMENT_KIND,
+    ApprovalStatus,
     ArtifactRef,
     ErrorCategory,
+    Event,
     Risk,
     Session,
     SessionStatus,
     ToolResult,
     ToolStatus,
     new_id,
+    params_hash,
     utc_now,
 )
-from droidreaver.assessment.store import SessionState
+from droidreaver.assessment.store import SessionState, StoreError
 
 # Parameter types the gateway understands. "artifact" and "device" are checked
 # against the session scope, not just their Python type.
@@ -114,6 +124,9 @@ class ToolSpec:
     # Registry tool names that must be installed (decision D3: never auto-installed).
     requires: tuple[str, ...] = ()
     timeout_s: float = 60.0
+    # Consequential tools: renders the exact operation (e.g. the adb argv) for the
+    # operator's approval prompt. Without one, the tool name and parameters are shown.
+    preview: Callable[[dict[str, Any]], str] | None = None
 
     def normalized(self, params: dict[str, Any]) -> dict[str, Any]:
         """``params`` with documented defaults filled in."""
@@ -134,6 +147,18 @@ class ToolSpec:
             "requires": list(self.requires),
             "timeout_s": self.timeout_s,
         }
+
+    def render_preview(self, params: dict[str, Any]) -> str:
+        """What the operator approves, in plain words. Never fails."""
+        if self.preview is not None:
+            try:
+                text = str(self.preview(params))
+                if text.strip():
+                    return text
+            except Exception:  # noqa: BLE001 - a broken preview falls back to the raw call
+                pass
+        args = " ".join(f"{k}={json.dumps(v, default=str)}" for k, v in sorted(params.items()))
+        return f"{self.name} {args}".strip()
 
 
 _SPECS: dict[str, ToolSpec] = {}
@@ -223,10 +248,47 @@ class ToolGateway:
         return spec is not None and all(self._prereq_check(n) for n in spec.requires)
 
     def invoke(self, tool: str, params: dict[str, Any] | None = None, *, actor: str = "system") -> ToolResult:
-        """Run ``tool``; the invocation is recorded under ``actor`` (``root``, a worker ID or ``system``)."""
-        params = dict(params or {})
+        """Run ``tool``; the invocation is recorded under ``actor`` (``root``, a worker ID or ``system``).
+
+        A consequential tool is not run: the call is queued for operator approval
+        and the result has status ``pending`` with the approval ID in ``data``.
+        """
+        return self._invoke(tool, dict(params or {}), actor=actor, invocation_id=new_id("i"), approval=None)
+
+    def run_approved(self, *, actor: str = "system") -> list[tuple[dict[str, Any], ToolResult]]:
+        """Run every approved, unexpired, unused request once (D12). Returns (approval, result) pairs.
+
+        Each approval is consumed in its own transaction before its handler starts, so
+        an interruption or crash can lose an approved action but never repeats one.
+        The binding (tool version, risk, parameter hash, device) and the scope are
+        checked again; a mismatch is recorded as a denied invocation.
+        """
+        out = []
+        for rec in self.state.approvals(status=ApprovalStatus.APPROVED.value):
+            invocation_id = new_id("i")
+            try:
+                rec = self.state.consume_approval(rec["id"], actor=actor, invocation_id=invocation_id)
+            except StoreError:  # expired, revoked or taken by another runner meanwhile
+                continue
+            result = self._invoke(rec["tool"], dict(rec["params"]), actor=actor,
+                                  invocation_id=invocation_id, approval=rec)
+            self.state.add_event(Event(
+                session_id=rec["session_id"], actor=actor, action="approval.executed", result=result.status.value,
+                correlation_id=rec["id"], data={"tool": rec["tool"], "invocation": invocation_id},
+            ))
+            out.append((rec, result))
+        return out
+
+    def _invoke(
+        self,
+        tool: str,
+        params: dict[str, Any],
+        *,
+        actor: str,
+        invocation_id: str,
+        approval: dict[str, Any] | None,
+    ) -> ToolResult:
         session = self.state.session()
-        invocation_id = new_id("i")
         started = utc_now()
 
         def finish(
@@ -270,14 +332,10 @@ class ToolGateway:
         if problem:
             return deny(ErrorCategory.INVALID_PARAMS, problem, v)
 
-        if spec.risk is not Risk.READ_ONLY:
-            # No approval mechanism exists yet (M6); consequential actions are refused.
-            return deny(
-                ErrorCategory.POLICY_DENIED,
-                f"{tool} is {spec.risk.value} and requires operator approval, "
-                "which is not available yet",
-                v,
-            )
+        if approval is not None:
+            problem = _binding_problem(spec, params, approval, session.id)
+            if problem:
+                return deny(ErrorCategory.POLICY_DENIED, f"approval {approval['id']} no longer matches: {problem}", v)
 
         artifacts: dict[str, ArtifactRef] = {}
         for pname, p in spec.params.items():
@@ -322,6 +380,10 @@ class ToolGateway:
                 version=v,
             )
 
+        if spec.risk is not Risk.READ_ONLY and approval is None:
+            return self._queue(spec, params, session, actor=actor, invocation_id=invocation_id,
+                               finish=finish, deny=deny)
+
         ctx = ToolContext(
             state=self.state,
             session=session,
@@ -357,6 +419,32 @@ class ToolGateway:
             exit_status=outcome.exit_status,
         )
 
+    def _queue(self, spec: ToolSpec, params: dict[str, Any], session: Session, *, actor: str,
+               invocation_id: str, finish: Callable[..., ToolResult], deny: Callable[..., ToolResult]) -> ToolResult:
+        """Record an approval request for a consequential call instead of running it."""
+        normalized = spec.normalized(params)
+        rec = self.state.request_approval(
+            session_id=session.id, tool=spec.name, tool_version=spec.version, risk=spec.risk.value,
+            params=normalized, params_hash=params_hash(normalized), device=_devices(spec, normalized),
+            preview=spec.render_preview(normalized), actor=actor, invocation_id=invocation_id,
+        )
+        if rec["status"] == ApprovalStatus.DENIED.value:
+            return deny(ErrorCategory.POLICY_DENIED,
+                        f"the operator denied this exact call ({rec['id']}): {rec.get('reason') or 'no reason'}. "
+                        "Do not ask again; record what could not be checked.", spec.version)
+        if rec["status"] == ApprovalStatus.APPROVED.value:
+            summary = (f"{spec.name} is already approved as {rec['id']}; the system runs it once when the "
+                       "session is resumed. It has not run yet.")
+        elif rec["created"]:
+            summary = (f"{spec.name} is {spec.risk.value}: queued for operator approval as {rec['id']}. It has not "
+                       "run. If the operator approves, the system runs it once when the session is resumed and "
+                       "the result appears in your briefing. Continue with other work.")
+        else:
+            summary = (f"{spec.name} with these parameters is already waiting for operator approval as "
+                       f"{rec['id']}. It has not run. Continue with other work.")
+        return finish(ToolStatus.PENDING, summary, version=spec.version,
+                      data={"approval_id": rec["id"], "approval_status": rec["status"]})
+
     def _cleanup(self, paths: list[Path]) -> None:
         root = self.state.dir.resolve()
         for p in paths:
@@ -379,6 +467,28 @@ class ToolGateway:
                     session_id=session_id,
                 )
             stored.append(ref.id)
+
+
+def _devices(spec: ToolSpec, params: dict[str, Any]) -> str | None:
+    """The device serial(s) a call targets, comma-joined in parameter order, or None."""
+    serials = [str(params[n]) for n, p in spec.params.items() if p.type == "device" and n in params]
+    return ",".join(serials) or None
+
+
+def _binding_problem(spec: ToolSpec, params: dict[str, Any], approval: dict[str, Any], session_id: str) -> str | None:
+    """Why an approved request may not run as this tool call, or None (D12)."""
+    if approval["session_id"] != session_id:
+        return "it belongs to another session"
+    if spec.version != approval["tool_version"]:
+        return f"{spec.name} is now version {spec.version}, approved was {approval['tool_version']}"
+    if spec.risk.value != approval["risk"]:
+        return f"{spec.name} is now {spec.risk.value}, approved was {approval['risk']}"
+    normalized = spec.normalized(params)
+    if params_hash(normalized) != approval["params_hash"]:
+        return "the parameters differ from the approved ones"
+    if _devices(spec, normalized) != approval["device"]:
+        return "the device differs from the approved one"
+    return None
 
 
 def _validate_params(spec: ToolSpec, params: dict[str, Any]) -> str | None:

@@ -7,6 +7,8 @@ as JSON in SQLite and exported later without a separate schema layer.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -230,6 +232,33 @@ def cvss_problem(vector: str) -> str | None:
     return None
 
 
+class ApprovalStatus(str, Enum):
+    """Where a request to run a consequential action stands (decision D12).
+
+    Derived from the request's decisions and consumption, never stored as a
+    mutable field: ``pending`` until the operator decides; ``approved`` until it
+    runs or expires; ``consumed`` once the system took it to run (single use);
+    ``denied`` when refused or revoked; ``expired`` when an approval was not used
+    within its validity window.
+    """
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    DENIED = "denied"
+    EXPIRED = "expired"
+    CONSUMED = "consumed"
+
+
+# An approval is valid for this long after the operator grants it (D12).
+APPROVAL_TTL_MINUTES = 60
+
+
+def params_hash(params: dict[str, Any]) -> str:
+    """SHA-256 of the canonical JSON of a tool call's parameters (approvals bind to it)."""
+    text = json.dumps(params, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 class Depth(str, Enum):
     """Thoroughness intent (blueprint 05). Never changes authorization.
 
@@ -264,6 +293,8 @@ class ToolStatus(str, Enum):
     ERROR = "error"
     DENIED = "denied"
     TIMEOUT = "timeout"
+    # A consequential call queued for operator approval (D12). It did not run and is not evidence.
+    PENDING = "pending"
 
 
 class ErrorCategory(str, Enum):

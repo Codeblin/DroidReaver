@@ -98,7 +98,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M3 — Single supervised agent | Merged (#12); gate met (see §9) |
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
-| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) on `feat/m6-poc-evidence`; slices 3–7 not started |
+| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) on `feat/m6-approvals`; slices 4–7 not started |
 | M7 — Reporting and terminal UX | Not started |
 | M8 — External interfaces and evaluation | Not started |
 
@@ -121,7 +121,7 @@ M1 gate: existing tests pass; invalid scope, unknown tools, malformed params, fo
 
 - ~~`package_name` is operator-declared and not checked against the manifest~~ — `apk.manifest` now compares them and warns on mismatch (M3).
 - Handler timeouts are declared but not enforced for in-process adapters; subprocess adapters must pass `timeout_s` to `utils.run_cmd`.
-- No approval mechanism: consequential tools are always denied (M6).
+- ~~No approval mechanism: consequential tools are always denied~~ — queued per-action approvals (M6 slice 3, §20).
 - ~~Sessions stay `initializing`~~ — the M3 runner moves them through running / paused / completed.
 - No redaction layer yet; nothing is sent to a model, so not needed before M2.
 - `utils.run_cmd` still accepts `shell=True` strings; the first subprocess-backed adapter should go through a wrapper that only takes argv lists and caps output size.
@@ -443,7 +443,7 @@ Gate part (from the M6 brief): human review. A finding cannot leave unreviewed w
 - The review is recorded as actor `operator`; the CLI does not record which person ran it (the session's `authorized_by` is the closest record).
 - Manual PoC records and `session attach` were split off into slice 2b (§19).
 
-## 19. M6 slice 2b — attachments and PoC records (on `feat/m6-poc-evidence`, not merged)
+## 19. M6 slice 2b — attachments and PoC records (merged, #24)
 
 Builds the PoC half of doc 07 without a device: the tester attaches files they made and records proofs of concept for findings, kept apart from their results. Approvals (D12) are slice 3; system-run PoCs need them and come with slice 5. No new dependencies.
 
@@ -469,3 +469,30 @@ Gate part (from the M6 brief): PoC kept separate from result. A PoC record has n
 - The agent does not see PoC results, so it cannot revise a finding because a PoC failed; the report flags the disagreement for the tester instead.
 - There is no separate review of a PoC record: the tester who records it is its reviewer. System-run PoCs (slice 5) will need one.
 - The actor is recorded as `operator`, not the person who ran the command (same as reviews).
+
+## 20. M6 slice 3 — approvals (on `feat/m6-approvals`, not merged)
+
+Builds D12 without a device. Consequential tools are queued for the operator instead of refused, and only the system runs them, once per approval. No consequential tool ships yet: the slice is tested with a fake one, and the device tools that need it come with slices 4 and 5. No new dependencies.
+
+| Piece | Where |
+|---|---|
+| `ToolStatus.PENDING`, `ApprovalStatus` (pending, approved, denied, expired, consumed; derived, never stored as a mutable field), `APPROVAL_TTL_MINUTES = 60`, `params_hash` (SHA-256 of the canonical JSON of the normalized parameters) | `droidreaver/assessment/models.py` |
+| Schema v10: `approvals` (immutable request: tool, version, risk, parameters and their hash, device, preview, requesting actor and invocation), `approval_decisions` (append-only; approved with `expires_at`, or denied), `approval_consumptions` (one row per request, enforced by the primary key). Triggers refuse UPDATE and DELETE. New tables only, so v9 databases upgrade by opening them | `droidreaver/assessment/store.py` |
+| `request_approval`: an identical request (tool, version, parameter hash, device) that is pending or approved is reused; when the latest identical one was denied, it is returned so the gateway refuses the call with the operator's reason; expired and consumed ones allow a new request. `decide_approval`: operator only; approve a pending request (not on a finished session), deny a pending one or revoke an approved, unused one; a denial needs a reason. `consume_approval`: only an approved, unexpired request, in its own transaction. Events `approval.requested / approved / denied / consumed / executed` | `store.py` |
+| Gateway: a consequential call passes the same checks as any other (parameters, artifacts, device scope, prerequisites), then becomes a request and a `pending` invocation, which is not evidence. `run_approved` consumes each approved request before its handler starts, re-checks session, tool version, risk, parameter hash and device, records a mismatch as a denied invocation, and runs the tool as actor `system`. `ToolSpec.preview` renders the exact operation for the operator | `droidreaver/assessment/gateway.py` |
+| Agent: consequential tools are described as queued; the system prompt gets approval rules only when one is offered. At the start of a run the system runs approved actions before the first model call (`approvals.resumed` event). The briefing lists what the system ran (with invocation IDs, usable as evidence), what is waiting and what was denied or expired. A run that would finish while requests are pending or approved-but-not-run pauses with stop reason `awaiting-approval`. Workers can request too; the request is recorded under the worker. The agent has no tool to approve, deny or consume | `droidreaver/assessment/agent.py` |
+| `session approvals [ID] [--all] [--json]`, `session approve ap-... [--reason] [--yes] [--session ID]` (shows the request and asks for confirmation), `session deny ap-... --reason ... [--session ID]`; `session tool` on a consequential tool queues it; `session show` gains an Approval requests table; `session run` lists the approved actions it will run first and says what to do when the run ends awaiting approval | `droidreaver/session_cli.py` |
+| Report format 9: an Approvals section (action, requester, status, decisions with reasons, result) and counts by status; limitations name the actions the system ran, the ones still waiting and the ones that did not run (denied, expired, or taken to run and interrupted) | `droidreaver/assessment/report.py` |
+| Tests (26) | `tests/test_approvals.py` |
+
+Gate part (from the M6 brief): approval checks and the audit log. A consequential call never runs without an operator approval; the approval covers exactly one tool version, parameter set, device and risk; it is used at most once (database constraint plus consume-before-run, a crash test included) and expires 60 minutes after it is granted; a changed tool or parameters are refused at run time; the agent cannot approve; every request, decision, consumption and execution is an event. Full suite on Linux (Python 3.13): 1279 passed, 27 skipped, 75.5 % coverage.
+
+### Known limitations
+
+- Not run on Windows yet, and not run against a live provider. Whether GLM-4.6 asks for approvals sensibly, and stops asking after a denial, is untested.
+- No consequential tool exists yet, so the whole path is exercised only with a fake tool in the tests.
+- Approved actions run only at the start of a run. An approval granted while the agent is running waits for the next `session run` (the run pauses instead of completing, so it is not lost).
+- An action taken to run and then interrupted (crash or hard stop mid-handler) is not repeated and has no result; the report lists it as not run. The operator has to ask for it again through a new run.
+- A denial is final for that exact call; to allow it later the agent must ask with different parameters, or the operator runs it outside DroidReaver.
+- The 60-minute validity is fixed (D12); it is not configurable per session.
+- As with reviews, the actor is recorded as `operator`, not the person who ran the command.

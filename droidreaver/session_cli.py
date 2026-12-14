@@ -30,7 +30,9 @@ from droidreaver.assessment.budget import (
 )
 from droidreaver.assessment.gateway import ToolGateway, get_spec, list_specs
 from droidreaver.assessment.models import (
+    APPROVAL_TTL_MINUTES,
     DEFAULT_DEPTH,
+    ApprovalStatus,
     Depth,
     OPERATOR_ACTOR,
     FindingState,
@@ -306,6 +308,16 @@ def session_show(session_id: str | None, n_events: int) -> None:
                           str(len(p["results"])))
             console.print(t)
 
+        approvals = state.approvals()
+        if approvals:
+            t = Table(title="Approval requests", header_style="bold cyan")
+            for col in ("ID", "Status", "Action", "Requested by", "Result"):
+                t.add_column(col, overflow="fold")
+            for a in approvals:
+                t.add_row(a["id"], _approval_status_cell(a), escape(a["preview"][:160]), a["requested_by"],
+                          f"{a['result']['invocation_id']} ({a['result']['status']})" if a["result"] else "-")
+            console.print(t)
+
         open_q = state.questions(status="open")
         if open_q:
             t = Table(title="Open questions", header_style="bold cyan")
@@ -414,7 +426,8 @@ def session_tool(session_id: str, tool: str, raw_params: tuple[str, ...], as_jso
     if as_json:
         click.echo(json.dumps(result.to_dict(), indent=2))
     else:
-        color = {"ok": "green", "denied": "red", "error": "red", "timeout": "yellow"}[result.status.value]
+        color = {"ok": "green", "denied": "red", "error": "red", "timeout": "yellow",
+                 "pending": "yellow"}[result.status.value]
         console.print(f"[{color}]{result.status.value.upper()}[/] {result.tool} "
                       f"[dim]({result.invocation_id})[/]")
         console.print(result.summary)
@@ -422,6 +435,9 @@ def session_tool(session_id: str, tool: str, raw_params: tuple[str, ...], as_jso
             console.print(f"[yellow]warning:[/] {w}")
         for a in result.artifacts:
             console.print(f"[dim]artifact:[/] {a}")
+        if result.status is ToolStatus.PENDING:
+            console.print(f"Review it with [cyan]droidreaver session approvals {session_id}[/]; an approved "
+                          f"action runs once on the next [cyan]session run[/].")
     sys.exit(0 if result.status is ToolStatus.OK else 1)
 
 
@@ -630,6 +646,7 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                 f"[cyan]droidreaver session budget {session_id} --usd 1.00[/] or [cyan]--tokens 200000[/]"
             )
             sys.exit(2)
+        ready = state.approvals(status=ApprovalStatus.APPROVED.value)
         console.print(Panel(
             "\n".join([
                 f"[bold]Session[/]   {session_id}",
@@ -647,7 +664,8 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                 "excerpts), redacted for secrets "
                 "and e-mail addresses. Each request is kept as a transcript artifact.",
                 "[bold]Tools[/]     " + ", ".join(_agent_tools(state)) + " (read-only, no device, no network)",
-            ]),
+            ] + ([f"[bold]Approved[/]  {len(ready)} approved action(s) run once, by the system, before the "
+                  "agent starts: " + ", ".join(a["id"] for a in ready)] if ready else [])),
             title="Agent run", border_style="cyan",
         ))
         if not assume_yes:
@@ -693,6 +711,10 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                   + (f"; findings proposed or revised: {len(result.findings)} (see session findings)"
                      if result.findings else "")
                   + (f"; workers: {len(result.workers)} (see session show)" if result.workers else "") + ".")
+    if result.reason.value == "awaiting-approval":
+        console.print(f"The agent asked for consequential actions. Review them with "
+                      f"[cyan]droidreaver session approvals {session_id}[/], then "
+                      f"[cyan]session approve[/] or [cyan]session deny[/]; approved ones run once when you resume.")
     if result.status.value == "paused":
         console.print(f"Resume with [cyan]droidreaver session run {session_id}[/] or end it with "
                       f"[cyan]droidreaver session stop {session_id}[/].")
@@ -928,6 +950,128 @@ def session_resolve(question_id: str, resolution: str, session_id: str | None) -
             console.print(f"[red]{escape(str(e))}[/]")
             sys.exit(1)
     console.print(f"[green]Question {question_id} resolved.[/]")
+
+
+# -- approvals (M6 slice 3, decision D12) ----------------------------------------------
+
+
+def _approval_status_cell(a: dict[str, Any]) -> str:
+    color = {"pending": "yellow", "approved": "green", "consumed": "dim", "denied": "red", "expired": "dim"}
+    label = a["status"] + (" (revoked)" if a["revoked"] else "")
+    if a["status"] == ApprovalStatus.APPROVED.value and a["expires_at"]:
+        label += f", until {a['expires_at']}"
+    return f"[{color[a['status']]}]{label}[/]"
+
+
+def _approval_panel(a: dict[str, Any]) -> Panel:
+    rows = [
+        f"[bold]Request[/]   {a['id']}  {_approval_status_cell(a)}",
+        f"[bold]Action[/]    {escape(a['preview'])}",
+        f"[bold]Tool[/]      {a['tool']} v{a['tool_version']} ({a['risk']})",
+        f"[bold]Device[/]    {a['device'] or '-'}",
+        f"[bold]Params[/]    {escape(json.dumps(a['params'], sort_keys=True))}",
+        f"[bold]Hash[/]      {a['params_hash']}",
+        f"[bold]Asked by[/]  {a['requested_by']} at {a['requested_at']}",
+    ]
+    for d in a["decisions"]:
+        rows.append(f"[bold]{d['decision'].capitalize():<9}[/] by {d['actor']} at {d['decided_at']}"
+                    + (f": {escape(d['reason'])}" if d["reason"] else "")
+                    + (f" (valid until {d['expires_at']})" if d["expires_at"] else ""))
+    if a["result"]:
+        rows.append(f"[bold]Ran as[/]    {a['result']['invocation_id']} ({a['result']['status']}) "
+                    f"{escape((a['result']['summary'] or '')[:300])}")
+    return Panel("\n".join(rows), title="Approval request", border_style="yellow")
+
+
+@session_group.command("approvals")
+@click.argument("session_id", required=False)
+@click.option("--all", "show_all", is_flag=True, help="Also show consumed, denied and expired requests")
+@click.option("--json", "as_json", is_flag=True, help="Print the requests as JSON")
+def session_approvals(session_id: str | None, show_all: bool, as_json: bool) -> None:
+    """List consequential actions the agent asked to run (ap-...).
+
+    Each request shows the exact operation, tool version, device and parameter
+    hash it is bound to. Approve or deny it with `session approve` or `session
+    deny`. Approved actions run once, by the system, when the session is resumed
+    with `session run`; an approval expires after the validity window.
+    """
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        approvals = state.approvals()
+    shown = approvals if show_all else [a for a in approvals if a["status"] in
+                                        (ApprovalStatus.PENDING.value, ApprovalStatus.APPROVED.value)]
+    if as_json:
+        click.echo(json.dumps(shown, indent=2, sort_keys=True))
+        return
+    if not shown:
+        console.print("No approval requests" + (" waiting." if approvals and not show_all else ".")
+                      + (f" [dim]{len(approvals)} in total; see --all.[/]" if approvals and not show_all else ""))
+        return
+    for a in shown:
+        console.print(_approval_panel(a))
+    pending = [a["id"] for a in shown if a["status"] == ApprovalStatus.PENDING.value]
+    if pending:
+        console.print(f"Approve with [cyan]droidreaver session approve {pending[0]} --session {session_id}[/] or "
+                      f"deny with [cyan]droidreaver session deny {pending[0]} --reason \"...\" --session {session_id}[/].")
+
+
+@session_group.command("approve")
+@click.argument("approval_id")
+@click.option("--reason", default="", help="Optional note (recorded with the approval)")
+@click.option("--session", "session_id", default=None, help="Session ID (default: the latest session)")
+@click.option("--yes", "-y", "assume_yes", is_flag=True, help="Approve without the confirmation prompt")
+def session_approve(approval_id: str, reason: str, session_id: str | None, assume_yes: bool) -> None:
+    """Approve one consequential action (ap-...) to run once.
+
+    The approval covers exactly the shown tool version, parameters and device,
+    is single use, and expires after the validity window. It runs when you
+    resume the session with `session run`, not now.
+    """
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        a = state.approval(approval_id)
+        if a is None:
+            console.print(f"[red]No approval request {escape(approval_id)} in session {session_id}.[/]")
+            sys.exit(1)
+        console.print(_approval_panel(a))
+        if not assume_yes:
+            if not sys.stdin.isatty():
+                console.print("[red]Approvals must be confirmed. Re-run interactively or pass --yes.[/]")
+                sys.exit(2)
+            if not click.confirm(f"Approve this action to run once within {APPROVAL_TTL_MINUTES} minutes",
+                                 default=False):
+                console.print("[yellow]Not approved.[/]")
+                sys.exit(1)
+        try:
+            a = state.decide_approval(approval_id, actor=OPERATOR_ACTOR, approve=True, reason=reason)
+        except StoreError as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(1)
+    console.print(f"[green]Approved {approval_id}[/] until {a['expires_at']}. It runs once when you resume: "
+                  f"[cyan]droidreaver session run {session_id}[/]")
+
+
+@session_group.command("deny")
+@click.argument("approval_id")
+@click.option("--reason", "-r", required=True, help="Why (recorded and shown to the agent)")
+@click.option("--session", "session_id", default=None, help="Session ID (default: the latest session)")
+def session_deny(approval_id: str, reason: str, session_id: str | None) -> None:
+    """Deny a requested action (ap-...), or revoke an approval that has not run yet.
+
+    A denial is final for that exact call; the agent sees your reason and is
+    refused if it asks for the same call again.
+    """
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        try:
+            a = state.decide_approval(approval_id, actor=OPERATOR_ACTOR, approve=False, reason=reason)
+        except StoreError as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(1)
+    console.print(f"[green]{'Revoked' if a['revoked'] else 'Denied'} {approval_id}.[/]")
 
 
 # -- attachments and PoC records (M6 slice 2b) ------------------------------------------
