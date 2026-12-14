@@ -33,7 +33,12 @@ def scan(
     deadline: float,
     on_hit: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Search every ``.java`` file under ``prefix``; stop at ``deadline`` (``time.monotonic``)."""
+    """Search every ``.java`` file under ``prefix``; stop at ``deadline`` (``time.monotonic``).
+
+    The deadline check is ``>=``, not ``>``: Windows' ``time.monotonic`` has a
+    coarse (~16 ms) resolution, so a zero-length budget (deadline == start) can
+    read the same value twice and ``>`` would never fire.
+    """
     hits: list[str] = []
     total = 0
     files_with_hits = 0
@@ -43,13 +48,13 @@ def scan(
         for name in zf.namelist():
             if not name.startswith(prefix) or not name.endswith(".java"):
                 continue
-            if time.monotonic() > deadline:
+            if time.monotonic() >= deadline:
                 stopped = True
                 break
             text = zf.read(name).decode("utf-8", errors="replace")
             found = False
             for i, line in enumerate(text.splitlines(), 1):
-                if time.monotonic() > deadline:
+                if time.monotonic() >= deadline:
                     stopped = True
                     break
                 if rx.search(line[:max_line_scan]):
