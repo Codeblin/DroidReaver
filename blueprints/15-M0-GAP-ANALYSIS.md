@@ -1,6 +1,6 @@
 # M0 — Repository audit and gap analysis
 
-Status: living document. Last updated 2026-12-13 against branch `feat/m5-delegation-guidance` (v0.2.1; M1–M4 and M5 slices 1–2 merged to `master`).
+Status: living document. Last updated 2026-12-14 against branch `feat/m6-findings` (v0.2.1; M1–M5 merged to `master`, M6 slice 1 on the branch).
 
 This is the M0 deliverable from `12-IMPLEMENTATION-ROADMAP.md`: what exists, what can be reused, what is missing, migration hazards, the proposed first change and the decisions needed from the maintainer. Update it as milestones land.
 
@@ -82,6 +82,11 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | D8 | Manifest parsing (resolves D2) | Stdlib binary-XML reader in `assessment/axml.py`; no apktool/aapt dependency. Resource references stay as IDs until `resources.arsc` support is needed |
 | D9 | How an agent run ends | Finishing completes the session; every other stop (steps, budget, no progress, provider error, Ctrl+C) pauses it so the operator can raise limits and resume, or end it with `session stop`. A run needs a token or money limit. Since M5 slice 2, `session pause` from another terminal pauses a running session the same way |
 | D10 | Code navigation | The operator's installed JADX (registry tool `jadx`) is run as a subprocess on the session's APK copy; sources are stored as one ZIP artifact and read by bounded list/search/read tools. Never installed by the agent (D3). Tools whose prerequisites are missing are not offered to the agent |
+| D11 | Validation methods (M6, 2026-12-14) | Full dynamic validation where the device allows it, no root requirement: a read-only capability probe at session start (emulator or physical, root, debuggable, allowBackup) picks the deepest method per objective, and skipped methods are recorded with the reason. Reuse the core's device tools rather than reimplementing them. Out of scope whatever the device allows: installing apps, pushing arbitrary files, proxy or certificate changes, agent-driven `relax_selinux` / `adb root`, arbitrary shell, contact with services the app references |
+| D12 | Approvals (M6) | Queued, per action, single use, expire 60 minutes after approval; bound to session, exact tool, parameter hash, device and risk. `session approvals / approve / deny`; the run pauses with pending approvals and the system (not the model) runs an approved action once on resume, marked consumed before it runs |
+| D13 | Severity (M6) | Qualitative (Critical, High, Medium, Low, Info) with a rationale, plus an optional CVSS 3.1 or 4.0 vector entered by the operator only. The agent may suggest a qualitative severity, labelled as a suggestion; it never writes CVSS. Confidence is a separate field |
+| D14 | Finding states and who confirms (M6) | hypothesis, confirmed, inconclusive, rejected, duplicate; append-only revisions with actor, reason and resolvable evidence. The agent may confirm, reject or mark inconclusive when its evidence resolves; the report stays a draft until the operator reviews each finding |
+| D15 | Lab device (M6) | No network or emulator gate; the authorized serial in scope is the only hard device check. Raw adb shell (`do_adb`, `do_adbshell`, `do_run`) is not exposed; a bounded adb adapter (argv only, timeout, captured output) reaches `dumpsys`, `pm`, `am`, `content`, `run-as` and logcat |
 
 ## 6. Milestone status
 
@@ -93,7 +98,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M3 — Single supervised agent | Merged (#12); gate met (see §9) |
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
 | M5 — Dynamic flat delegation | Slice 1 (sequential workers, §12) merged (#16) and slice 2 (bounded parallel workers, §14) merged (#17), gate met with the mock provider on Linux, macOS and Windows CI. In the first live run (§15) GLM-4.6 did not delegate; stronger delegation guidance on `feat/m5-delegation-guidance`. Live delegation still unproven |
-| M6 — Findings and controlled validation | Not started |
+| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §16) on `feat/m6-findings`; slices 2–7 not started |
 | M7 — Reporting and terminal UX | Not started |
 | M8 — External interfaces and evaluation | Not started |
 
@@ -366,4 +371,28 @@ Follow-up (maintainer choice: stronger prompt plus report line; the root still d
 | Tests (4) | `tests/test_parallel_workers.py` |
 
 Not tested live: whether the stronger guidance makes GLM-4.6 delegate. A small app may still not justify it; a larger APK is the better live check.
+
+## 16. M6 slice 1 — findings lifecycle (branch `feat/m6-findings`)
+
+Builds D14 without a device: the agent can turn observations into findings and move them through the lifecycle, and the report separates them by state. Review, severity and CVSS (D13) are slice 2; approvals (D12) are slice 3.
+
+| Piece | Where |
+|---|---|
+| `FindingState` (hypothesis, confirmed, inconclusive, rejected, duplicate), `FINDING_TRANSITIONS`, `Confidence` (low, medium, high) | `droidreaver/assessment/models.py` |
+| Schema v7: `findings` (immutable header) and `finding_revisions` (append-only full snapshots; triggers refuse UPDATE and DELETE). The latest revision is the current state. Questions gain `resolved_by` and `resolution_evidence_json` (added in place on v6 databases) | `droidreaver/assessment/store.py` |
+| Rules enforced by the store, not the prompt: a finding links at least one observation of the session; every cited reference resolves to successful tool work; confirmed needs resolvable supporting evidence (its own plus its observations' evidence); rejected needs refuting evidence; duplicate needs another finding that is not itself a duplicate; a closed finding can only be reopened to hypothesis, and only with a new reference; every revision needs a reason and must change something; references accumulate and are never removed | `store.py` |
+| Agent tools `propose_finding`, `update_finding`, `resolve_question` (agent resolutions must cite evidence). Workers have them too; findings count as progress and appear in worker results and `agent.stopped`. The briefing lists findings and resolved questions; `delegate` context accepts `f-...` IDs. The system prompt forbids severity and CVSS | `droidreaver/assessment/agent.py` |
+| `session findings [ID] [--state S] [--history f-...] [--json]`, `session resolve q-... --resolution ... [--session ID]`; `session show` lists findings | `droidreaver/session_cli.py` |
+| Report format 6: findings grouped as confirmed by the agent (not yet reviewed), hypotheses, inconclusive, rejected, duplicates, each with its claim (labelled model-written), observations, supporting and refuting evidence and whether it still resolves; counts by state; a limitation that no finding has been reviewed; resolved questions with who resolved them | `droidreaver/assessment/report.py` |
+| Tests (27) | `tests/test_findings.py` |
+
+Gate part (from the M6 brief): states are distinct and enforced, and every finding's evidence links resolve. Full suite on Linux (Python 3.13): 1110 passed, 27 skipped, 73.2 % coverage.
+
+### Known limitations
+
+- Only the mock provider has driven the new tools. Whether GLM-4.6 proposes findings sensibly, and confirms only on demonstrating evidence, is untested.
+- No operator review yet: `reviewed` is always false and the report always says no finding was reviewed. The operator cannot change a finding's state from the CLI until slice 2 (`session review`).
+- No severity, CVSS, CWE or MASVS fields yet (slice 2).
+- The store checks that evidence resolves, not that it demonstrates the claim. Whether a confirmation is justified is for the operator's review.
+- Duplicate detection is left to the agent (the briefing lists existing findings); the store does not compare claims.
 

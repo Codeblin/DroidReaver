@@ -341,8 +341,10 @@ Read-only static analysis of an APK you are authorized to test, by a model you c
 | `droidreaver session show / run / budget / report / stop [ID]` | Step-by-step control; without an ID they use the latest session |
 | `droidreaver session run [ID] --workers 3 --parallel 2` | Let the agent delegate tasks to up to 3 workers, at most 2 running at the same time |
 | `droidreaver session pause [ID]` | Pause a running session from another terminal; the agent and its workers stop at their next step |
+| `droidreaver session findings [ID] [--state confirmed] [--history f-...]` | List the agent's findings and their state, or every revision of one finding |
+| `droidreaver session resolve q-... --resolution "..."` | Answer an open question; the agent sees the answer on its next run |
 
-Findings are never confirmed automatically: the report lists unverified observations with their evidence for a tester to review.
+The agent links observations into findings (hypothesis, confirmed, inconclusive, rejected, duplicate). It may confirm a finding only when the cited evidence demonstrates it, and it never sets severity. Every finding stays unreviewed and the report stays a draft until a tester reviews it.
 
 ## Profiles
 
