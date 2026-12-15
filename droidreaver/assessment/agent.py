@@ -173,6 +173,7 @@ class AgentLimits:
     max_parallel_workers: int = 1  # workers that may run at the same time; 1 runs them one after another
     worker_min_calls: int = 2  # a worker's allocation covers at least this many worst-case calls; 0 = no floor
     max_finish_nudges: int = 0  # times finish is refused while expected areas have no coverage status; the CLI run enables it
+    max_gather_streak: int = 0  # read-only tool calls without a consolidation action before a steer; 0 disables (CLI enables it)
 
     def to_dict(self) -> dict[str, int]:
         return dict(self.__dict__)
@@ -552,6 +553,20 @@ Consequential tools (offered in this run):
   final: do not ask for it again; record what could not be checked."""
 
 
+# Internal tools that consolidate gathered evidence into durable records; calling one resets the
+# gather streak (D-synthesis).
+_SYNTHESIS_TOOLS = frozenset(
+    {"record_observation", "propose_finding", "update_finding", "record_coverage", "resolve_question"}
+)
+
+CADENCE_NUDGE = (
+    "You have made several read-only tool calls in a row without recording an observation, finding or "
+    "coverage status. Stop gathering and consolidate what you already have: record a coverage status for "
+    "each area you have examined, and turn evidence that shows a weakness into an observation or finding. "
+    "Gather more only when something specific is still missing."
+)
+
+
 def _approval_lines(state: SessionState) -> list[str]:
     approvals = state.approvals()
     if not approvals:
@@ -702,6 +717,7 @@ class SupervisedAgent:
         self._own_calls: set[str] = set()
         self._workers_run = 0
         self._finish_nudges = 0  # consolidation refusals of finish so far (D-synthesis)
+        self._gather_streak = 0  # read-only tool calls since the last consolidation action (D-synthesis)
         self._pool: ThreadPoolExecutor | None = None
         self._inactive = ""  # set when the root cancels the run because the session left the running state
         self._result = RunResult(StopReason.MAX_STEPS, SessionStatus.RUNNING, 0)
@@ -856,6 +872,10 @@ class SupervisedAgent:
         args = call.arguments if isinstance(call.arguments, dict) else {}
         name = call.name
 
+        # D-synthesis: a consolidation action resets the gather streak; see the read-only branch below.
+        if name in _SYNTHESIS_TOOLS:
+            self._gather_streak = 0
+
         if name == "record_observation":
             evidence = args.get("evidence")
             if isinstance(evidence, str):
@@ -983,6 +1003,10 @@ class SupervisedAgent:
             return {"status": "refused", "error": f"{name} is {why}"}, False
 
         spec = get_spec(tool)
+        # D-synthesis: count read-only gathering calls; a consolidation action (above) resets the streak.
+        # Consequential calls only queue an approval, so they do not count as gathering.
+        if spec and spec.risk is Risk.READ_ONLY:
+            self._gather_streak += 1
         normalized = spec.normalized(args) if spec else args
         key = tool + json.dumps(normalized, sort_keys=True, default=str)
         with self._calls.slot(key):
@@ -1216,6 +1240,13 @@ class SupervisedAgent:
                 messages.append(self._tool_message(call, payload))
             if finished:
                 return StopReason.FINISHED, ""
+            # D-synthesis: steer a model that keeps gathering without consolidating. The nudge is a
+            # reminder, not a block; reset the streak so it fires again only after another full run of
+            # read-only calls, not every turn.
+            if 0 < self.limits.max_gather_streak <= self._gather_streak:
+                self._event("agent.consolidation_cadence", "ok", streak=self._gather_streak)
+                messages.append(Message(Role.USER, CADENCE_NUDGE))
+                self._gather_streak = 0
             idle = 0 if progress else idle + 1
             if idle >= self.limits.max_idle_turns:
                 return StopReason.NO_PROGRESS, ""

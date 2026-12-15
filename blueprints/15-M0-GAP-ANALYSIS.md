@@ -576,7 +576,7 @@ So the slice-5 tooling itself is validated end to end on a real device: scope ch
 - The `.ab` archive is stored as-is; DroidReaver does not unpack it (no `abe`/`android-backup-extractor` dependency). The agent sees only the size and whether data was captured.
 - Root-only methods (`root-storage`, Frida) remain for a later slice; `run-as` covers only debuggable apps.
 
-## 23. M6 slice 6 — finding synthesis, increment 1: the consolidation gate (on `feat/m6-slice6-finding-synthesis`, not merged)
+## 23. M6 slice 6 — finding synthesis, increment 1: the consolidation gate (merged, #29)
 
 The live DVMA run (§22) proved the device tooling works but exposed the real gap: a Deep, steered run with all the evidence available produced **0 observations and 0 findings** and left 6 of 12 coverage areas unrecorded. GLM-4.6 gathers (lots of `code.read`) and never consolidates. The synthesis layer — evidence → conclusions — is what stands between DroidReaver and a pentest engine. The plan for closing it is in `plans/m6-slice6-finding-synthesis.md` (pieces A–E). This section records increment 1.
 
@@ -592,8 +592,19 @@ The live DVMA run (§22) proved the device tooling works but exposed the real ga
 
 Tests: three new tests in `tests/test_agent.py` (finish refused until every expected area is recorded; the gate opens after the nudge limit; disabled lets a bare finish through), plus the `assess` end-to-end test now records coverage before finishing, exercising the gate through the real CLI. Full suite on Linux (Python 3.13): 1321 passed, 27 skipped, 76.3 % coverage.
 
+### Increment 2: the gather-cadence nudge (on `feat/m6-slice6-gather-cadence`, not merged)
+
+The gate (increment 1) stops a run ending with blank areas, but it acts only at `finish`; in the failing run the model made ~250 mostly-`code.read` calls across the whole run before ever trying to finish. This increment addresses the cadence directly: it steers a model that keeps gathering without consolidating.
+
+| Piece | Where |
+|---|---|
+| `AgentLimits.max_gather_streak` (default 0; the CLI run sets 12). The agent tracks consecutive **read-only** tool calls since its last consolidation action. A consolidation action — `record_observation`, `propose_finding`, `update_finding`, `record_coverage` or `resolve_question` — resets the streak. Consequential calls only queue an approval, so they do not count | `droidreaver/assessment/agent.py` (`AgentLimits`, `_SYNTHESIS_TOOLS`, the read-only branch of `_dispatch`), `droidreaver/session_cli.py` |
+| When the streak reaches the cap, the loop appends a one-off steering message (`CADENCE_NUDGE`): stop gathering and consolidate what you have, record coverage per examined area, turn weaknesses into observations/findings. It is a reminder, not a block; the streak resets so it fires again only after another full run of read-only calls, not every turn. Logged as `agent.consolidation_cadence` | `agent.py` (`_loop`) |
+
+Tests: two new tests in `tests/test_agent.py` (gathering past the cap is steered; a consolidation action resets the streak). Full suite on Linux: 1323 passed, 27 skipped, 76.4 % coverage.
+
 ### Known limitations and what is next
 
-- **Not yet measured against the failing run.** The gate forces a coverage status per area, which prevents silent gaps, but whether it makes GLM-4.6 actually produce findings for the exported components and provider rows is unproven. The next step is the stronger-model experiment (plan piece E): rerun the same DVMA session on a stronger model to tell whether the remaining gap is the model or the loop.
-- The gate forces coverage to be recorded; it does not yet force an observation or finding where dynamic evidence plainly supports one (plan pieces B/C: per-area tool-call cap and dynamic-evidence steering). Those are the next increments.
-- Gap reporting (plan piece D) already exists in the report's coverage section; it is not changed here.
+- **Not yet measured against the failing run.** The gate and the cadence nudge shape the loop, but whether they make GLM-4.6 actually produce findings for the exported components and provider rows is unproven. The next step is the stronger-model experiment (plan piece E): rerun the same DVMA session to tell whether the remaining gap is the model or the loop. Steps: `pr/m6-slice6-synthesis-experiment.md`.
+- The cadence nudge counts read-only calls run-wide, not per coverage area (tool calls are not tagged with an area). A true per-area cap (plan piece B) and dynamic-evidence steering (piece C) are still open.
+- Neither increment yet *forces* an observation or finding where dynamic evidence plainly supports one; they make the model stop and consider, not conclude. Gap reporting (piece D) already exists in the report's coverage section.
