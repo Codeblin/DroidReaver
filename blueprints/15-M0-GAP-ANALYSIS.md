@@ -542,9 +542,22 @@ Builds the "approved actions" tier of D11 on top of the slice 4 read-only device
 
 Gate part (from the M6 brief): approved device actions. Every action is refused for a serial outside the scope before adb runs and before any approval is queued; every action is queued for the operator and never runs during the agent's turn (checked: nothing reaches the device while a request is pending); a component outside the target package is refused; a URI or path with shell metacharacters is single-quoted, and one with a single quote or a `..` segment is refused; `run-as` is refused on a non-debuggable app; `device.backup` is refused when the app forbids backup and times out with operator guidance when the device is not confirmed; an approved action runs exactly once (slice 3's consume-before-run). Full suite on Linux (Python 3.13): 1318 passed, 27 skipped, 76.3 % coverage.
 
+### Live run on a real emulator (2026-12-15)
+
+Run on the maintainer's Windows machine against **DVMA** (a deliberately vulnerable app) on an API-37 emulator. The five actions were exercised through the real approval flow: 17 actions queued, all 17 approved, all ran on the device.
+
+- **10 of 11 `start_activity` launches succeeded.** `.SquatGuardedActivity` errored (exit 255) because it is guarded by a normal-level permission (`ADMIN_OP`) that adb cannot hold — a correct refusal by the platform, not a tool bug. The other ten exported activities and deep links launched.
+- **4 of 4 broadcasts delivered** (`am broadcast` ok).
+- **`query_provider` returned 3 rows** from the exported content provider; the rows were stored as a `device-provider` artifact and `artifact.read` showed them (this is where the live run caught the missing `READABLE_KIND`, fixed in `a682656`).
+- **`run_as` read 307 lines** of the debuggable app's private files.
+- **`adb backup` produced a 0-byte (header-only) archive.** Either the on-device confirmation was not tapped or API 37 restricts adb backup; the header-only warning fired correctly.
+
+So the slice-5 tooling itself is validated end to end on a real device: scope checks, the queue → approve → run-once path, shell-safety, previews, artifacts and the `artifact.read` fix all work against real `am`/`content`/`run-as` output.
+
+- **The agent does not yet turn this evidence into findings.** A separate Deep-depth run with a steering note (80 steps, ~250 tool calls, $0.83, 2.78 M tokens) had every action's evidence available and still produced **0 observations and 0 findings**, leaving 6 of 12 coverage areas unrecorded. GLM-4.6 keeps gathering (lots of `code.read`) and never consolidates evidence into conclusions. This is a synthesis/orchestration gap in the agent layer, not a slice-5 defect — it is the subject of the proposed next slice (finding synthesis). Still unmeasured: whether a stronger model, or a prompt/loop that forces per-area consolidation, closes it.
+
 ### Known limitations
 
-- **Tested only against a fake adb.** Not run on Windows, on a real emulator or device, or against a live provider yet. Whether GLM-4.6 asks for these actions sensibly, launches real exported components, and reads the results into findings is unmeasured. `adb backup`'s on-device confirmation screen, the exact `am`/`content`/`run-as` output of recent Android versions, and the backup timeout behaviour are only simulated.
 - No intent extras are sent with `start_activity` or `send_broadcast`: a receiver or activity that needs extras to reach a vulnerable path cannot be driven yet. Model-supplied extras would be free text heading for the device shell, which the slice deliberately avoids; a later slice could add typed, validated extras.
 - Deep links are fired as a VIEW intent without a package constraint, so a link can resolve to another app; the operator sees the exact URI before approving.
 - `device.query_provider` only queries (read). Insert, update, delete and `call` are not built; neither is provider path traversal with crafted segments beyond what a single-quoted URI allows.
