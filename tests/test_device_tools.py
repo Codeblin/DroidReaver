@@ -209,9 +209,9 @@ def test_probe_reports_device_app_and_methods(state, adb) -> None:
     assert d["network"]["default_route"] and d["network"]["route_interface"] == "wlan0"
     methods = {m["id"]: m for m in d["methods"]}
     assert methods["device-read"]["status"] == "available"
-    assert methods["app-actions"]["status"] == "not-built"
-    assert methods["run-as"]["status"] == "not-built" and methods["run-as"]["possible_on_device"]
-    assert methods["adb-backup"]["status"] == "not-built"  # debuggable, so API 31+ still backs up data
+    assert methods["app-actions"]["status"] == "available"  # slice 5 builds the approved actions
+    assert methods["run-as"]["status"] == "available" and methods["run-as"]["possible_on_device"]
+    assert methods["adb-backup"]["status"] == "available"  # debuggable, so API 31+ still backs up data
     assert methods["root-storage"]["status"] == "unavailable" and "no root" in methods["root-storage"]["reason"]
     assert methods["frida"]["status"] == "unavailable"
     assert "emulator" in r.summary and "matches the APK in scope" in r.summary
@@ -361,7 +361,7 @@ def test_report_shows_devices_and_skipped_methods(state, adb) -> None:
     assert any("Validation methods not used on emulator-5554" in lim and "root-storage" in lim
                for lim in report["limitations"])
     md = render_markdown(report)
-    assert "## Devices" in md and "| Validation method | Status | Reason |" in md and "not-built" in md
+    assert "## Devices" in md and "| Validation method | Status | Reason |" in md and "available" in md
 
 
 def test_report_names_a_device_that_was_never_probed(state) -> None:
@@ -395,7 +395,7 @@ def test_assess_with_a_device_probes_it_and_reports_it(env, tmp_path, monkeypatc
     r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--device", SERIAL,
              "--max-tokens", "100000", "--yes", "-o", str(out))
     assert r.exit_code == 0, r.output
-    assert "capability probe" in r.output and f"device tools only on {SERIAL}" in r.output
+    assert "capability probe" in r.output and f"device tools on {SERIAL}" in r.output
     [sid] = store.list_ids()
     with store.open(sid) as st:
         s = st.session()

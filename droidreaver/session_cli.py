@@ -667,11 +667,13 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                 f"({len(profile_for(state.session().depth).areas)} coverage areas expected)",
                 "[bold]Sent[/]      tool results about this APK (manifest, resources, inventory, decompiled code "
                 "excerpts)"
-                + (", and from the authorized device(s): device properties, the target app's package state "
-                   "and log lines" if devices else "")
+                + (", and from the authorized device(s): device properties, the target app's package state, "
+                   "log lines and, for any approved action, its output (e.g. provider rows or private file "
+                   "contents)" if devices else "")
                 + ", redacted for secrets and e-mail addresses. Each request is kept as a transcript artifact.",
                 "[bold]Tools[/]     " + ", ".join(_agent_tools(state))
-                + (f" (read-only; device tools only on {', '.join(devices)}; no network)" if devices
+                + (f" (device tools on {', '.join(devices)}; read-only tools run directly, the app-driving "
+                   "actions are queued for your approval; no network)" if devices
                    else " (read-only, no device, no network)"),
             ] + ([f"[bold]Probe[/]     the system runs a read-only capability probe of {', '.join(devices)} "
                   "before the agent starts (nothing on the device is changed)"] if devices else [])
