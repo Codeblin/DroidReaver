@@ -291,6 +291,47 @@ def test_a_consolidation_action_resets_the_gather_streak(state) -> None:
     assert state.events(action="agent.consolidation_cadence") == []
 
 
+def _three_gather_then(apk: str, *rest):
+    """A script that makes 3 successful read-only calls, records all coverage, then `rest`."""
+    return [
+        Reply(tool_calls=(_call("apk_inventory", 1, apk=apk), _call("apk_manifest", 2, apk=apk))),
+        lambda req: Reply(tool_calls=(_call("artifact_read", 3, artifact=_art(req, "manifest-xml")),)),
+        _cover_all(10),
+        *rest,
+    ]
+
+
+def test_finish_refused_when_evidence_gathered_but_nothing_recorded(state) -> None:
+    apk = _apk(state)
+    script = _three_gather_then(
+        apk,
+        Reply(tool_calls=(_call("finish", 20, summary="early"),)),  # refused: 3 ok calls, 0 observations/findings
+        lambda req: Reply(tool_calls=(_call("record_observation", 21, title="Debuggable",
+                                            detail="android:debuggable is true", component="manifest",
+                                            evidence=[_inv(req, "apk.manifest")]),)),
+        Reply(tool_calls=(_call("finish", 22, summary="done"),)),
+    )
+    agent, provider = _agent(state, script, limits=AgentLimits(max_finish_nudges=3))
+    result = agent.run()
+    assert result.reason is StopReason.FINISHED and len(state.observations()) == 1
+    assert len(state.events(action="agent.consolidation_nudge")) == 1
+    errors = [p.get("error", "") for rq in provider.requests for p in _payloads(rq)]
+    assert any("no observation or finding" in e for e in errors)
+
+
+def test_empty_handed_gate_opens_after_the_nudge_limit(state) -> None:
+    apk = _apk(state)
+    script = _three_gather_then(
+        apk,
+        Reply(tool_calls=(_call("finish", 20, summary="s"),)),  # refused once, then the gate opens
+        Reply(tool_calls=(_call("finish", 21, summary="s"),)),
+    )
+    agent, _ = _agent(state, script, limits=AgentLimits(max_finish_nudges=1))
+    assert agent.run().reason is StopReason.FINISHED
+    assert len(state.events(action="agent.consolidation_nudge")) == 1
+    assert state.observations() == []
+
+
 # -- bounded execution -------------------------------------------------------------
 
 

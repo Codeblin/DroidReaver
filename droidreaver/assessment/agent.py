@@ -136,6 +136,8 @@ FOLLOW_UP_MAX = 500
 MAX_FOLLOW_UPS = 5
 MAX_CONTEXT_REFS = 20
 MAX_PARALLEL_WORKERS = 4
+# Successful tool calls after which finishing with no observation or finding is refused (D-synthesis).
+EMPTY_HANDED_MIN_EVIDENCE = 3
 # Size allowance for a worker's task briefing when estimating what its calls cost.
 WORKER_BRIEFING_CHARS = 4000
 # How often the root checks the session status while it waits for parallel workers.
@@ -771,17 +773,49 @@ class SupervisedAgent:
         have = self._available_methods()
         return sorted(m for m in have if area in _METHOD_AREAS.get(m, ()))
 
-    def _finish_gap(self) -> list[str]:
-        """Expected coverage areas with no recorded status, until the nudge limit is spent.
-
-        The root consolidates the whole run: it may not finish while an area the depth
-        expects has never been recorded, so a run cannot end with silent gaps. After
-        ``max_finish_nudges`` refusals the gate opens, so a stubborn model cannot loop.
-        """
-        if self.limits.max_finish_nudges <= 0 or self._finish_nudges >= self.limits.max_finish_nudges:
-            return []
+    def _unrecorded_expected_areas(self) -> list[str]:
+        """Coverage areas the depth expects that have no recorded status yet."""
         recorded = set(self.state.coverage())
         return [a for a in self.profile.areas if a not in recorded]
+
+    def _empty_handed(self) -> bool:
+        """True when the run gathered real evidence but recorded no observation or finding.
+
+        This is the exact failing outcome the synthesis work targets: many successful tool
+        calls, nothing consolidated. A clean app can still finish after the nudge limit opens.
+        """
+        if self.state.observations() or self.state.findings():
+            return False
+        ok = sum(1 for r in self.state.invocations() if r["status"] == ToolStatus.OK.value)
+        return ok >= EMPTY_HANDED_MIN_EVIDENCE
+
+    def _finish_block(self) -> tuple[str | None, list[str]]:
+        """Why ``finish`` is refused (consolidation), and the unrecorded areas, or (None, []).
+
+        The root consolidates the whole run: it may not finish while an expected area has no
+        status (no silent gaps), nor while it has gathered evidence but recorded nothing from
+        it. After ``max_finish_nudges`` refusals the gate opens, so a stubborn model cannot loop.
+        """
+        if self.limits.max_finish_nudges <= 0 or self._finish_nudges >= self.limits.max_finish_nudges:
+            return None, []
+        areas = self._unrecorded_expected_areas()
+        parts: list[str] = []
+        if areas:
+            parts.append(
+                "Before finishing, record a coverage status for every expected area. These have none yet: "
+                f"{', '.join(areas)}. For each, call record_coverage with covered, partial or not_applicable "
+                "(citing i-.../a-... evidence) or gap (with a note saying why it could not be examined)."
+            )
+        if self._empty_handed():
+            parts.append(
+                "You have run successful tool calls but recorded no observation or finding. Turn the notable "
+                "facts into observations (cite the evidence), and propose a finding for any weakness. If the app "
+                "genuinely shows nothing noteworthy, say so in your coverage notes."
+            )
+        if not parts:
+            return None, []
+        parts.append("Then call finish.")
+        return " ".join(parts), areas
 
     def _system_prompt(self) -> str:
         prompt = SYSTEM_PROMPT + DELEGATION_RULES if self.delegation else SYSTEM_PROMPT
@@ -1008,21 +1042,11 @@ class SupervisedAgent:
 
         if name == "finish":
             if not closing:
-                gap = self._finish_gap()
-                if gap:
+                block, areas = self._finish_block()
+                if block:
                     self._finish_nudges += 1
-                    self._event("agent.consolidation_nudge", "ok", areas=gap, nudge=self._finish_nudges)
-                    return {
-                        "status": "refused",
-                        "error": (
-                            "Before finishing, record a coverage status for every expected area. These have none "
-                            f"yet: {', '.join(gap)}. For each, call record_coverage with covered, partial or "
-                            "not_applicable (citing i-.../a-... evidence) or gap (with a note saying why it could "
-                            "not be examined). First review the successful tool calls and artifacts in your "
-                            "briefing for evidence you have not yet turned into an observation or finding. "
-                            "Then call finish."
-                        ),
-                    }, False
+                    self._event("agent.consolidation_nudge", "ok", areas=areas, nudge=self._finish_nudges)
+                    return {"status": "refused", "error": block}, False
             self._result.summary = _clip(args.get("summary"), SUMMARY_MAX)
             return {"status": "finishing"}, True
 
@@ -1503,12 +1527,20 @@ class WorkerAgent(SupervisedAgent):
         )
         self.unavailable_tools = root.unavailable_tools
 
-    def _finish_gap(self) -> list[str]:
-        """Workers cover only their assigned areas; the root owns whole-run consolidation."""
+    def _finish_block(self) -> tuple[str | None, list[str]]:
+        """Workers consolidate only their assigned areas; the root owns whole-run consolidation,
+        including the empty-handed check."""
         if self.limits.max_finish_nudges <= 0 or self._finish_nudges >= self.limits.max_finish_nudges:
-            return []
+            return None, []
         recorded = set(self.state.coverage())
-        return [a for a in (self.worker["areas"] or ()) if a not in recorded]
+        areas = [a for a in (self.worker["areas"] or ()) if a not in recorded]
+        if not areas:
+            return None, []
+        return (
+            "Before finishing, record a coverage status for each area assigned to you. These have none yet: "
+            f"{', '.join(areas)}. Use record_coverage (covered/partial/not_applicable with evidence, or gap with "
+            "a note). Then call finish."
+        ), areas
 
     @staticmethod
     def worker_defs() -> tuple[ToolDef, ...]:

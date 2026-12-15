@@ -603,7 +603,7 @@ The gate (increment 1) stops a run ending with blank areas, but it acts only at 
 
 Tests: two new tests in `tests/test_agent.py` (gathering past the cap is steered; a consolidation action resets the streak). Full suite on Linux: 1323 passed, 27 skipped, 76.4 % coverage.
 
-### Increment 3: dynamic-evidence steering (on `feat/m6-slice6-dynamic-steering`, not merged)
+### Increment 3: dynamic-evidence steering (merged, #31)
 
 Plan piece C. When a device is in scope, the capability probe says which validation methods it allows (`app-actions`, `run-as`, `adb-backup`, `root-storage`, `frida`). This increment nudges the agent to spend that capability instead of leaving an area as a gap it could have proved.
 
@@ -616,8 +616,21 @@ The map is advisory steering only; it never changes scope, the capability probe,
 
 Tests: three new tests in `tests/test_device_actions.py` (a gap in a validatable area is hinted; no hint for an area the method cannot validate; no hint without a device). Full suite on Linux: 1326 passed, 27 skipped, 76.3 % coverage.
 
+### Increment 4: the empty-handed finish gate (on `feat/m6-slice6-empty-handed-gate`, not merged)
+
+The exact failing outcome was 0 observations and 0 findings after ~250 successful tool calls. The coverage gate (increment 1) forces a status per area, but a run could still record every area as `covered`/`gap` and finish having concluded nothing from real evidence. This increment closes that: the root may not `finish` while it has gathered evidence but recorded nothing from it.
+
+| Piece | Where |
+|---|---|
+| The finish gate now has two reasons, folded into one `_finish_block`: an expected area has no coverage status (increment 1), **or** the run has `EMPTY_HANDED_MIN_EVIDENCE` (3) or more successful tool calls with zero observations and zero findings. Either refuses `finish` with guidance; both bounded by `max_finish_nudges` so the gate opens and nothing loops | `droidreaver/assessment/agent.py` (`_finish_block`, `_empty_handed`, `_unrecorded_expected_areas`) |
+| The empty-handed message tells the agent to turn notable facts into observations and propose a finding for any weakness, or to say in its coverage notes that the app shows nothing noteworthy (so a genuinely clean app can still finish after the gate opens) | `agent.py` |
+| Workers keep their own, narrower `_finish_block` (assigned-area coverage only); the empty-handed check is the root's, since a worker's task may legitimately produce no observation | `agent.py` (`WorkerAgent._finish_block`) |
+
+No new dependency, no schema change; it reuses `max_finish_nudges` (the CLI sets 3). Tests: two new in `tests/test_agent.py` (finish refused when evidence was gathered but nothing recorded, then accepted once an observation exists; the gate opens after the nudge limit). Full suite on Linux: 1328 passed, 27 skipped, 76.4 % coverage.
+
 ### Known limitations and what is next
 
-- **Not yet measured against the failing run.** The gate, the cadence nudge and the steering hint shape the loop, but whether they make GLM-4.6 actually produce findings for the exported components and provider rows is unproven. The next step is the stronger-model experiment (plan piece E): rerun the same DVMA session to tell whether the remaining gap is the model or the loop. Steps: `pr/m6-slice6-synthesis-experiment.md`.
+- **Not yet measured against the failing run.** The four increments (coverage gate, gather-cadence, dynamic steering, empty-handed gate) shape the loop so a run cannot end silent or empty-handed, but whether they make GLM-4.6 actually produce *correct* findings for the exported components and provider rows is unproven. The next step is the stronger-model experiment (plan piece E): rerun the same DVMA session to tell whether the remaining gap is the model or the loop. Steps: `pr/m6-slice6-synthesis-experiment.md`.
+- The empty-handed gate forces the agent to record *something* or explicitly say the app is clean; it cannot judge whether what it records is right. That is the model's job, which is why the experiment matters before more loop work.
 - The cadence nudge counts read-only calls run-wide, not per coverage area (tool calls are not tagged with an area). A true **per-area** cap (plan piece B) still needs area-tagged tool calls, which is not a small change; it is deferred until the experiment shows whether it is worth the plumbing.
-- None of the three increments yet *forces* an observation or finding where dynamic evidence plainly supports one; they make the model stop, consider and reach for the right tool, not conclude. Gap reporting (piece D) already exists in the report's coverage section.
+- Gap reporting (piece D) already exists in the report's coverage section.
