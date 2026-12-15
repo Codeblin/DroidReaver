@@ -458,6 +458,17 @@ def _with_device_rules(prompt: str) -> str:
     return prompt.replace(STATIC_ONLY_RULE, DEVICE_RULES)
 
 
+# Which coverage areas each capability-probe method can help validate with real evidence (D-synthesis,
+# dynamic-evidence steering). Used only to steer; it never changes scope or what a tool does.
+_METHOD_AREAS: dict[str, tuple[str, ...]] = {
+    "app-actions": ("exported-components", "component-code"),
+    "run-as": ("data-storage",),
+    "adb-backup": ("app-flags", "data-storage"),
+    "root-storage": ("data-storage", "crypto"),
+    "frida": ("component-code", "webviews", "crypto"),
+}
+
+
 def _device_lines(state: SessionState) -> list[str]:
     """Devices in scope with what their latest probe found (D11)."""
     serials = state.session().scope.permitted_devices
@@ -744,6 +755,22 @@ class SupervisedAgent:
         """Any read-only device tool is offered (the scope authorizes a device)."""
         return any(t.startswith("device.") for t in self._tools)
 
+    def _available_methods(self) -> set[str]:
+        """Capability-probe methods that an in-scope device currently allows (D-synthesis)."""
+        methods: set[str] = set()
+        for p in latest_probes(self.state).values():
+            for m in p["data"].get("methods", []):
+                if m.get("status") == "available":
+                    methods.add(m["id"])
+        return methods
+
+    def _methods_for_area(self, area: str) -> list[str]:
+        """Available device methods that could validate ``area`` with real evidence."""
+        if not self.device_tools:
+            return []
+        have = self._available_methods()
+        return sorted(m for m in have if area in _METHOD_AREAS.get(m, ()))
+
     def _finish_gap(self) -> list[str]:
         """Expected coverage areas with no recorded status, until the nudge limit is spent.
 
@@ -967,7 +994,17 @@ class SupervisedAgent:
                 self._event("coverage.rejected", "rejected", reason=str(e), area=area[:100])
                 return {"status": "rejected", "error": str(e)}, False
             self._result.coverage.append(cid)
-            return {"status": "recorded", "coverage_id": cid}, True
+            payload = {"status": "recorded", "coverage_id": cid}
+            # D-synthesis: if the area is left short but an approved device method could validate it,
+            # steer the agent to run that method before settling for a gap. A hint, not a block.
+            if str(args.get("status") or "") in ("gap", "partial"):
+                methods = self._methods_for_area(area)
+                if methods:
+                    payload["hint"] = (
+                        f"Approved device method(s) available for '{area}': {', '.join(methods)}. "
+                        "Use one to validate this with real evidence before settling, where it applies."
+                    )
+            return payload, True
 
         if name == "finish":
             if not closing:

@@ -356,3 +356,35 @@ def test_agent_requesting_an_action_gets_a_pending_result_and_nothing_runs(state
     pend = [i for i in state.invocations() if i["tool"] == "device.start_activity"]
     assert pend and pend[0]["status"] == "pending"
     assert not any("am start" in " ".join(c) for c in adb.calls())
+
+
+# -- dynamic-evidence steering (M6 slice 6) ------------------------------------------
+
+
+def test_coverage_gap_hints_at_an_available_device_method(state, monkeypatch) -> None:
+    agent, _ = _agent(state, [])
+    monkeypatch.setattr(agent, "_available_methods", lambda: {"app-actions"})
+    payload, made = agent._dispatch(
+        ToolCall("c1", "record_coverage",
+                 {"area": "exported-components", "status": "gap", "note": "needs runtime"}),
+        closing=False)
+    assert made and payload["status"] == "recorded"
+    assert "app-actions" in payload["hint"] and "exported-components" in payload["hint"]
+
+
+def test_coverage_hint_only_for_an_area_a_method_can_validate(state, monkeypatch) -> None:
+    agent, _ = _agent(state, [])
+    monkeypatch.setattr(agent, "_available_methods", lambda: {"app-actions"})
+    # app-actions does not validate 'permissions': no hint.
+    payload, _ = agent._dispatch(
+        ToolCall("c1", "record_coverage", {"area": "permissions", "status": "gap", "note": "n"}),
+        closing=False)
+    assert payload["status"] == "recorded" and "hint" not in payload
+
+
+def test_no_device_method_means_no_hint(store, tmp_path) -> None:
+    with store.open(_session(store, tmp_path, devices=())) as st:
+        st.set_status(SessionStatus.RUNNING, actor="system")
+        agent, _ = _agent(st, [])
+        assert not agent.device_tools
+        assert agent._methods_for_area("exported-components") == []

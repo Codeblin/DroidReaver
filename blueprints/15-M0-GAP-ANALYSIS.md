@@ -592,7 +592,7 @@ The live DVMA run (§22) proved the device tooling works but exposed the real ga
 
 Tests: three new tests in `tests/test_agent.py` (finish refused until every expected area is recorded; the gate opens after the nudge limit; disabled lets a bare finish through), plus the `assess` end-to-end test now records coverage before finishing, exercising the gate through the real CLI. Full suite on Linux (Python 3.13): 1321 passed, 27 skipped, 76.3 % coverage.
 
-### Increment 2: the gather-cadence nudge (on `feat/m6-slice6-gather-cadence`, not merged)
+### Increment 2: the gather-cadence nudge (merged, #30)
 
 The gate (increment 1) stops a run ending with blank areas, but it acts only at `finish`; in the failing run the model made ~250 mostly-`code.read` calls across the whole run before ever trying to finish. This increment addresses the cadence directly: it steers a model that keeps gathering without consolidating.
 
@@ -603,8 +603,21 @@ The gate (increment 1) stops a run ending with blank areas, but it acts only at 
 
 Tests: two new tests in `tests/test_agent.py` (gathering past the cap is steered; a consolidation action resets the streak). Full suite on Linux: 1323 passed, 27 skipped, 76.4 % coverage.
 
+### Increment 3: dynamic-evidence steering (on `feat/m6-slice6-dynamic-steering`, not merged)
+
+Plan piece C. When a device is in scope, the capability probe says which validation methods it allows (`app-actions`, `run-as`, `adb-backup`, `root-storage`, `frida`). This increment nudges the agent to spend that capability instead of leaving an area as a gap it could have proved.
+
+| Piece | Where |
+|---|---|
+| A static map of which coverage areas each probe method can validate (`_METHOD_AREAS`), and two helpers: `_available_methods` (methods an in-scope device currently allows) and `_methods_for_area` (available methods that fit a given area) | `droidreaver/assessment/agent.py` |
+| When `record_coverage` records an area as `gap` or `partial` and an available method fits that area, the tool result carries a `hint` naming the method(s) and telling the agent to validate with real evidence before settling. A hint, not a block: the coverage is still recorded | `agent.py` (`record_coverage` branch of `_dispatch`) |
+
+The map is advisory steering only; it never changes scope, the capability probe, or what a tool does. The existing device rules already told the agent to prefer the deepest available method — this makes the reminder fire at the exact moment the agent is about to under-record an area it could validate. No new dependency, no schema change.
+
+Tests: three new tests in `tests/test_device_actions.py` (a gap in a validatable area is hinted; no hint for an area the method cannot validate; no hint without a device). Full suite on Linux: 1326 passed, 27 skipped, 76.3 % coverage.
+
 ### Known limitations and what is next
 
-- **Not yet measured against the failing run.** The gate and the cadence nudge shape the loop, but whether they make GLM-4.6 actually produce findings for the exported components and provider rows is unproven. The next step is the stronger-model experiment (plan piece E): rerun the same DVMA session to tell whether the remaining gap is the model or the loop. Steps: `pr/m6-slice6-synthesis-experiment.md`.
-- The cadence nudge counts read-only calls run-wide, not per coverage area (tool calls are not tagged with an area). A true per-area cap (plan piece B) and dynamic-evidence steering (piece C) are still open.
-- Neither increment yet *forces* an observation or finding where dynamic evidence plainly supports one; they make the model stop and consider, not conclude. Gap reporting (piece D) already exists in the report's coverage section.
+- **Not yet measured against the failing run.** The gate, the cadence nudge and the steering hint shape the loop, but whether they make GLM-4.6 actually produce findings for the exported components and provider rows is unproven. The next step is the stronger-model experiment (plan piece E): rerun the same DVMA session to tell whether the remaining gap is the model or the loop. Steps: `pr/m6-slice6-synthesis-experiment.md`.
+- The cadence nudge counts read-only calls run-wide, not per coverage area (tool calls are not tagged with an area). A true **per-area** cap (plan piece B) still needs area-tagged tool calls, which is not a small change; it is deferred until the experiment shows whether it is worth the plumbing.
+- None of the three increments yet *forces* an observation or finding where dynamic evidence plainly supports one; they make the model stop, consider and reach for the right tool, not conclude. Gap reporting (piece D) already exists in the report's coverage section.
