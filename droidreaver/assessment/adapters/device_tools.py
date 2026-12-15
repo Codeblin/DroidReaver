@@ -264,27 +264,27 @@ def validation_methods(probe: dict[str, Any]) -> list[dict[str, Any]]:
     out.append(_method(
         "app-actions", "Approved actions: start an exported activity or deep link, send a broadcast, query an "
         "exported provider (target only, each approved by the operator)",
-        installed, "The target app is installed." if installed else not_installed, False))
+        installed, "The target app is installed." if installed else not_installed, True))
     if not installed:
         out.append(_method("run-as", "run-as <package>: read app-private files of a debuggable app",
-                           False, not_installed, False))
+                           False, not_installed, True))
     elif app.get("debuggable"):
         out.append(_method("run-as", "run-as <package>: read app-private files of a debuggable app",
-                           True, "The installed app is debuggable.", False))
+                           True, "The installed app is debuggable.", True))
     else:
         out.append(_method("run-as", "run-as <package>: read app-private files of a debuggable app",
-                           False, "the installed app is not debuggable, so run-as is refused", False))
+                           False, "the installed app is not debuggable, so run-as is refused", True))
     backup_title = "adb backup of app data (allowBackup)"
     if not installed:
-        out.append(_method("adb-backup", backup_title, False, not_installed, False))
+        out.append(_method("adb-backup", backup_title, False, not_installed, True))
     elif not app.get("allow_backup"):
-        out.append(_method("adb-backup", backup_title, False, "the installed app does not allow backup", False))
+        out.append(_method("adb-backup", backup_title, False, "the installed app does not allow backup", True))
     elif (sdk or 0) >= 31 and (app.get("target_sdk") or 0) >= 31 and not app.get("debuggable"):
         out.append(_method("adb-backup", backup_title, False,
                            "Android 12+ leaves app data out of adb backup for apps targeting API 31+ unless they "
-                           "are debuggable", False))
+                           "are debuggable", True))
     else:
-        out.append(_method("adb-backup", backup_title, True, "The installed app allows backup.", False))
+        out.append(_method("adb-backup", backup_title, True, "The installed app allows backup.", True))
     no_root = "no root: adbd does not run as root and no su binary was found"
     out.append(_method("root-storage", "Read app-private storage as root", installed and rooted,
                        (not_installed if not installed else

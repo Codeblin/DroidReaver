@@ -95,8 +95,10 @@ def assess(
       droidreaver assess app.apk --package com.example.app --authorized-by "ticket 42" --budget-usd 0.50
       droidreaver assess app.apk --package com.example.app --authorized-by "lab" --device emulator-5554 --max-tokens 300000
 
-    With --device, the agent also gets read-only device tools for that serial
-    only; the system probes the device first. The app must already be installed.
+    With --device, the agent also gets device tools for that serial only: the
+    read-only tools run directly and the app-driving actions (start activity,
+    broadcast, provider query, run-as, backup) are queued for your approval. The
+    system probes the device first. The app must already be installed.
     """
     if budget_usd is None and max_tokens is None:
         raise click.UsageError("set a budget with --budget-usd or --max-tokens")
