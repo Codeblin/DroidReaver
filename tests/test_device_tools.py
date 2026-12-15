@@ -264,6 +264,9 @@ def test_parse_helpers() -> None:
     assert dt.parse_dumpsys_package("Packages:\n", PKG) is None
     facts = dt.parse_dumpsys_package(DUMPSYS, PKG)
     assert facts["version_code"] == 7 and facts["target_sdk"] == 33 and facts["uid"] == 10187
+    assert facts["installer"] is None  # "installerPackageName=null" (adb install)
+    newer = dt.parse_dumpsys_package(DUMPSYS.replace("userId=10187", "appId=10139"), PKG)
+    assert newer["uid"] == 10139
     assert facts["granted_permissions"] == ["android.permission.INTERNET", "android.permission.READ_CONTACTS"]
     assert dt._apk_paths("package:/data/app/x/base.apk\npackage:/data/../etc/passwd.apk\npackage:/x/a b.apk\n") \
         == ["/data/app/x/base.apk"]

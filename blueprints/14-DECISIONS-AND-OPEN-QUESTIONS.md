@@ -9,6 +9,8 @@
 - Independent resource limits: tokens, money, concurrency, time; visible accounting and report preservation.
 - Persistent session state, application context, observations, hypotheses, evidence, findings, PoC artifacts and reports. Evidence and review determine verification status.
 - Support controlled validation and reproducible PoC evidence in explicitly authorized environments, subject to runtime policy and approvals.
+- Demonstrated exploitation on authorized targets is an intended capability and a primary deliverable for black-box client engagements and research (maintainer, 2026-12-15): the agent will, in later milestones, build and run PoC exploits, patch, repackage, re-sign and install on authorized lab devices. It is sequenced last (roadmap M9 native analysis, then M10 exploitation) and stays inside fixed invariants: typed tools only (no raw shell), session-scoped targets only (never production or the app's real backend), operator approval per engagement or action, and full evidence/audit. This refines, and does not contradict, the "no unrestricted execution / no production exploitation" non-goals.
+- Expose native binary analysis (Ghidra/radare2) to the agent through read-only adapters (maintainer, 2026-12-15); the registry already ships the tools, but each needs a typed adapter before the agent can use it.
 - Professional reporting at every depth, including partial runs. No DefectDojo integration or export.
 - Model-independent provider architecture; future MCP interoperability. No requirement to buy local AI hardware.
 - Implement incrementally; one reliable supervised agent before multi-agent parallelism.
