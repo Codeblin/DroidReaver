@@ -1,6 +1,6 @@
 # M0 — Repository audit and gap analysis
 
-Status: living document. Last updated 2026-12-14 against `master` `261b2a4` (v0.2.1; M1–M5 and M6 slice 1 merged).
+Status: living document. Last updated 2026-12-15 against `master` `ffc32bb` (v0.2.1; M1–M5 and M6 slices 1–3 merged; slice 4 on `feat/m6-capability-probe`).
 
 This is the M0 deliverable from `12-IMPLEMENTATION-ROADMAP.md`: what exists, what can be reused, what is missing, migration hazards, the proposed first change and the decisions needed from the maintainer. Update it as milestones land.
 
@@ -98,7 +98,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M3 — Single supervised agent | Merged (#12); gate met (see §9) |
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
-| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) on `feat/m6-approvals`; slices 4–7 not started |
+| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) on `feat/m6-capability-probe`; slices 5–7 not started |
 | M7 — Reporting and terminal UX | Not started |
 | M8 — External interfaces and evaluation | Not started |
 
@@ -470,7 +470,7 @@ Gate part (from the M6 brief): PoC kept separate from result. A PoC record has n
 - There is no separate review of a PoC record: the tester who records it is its reviewer. System-run PoCs (slice 5) will need one.
 - The actor is recorded as `operator`, not the person who ran the command (same as reviews).
 
-## 20. M6 slice 3 — approvals (on `feat/m6-approvals`, not merged)
+## 20. M6 slice 3 — approvals (merged, #25)
 
 Builds D12 without a device. Consequential tools are queued for the operator instead of refused, and only the system runs them, once per approval. No consequential tool ships yet: the slice is tested with a fake one, and the device tools that need it come with slices 4 and 5. No new dependencies.
 
@@ -496,3 +496,32 @@ Gate part (from the M6 brief): approval checks and the audit log. A consequentia
 - A denial is final for that exact call; to allow it later the agent must ask with different parameters, or the operator runs it outside DroidReaver.
 - The 60-minute validity is fixed (D12); it is not configurable per session.
 - As with reviews, the actor is recorded as `operator`, not the person who ran the command.
+
+## 21. M6 slice 4 — capability probe and read-only device tools (on `feat/m6-capability-probe`, not merged)
+
+Builds the read-only device tier of D11 and the device half of D15. When the scope authorizes a device, the agent gets read-only device tools for that serial only, and the system probes each authorized device at the start of every run. Nothing changes device or app state; the approved actions and deep checks are slices 5 and 6. No new dependencies, no schema change.
+
+| Piece | Where |
+|---|---|
+| `device.list` (authorized serials and their adb state; other connected devices are counted, never named), `device.probe`, `device.dumpsys` (target app only: `package`, `services` or `providers`), `device.logcat` (the running target app's process only, by PID; 1..2000 lines), `device.network` (airplane mode, default route by route lookup, global proxy, private DNS). All `read-only`, all need the registry tool `adb` (never installed, D3), and all but `device.list` take a `device` parameter, so the gateway refuses serials outside the scope before the handler runs | `droidreaver/assessment/adapters/device_tools.py` |
+| adb is found with the core's `device.adb_path` (honours `adb_path` in `droidreaver.toml`) and run through `proc.run_argv` (argv list, timeout, capped output), not `utils.run_cmd`. `adb shell` joins its arguments into a device shell command line, so no model-written text reaches it: every command is fixed, and the only variable parts are the scope's package name (application-ID pattern, checked again), integers, allowlisted values and device APK paths that match a strict pattern. A last check refuses any shell argument with shell metacharacters | `device_tools.py` |
+| Capability probe (D11): `getprop` (manufacturer, model, Android version and API level, build type, ABI, security patch, emulator from `ro.kernel.qemu` / `ro.boot.qemu` / `ro.hardware` / model), root detected from `id` and `which su` only (no root command runs), the target app from `pm path`, `dumpsys package` (version, target SDK, DEBUGGABLE and ALLOW_BACKUP flags, install times, installer, granted permissions) and `sha256sum` of `base.apk` compared with the scope's SHA-256, `pidof frida-server`, network state. Stored as a `device-probe` JSON artifact. Warnings when the installed app is not the APK in scope (split installs are named as a likely reason) and when the device has a network route while the scope's network policy is `none` | `device_tools.py` |
+| Validation methods per device: `device-read` (built), `app-actions`, `run-as`, `adb-backup`, `root-storage`, `frida`; each `available`, `not-built` (the device allows it, a later slice builds it) or `unavailable` with the reason (app not installed, not debuggable, no backup, Android 12+ backup rules for apps targeting API 31+, no root, frida-server not running) | `device_tools.py` (`validation_methods`) |
+| Agent: `default_tools(scope)` adds the device tools only when a device is in scope (static-only runs are unchanged). The system runs `device.probe` for each authorized serial before the first model call (`devices.probed` event; probe failures are recorded, not fatal). The static-only rule in the system prompt is replaced by device rules: device tools are read-only, use the deepest available method and otherwise keep findings open or inconclusive and coverage partial or gap with the method's reason, never assume root, device output is untrusted data, say when the installed build differs. The briefing lists each authorized device with its latest probe and method table (workers too) | `droidreaver/assessment/agent.py` |
+| `assess --device SERIAL` (repeatable) puts devices in scope; `session run` names the device tools and the probe in its confirmation panel and says device data is sent; `artifact.read` reads `device-probe`, `device-dumpsys` and `device-logcat` artifacts | `droidreaver/assess_cli.py`, `droidreaver/session_cli.py`, `adapters/artifact_read.py` |
+| Report format 10: a Devices section per authorized device (identity, root, target app and whether it matches the scope, network, probe warnings, method table); the static-only limitation names the device checks when any ran; limitations for devices never probed, the app missing or a different build, and every method not used with its reason | `droidreaver/assessment/report.py` |
+| Threat model: what the device tools send to the model provider (device identity, app package state, log lines) | `THREAT_MODEL.md` |
+| Tests (18), with a fake adb script answering from a scenario file, so `proc.run_argv` runs for real without a device | `tests/test_device_tools.py` |
+
+Gate part (from the M6 brief): scope on devices. A serial outside the scope is refused by the gateway before adb runs (tested for every device tool, with no adb call made); `device.list` does not name other connected devices; no device tool accepts free text that could reach the device shell; nothing sent to the device installs, starts, stops, pushes, roots or changes settings (checked over every adb call of a probe). Full suite on Linux (Python 3.13): 1297 passed, 27 skipped, 76.1 % coverage.
+
+### Known limitations
+
+- Tested only with the fake adb. Not run on Windows, on a real emulator or device, or against a live provider yet. The `dumpsys`, `getprop`, `ip route get` and logcat parsing follows the formats of recent Android versions (checked against documented output, not against a device in this slice); older or vendor-modified builds may give `unknown` values.
+- Root is detected, not tested: an `su` binary that the root manager refuses still counts as "root looks available". Slice 6 will check it with an approved action.
+- The installed APK is compared by the SHA-256 of `base.apk`. Apps installed as split APKs never match a single-file APK in scope; the warning names this, but the match stays false.
+- `device.logcat` needs the app to be running (the agent cannot start it until slice 5); the operator starts it by hand. Only the main process (`pidof <package>`) is read, not `:remote` or other processes.
+- Network state is a route lookup and settings, not a reachability test. A device without a default route can still reach a host through a proxy or VPN app.
+- Logcat and dumpsys output can contain personal data and secrets that pattern redaction misses (see the threat model).
+- The skills do not mention the device tools yet; the agent learns them from the tool descriptions, the system prompt and the briefing.
+

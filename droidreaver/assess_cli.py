@@ -51,6 +51,8 @@ def _provider_ready(budget_usd: str | None) -> None:
 @click.option("--package", "package_name", required=True, help="Authorized application ID, e.g. com.example.app")
 @click.option("--authorized-by", required=True, help="Who authorized this test (person, ticket or program)")
 @click.option("--note", default="", help="Authorization reference or rules of engagement")
+@click.option("--device", "devices", multiple=True,
+              help="Authorized device or emulator serial (repeatable); enables read-only device tools")
 @click.option("--depth", type=click.Choice([d.value for d in Depth]), default=DEFAULT_DEPTH.value,
               show_default=True, help="Thoroughness intent; never changes scope")
 @click.option("--budget-usd", type=str, default=None, help="Money limit for model usage (USD); needs pricing")
@@ -72,6 +74,7 @@ def assess(
     package_name: str,
     authorized_by: str,
     note: str,
+    devices: tuple[str, ...],
     depth: str,
     budget_usd: str | None,
     max_tokens: int | None,
@@ -90,6 +93,10 @@ def assess(
     \b
     Example:
       droidreaver assess app.apk --package com.example.app --authorized-by "ticket 42" --budget-usd 0.50
+      droidreaver assess app.apk --package com.example.app --authorized-by "lab" --device emulator-5554 --max-tokens 300000
+
+    With --device, the agent also gets read-only device tools for that serial
+    only; the system probes the device first. The app must already be installed.
     """
     if budget_usd is None and max_tokens is None:
         raise click.UsageError("set a budget with --budget-usd or --max-tokens")
@@ -98,7 +105,7 @@ def assess(
     console.rule("[bold cyan]1/3 Session")
     sid = ctx.invoke(
         session_init, apk=apk, package_name=package_name, authorized_by=authorized_by, note=note,
-        devices=(), lab_hosts=(), exclusions=(), depth=depth, budget_usd=budget_usd, max_tokens=max_tokens,
+        devices=devices, lab_hosts=(), exclusions=(), depth=depth, budget_usd=budget_usd, max_tokens=max_tokens,
         assume_yes=assume_yes,
     )
 
