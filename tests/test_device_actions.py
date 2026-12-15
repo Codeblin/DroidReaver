@@ -251,6 +251,9 @@ def test_query_provider_returns_rows_and_stores_the_output(state, adb) -> None:
              {"device": SERIAL, "uri": "content://com.example.app.provider/items"})
     assert r.status is ToolStatus.OK and r.data["rows"] == 2 and not r.data["no_result"]
     assert state.artifact(r.artifacts[0]).kind == "device-provider"
+    # The rows artifact is readable with artifact.read (regression: the new kinds must be allowlisted).
+    back = _gw(state).invoke("artifact.read", {"artifact": r.artifacts[0]})
+    assert back.status is ToolStatus.OK and "alice" in back.data["text"]
     empty = _run(state, "device.query_provider",
                  {"device": SERIAL, "uri": "content://com.example.app.provider/empty"})
     assert empty.status is ToolStatus.OK and empty.data["no_result"]
@@ -265,6 +268,8 @@ def test_run_as_lists_and_reads_private_files(state, adb) -> None:
     listed = _run(state, "device.run_as", {"device": SERIAL, "op": "list"})
     assert listed.status is ToolStatus.OK and "shared_prefs" in listed.data["excerpt"]
     assert state.artifact(listed.artifacts[0]).kind == "device-run-as"
+    back = _gw(state).invoke("artifact.read", {"artifact": listed.artifacts[0]})
+    assert back.status is ToolStatus.OK and "shared_prefs" in back.data["text"]
     read = _run(state, "device.run_as",
                 {"device": SERIAL, "op": "read", "path": "shared_prefs/secret.xml"})
     assert read.status is ToolStatus.OK and "token" in read.data["excerpt"]
