@@ -60,7 +60,7 @@ DroidReaver should not require host root/admin privileges for normal repo-local 
 
 ## Local Data Boundaries
 
-DroidReaver stores managed tools and cache data under the configured install directory, commonly `./.droidreaver/` for repo-local workspaces or `~/.droidreaver/` for global state. Commands such as `pull`, `screenshot`, proxy setup, and logcat operate locally unless the underlying tool is explicitly configured by the user to send data elsewhere. The exception is `droidreaver session run`, which sends redacted APK data to the configured model provider (see [Model Provider Data](#model-provider-data)).
+DroidReaver stores managed tools and cache data under the configured install directory, commonly `./.droidreaver/` for repo-local workspaces or `~/.droidreaver/` for global state. Commands such as `pull`, `screenshot`, proxy setup, and logcat operate locally unless the underlying tool is explicitly configured by the user to send data elsewhere. The exception is `droidreaver session run`, which sends redacted APK data, and read-only device data when a device is in scope, to the configured model provider (see [Model Provider Data](#model-provider-data)).
 
 Do not store client secrets, target app data, screenshots, or packet captures in a public repository. `.droidreaver/tools/` and cache directories are intended to be ignored by git.
 
@@ -90,6 +90,7 @@ Every model request in a run contains:
   - `apk.network_config`: the decoded network security config (domains, cleartext settings, trust anchors, pins).
   - `artifact.read`: up to 6,000 characters per call of the full inventory, manifest and network config outputs (decoded XML and JSON). It cannot read the APK, decompiled sources or transcripts.
   - `code.list`, `code.search`, `code.read`: JADX-decompiled Java class paths, matching source lines (up to 200 characters each) and up to 400 lines of source per `code.read` call. These tools run only when JADX is installed.
+  - Device tools, offered only when the session scope authorizes a device (`session init --device` or `assess --device`): `device.probe` (device manufacturer, model, Android version, build type, ABI and security patch level; whether root looks available; the target app's version, flags, install times, installer and whether its SHA-256 matches the scope; airplane mode, default route interface, global proxy setting and private DNS mode), `device.dumpsys` (the target app's `dumpsys package`, `activity services` or `activity providers` output, up to 4,000 characters per call, more through `artifact.read`), `device.logcat` (counts and the last 60 log lines, up to 240 characters each, of the running target app's process) and `device.network`. `device.list` sends the authorized serials and how many other devices are connected, never their serials. The device serial itself is sent with every device call. App log lines often hold personal data, tokens or other secrets that redaction may miss; use a test account and test data.
 - The model's own earlier replies and tool arguments in the same run.
 
 Over a run the agent can read a large share of the app's decompiled code, one excerpt at a time. Within a run the full conversation is resent on every call, so the same excerpt can be sent several times.

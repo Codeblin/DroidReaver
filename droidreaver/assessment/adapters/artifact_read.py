@@ -19,7 +19,8 @@ from droidreaver.assessment.models import ErrorCategory, Risk
 
 VERSION = "1"
 READABLE_KINDS = frozenset(
-    {"apk-inventory", "apk-manifest", "manifest-xml", "network-config", "network-config-xml", "tool-output"}
+    {"apk-inventory", "apk-manifest", "manifest-xml", "network-config", "network-config-xml", "tool-output",
+     "device-probe", "device-dumpsys", "device-logcat"}
 )
 MAX_CHARS = 6000
 DEFAULT_CHARS = 4000

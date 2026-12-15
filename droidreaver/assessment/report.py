@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from droidreaver.assessment.adapters.device_tools import latest_probes
 from droidreaver.assessment.budget import Ledger
 from droidreaver.assessment.depth import AREAS, profile_for
 from droidreaver.assessment.models import (
@@ -22,7 +23,7 @@ from droidreaver.assessment.models import (
 )
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "9"
+REPORT_FORMAT_VERSION = "10"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
@@ -213,6 +214,18 @@ def _coverage(state: SessionState, depth) -> list[dict[str, Any]]:
     return out
 
 
+def _devices(state: SessionState, serials: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Each authorized device with its latest successful capability probe (D11), or None."""
+    probes = latest_probes(state)
+    out = []
+    for serial in serials:
+        p = probes.get(serial)
+        out.append({"serial": serial, "probe": None if p is None else {
+            "invocation_id": p["invocation_id"], "finished_at": p["finished_at"], "summary": p["summary"],
+            "warnings": p.get("warnings", []), "data": p.get("data") or {}}})
+    return out
+
+
 def build_report(state: SessionState, *, generated_at: str | None = None) -> dict[str, Any]:
     with state.snapshot():
         s = state.session()
@@ -233,6 +246,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         findings = _findings(state)
         attachments = state.attachments()
         approvals = state.approvals()
+        devices = _devices(state, s.scope.permitted_devices)
 
     by_status: dict[str, int] = {}
     tools_used: dict[str, str] = {}
@@ -246,6 +260,28 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
     if any(p["results"] for p in all_pocs):
         limitations[0] = ("DroidReaver performed static analysis of the APK only; the PoC results in this report "
                           "were carried out and recorded by the tester, not by DroidReaver.")
+    device_tools = sorted(t for t in tools_used if t.startswith("device."))
+    if device_tools:
+        limitations[0] = ("Static analysis of the APK plus read-only device checks (" + ", ".join(device_tools)
+                          + "); nothing on the device was changed, the app was not started by DroidReaver, and "
+                          "no network testing was performed.")
+        if any(p["results"] for p in all_pocs):
+            limitations[0] += " PoC results were carried out and recorded by the tester."
+    for d in devices:
+        if d["probe"] is None:
+            limitations.append(f"Device {d['serial']} is in scope but was never probed successfully; nothing "
+                               "about it is known.")
+            continue
+        app = d["probe"]["data"].get("app") or {}
+        if not app.get("installed"):
+            limitations.append(f"The target app was not installed on {d['serial']} when it was last probed.")
+        elif app.get("matches_scope") is False:
+            limitations.append(f"The app installed on {d['serial']} is not the APK in scope (different SHA-256); "
+                               "device evidence describes another build.")
+        skipped = [m for m in d["probe"]["data"].get("methods", []) if m["status"] != "available"]
+        if skipped:
+            limitations.append(f"Validation methods not used on {d['serial']}: "
+                               + "; ".join(f"{m['id']} ({m['status']}: {m['reason']})" for m in skipped))
     if s.status is not SessionStatus.COMPLETED:
         limitations.insert(0, f"The assessment is not complete: session status is {s.status.value}.")
     if runs and runs[-1]["reason"] not in ("finished",):
@@ -421,6 +457,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         "questions": questions,
         "attachments": attachments,
         "approvals": approvals,
+        "devices": devices,
         "usage": usage,
         "limitations": limitations,
     }
@@ -576,6 +613,50 @@ def render_markdown(report: dict[str, Any]) -> str:
             w(f"| {r['started_at']} | {_md_escape(r['provider'])}/{_md_escape(r['model'])} | "
               f"{r['steps'] if r['steps'] is not None else '-'} | {workers} | {_md_escape(r['reason'])} |")
         w("")
+
+    if report.get("devices"):
+        w("## Devices")
+        w("")
+        w("Read-only capability probe of each authorized device (D11), run by the system at the start of each "
+          "agent run. Device output is reported as the device gave it.")
+        w("")
+        for d in report["devices"]:
+            p = d["probe"]
+            if p is None:
+                w(f"### `{d['serial']}`")
+                w("")
+                w("Not probed successfully.")
+                w("")
+                continue
+            data = p["data"]
+            ident, root, app = data.get("identity") or {}, data.get("root") or {}, data.get("app") or {}
+            w(f"### `{d['serial']}` (probe `{p['invocation_id']}`, {p['finished_at']})")
+            w("")
+            w(f"- Device: {'emulator' if ident.get('emulator') else 'physical device'} "
+              f"({_md_escape(ident.get('emulator_reason'))}); {_md_escape(ident.get('manufacturer'))} "
+              f"{_md_escape(ident.get('model'))}, Android {_md_escape(ident.get('android'))} "
+              f"(API {_md_escape(ident.get('sdk'))}), build {_md_escape(ident.get('build_type'))}")
+            w(f"- Root: {'yes, ' + _md_escape(root.get('how')) if root.get('available') else 'no'} "
+              "(detected, not used)")
+            if app.get("installed"):
+                match = {True: "matches the APK in scope", False: "DIFFERENT from the APK in scope",
+                         None: "match with the APK in scope unknown"}[app.get("matches_scope")]
+                w(f"- Target app: {_md_escape(app.get('version_name'))} (versionCode "
+                  f"{_md_escape(app.get('version_code'))}), debuggable {'yes' if app.get('debuggable') else 'no'}, "
+                  f"allowBackup {'yes' if app.get('allow_backup') else 'no'}; {match}")
+            else:
+                w("- Target app: not installed")
+            net = data.get("network") or {}
+            w(f"- Network: airplane mode {'on' if net.get('airplane_mode') else 'off'}, default route "
+              f"{'yes' if net.get('default_route') else 'no'}, proxy {_md_escape(net.get('http_proxy') or 'none')}")
+            for warn in p["warnings"]:
+                w(f"- Warning: {_md_escape(warn)}")
+            w("")
+            w("| Validation method | Status | Reason |")
+            w("|---|---|---|")
+            for m in data.get("methods", []):
+                w(f"| {_md_escape(m['title'])} | {m['status']} | {_md_escape(m['reason'])} |")
+            w("")
 
     if report["workers"]:
         w("## Workers")

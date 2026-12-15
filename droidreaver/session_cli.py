@@ -591,11 +591,11 @@ def session_model_check(session_id: str | None) -> None:
 
 
 def _agent_tools(state) -> list[str]:
-    from droidreaver.assessment.agent import DEFAULT_TOOLS
+    from droidreaver.assessment.agent import default_tools
     from droidreaver.assessment.gateway import ToolGateway
 
     gw = ToolGateway(state)
-    return [t if gw.available(t) else f"[dim]{t} (not installed)[/]" for t in DEFAULT_TOOLS]
+    return [t if gw.available(t) else f"[dim]{t} (not installed)[/]" for t in default_tools(state.session().scope)]
 
 
 @session_group.command("run")
@@ -609,7 +609,11 @@ def _agent_tools(state) -> list[str]:
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Start without the confirmation prompt")
 def session_run(session_id: str | None, max_steps: int, max_workers: int, assume_yes: bool,
                 max_parallel: int) -> None:
-    """Run the supervised analysis agent on a session (read-only static tools).
+    """Run the supervised analysis agent on a session (read-only tools).
+
+    The agent gets the static APK tools, plus read-only device tools when the
+    scope authorizes a device; the system then probes each authorized device
+    (read-only) before the agent starts.
 
     Tool results about the APK, redacted for secrets, are sent to the configured
     model provider. The run stops at the step limit, the budget, Ctrl+C or when
@@ -647,6 +651,7 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             )
             sys.exit(2)
         ready = state.approvals(status=ApprovalStatus.APPROVED.value)
+        devices = state.session().scope.permitted_devices
         console.print(Panel(
             "\n".join([
                 f"[bold]Session[/]   {session_id}",
@@ -661,10 +666,16 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                 f"[bold]Depth[/]     {state.session().depth.value} "
                 f"({len(profile_for(state.session().depth).areas)} coverage areas expected)",
                 "[bold]Sent[/]      tool results about this APK (manifest, resources, inventory, decompiled code "
-                "excerpts), redacted for secrets "
-                "and e-mail addresses. Each request is kept as a transcript artifact.",
-                "[bold]Tools[/]     " + ", ".join(_agent_tools(state)) + " (read-only, no device, no network)",
-            ] + ([f"[bold]Approved[/]  {len(ready)} approved action(s) run once, by the system, before the "
+                "excerpts)"
+                + (", and from the authorized device(s): device properties, the target app's package state "
+                   "and log lines" if devices else "")
+                + ", redacted for secrets and e-mail addresses. Each request is kept as a transcript artifact.",
+                "[bold]Tools[/]     " + ", ".join(_agent_tools(state))
+                + (f" (read-only; device tools only on {', '.join(devices)}; no network)" if devices
+                   else " (read-only, no device, no network)"),
+            ] + ([f"[bold]Probe[/]     the system runs a read-only capability probe of {', '.join(devices)} "
+                  "before the agent starts (nothing on the device is changed)"] if devices else [])
+              + ([f"[bold]Approved[/]  {len(ready)} approved action(s) run once, by the system, before the "
                   "agent starts: " + ", ".join(a["id"] for a in ready)] if ready else [])),
             title="Agent run", border_style="cyan",
         ))
