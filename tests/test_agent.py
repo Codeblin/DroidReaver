@@ -215,6 +215,54 @@ def test_repeated_identical_calls_are_not_rerun(state) -> None:
     assert "identical call already made" in provider.requests[-1].messages[-1].content
 
 
+# -- consolidation gate (M6 slice 6) ----------------------------------------------
+
+_EXTENDED_AREAS = ("identity", "app-flags", "exported-components", "permissions", "package-structure",
+                   "signing", "native-code", "network-config", "component-code")
+
+
+def _cover_all(start: int):
+    """One Reply recording a gap for every EXTENDED area, numbered from ``start``."""
+    return Reply(tool_calls=tuple(
+        _call("record_coverage", start + i, area=a, status="gap", note="needs code or runtime review")
+        for i, a in enumerate(_EXTENDED_AREAS)
+    ))
+
+
+def test_root_cannot_finish_while_an_expected_area_is_unrecorded(state) -> None:
+    script = [
+        Reply(tool_calls=(_call("finish", 1, summary="done early"),)),  # refused: nothing recorded
+        _cover_all(10),
+        Reply(tool_calls=(_call("finish", 99, summary="all areas recorded"),)),
+    ]
+    agent, provider = _agent(state, script, limits=AgentLimits(max_finish_nudges=3))  # gate on
+    result = agent.run()
+    assert result.reason is StopReason.FINISHED and state.session().status is SessionStatus.COMPLETED
+    nudges = state.events(action="agent.consolidation_nudge")
+    assert len(nudges) == 1 and set(nudges[0].data["areas"]) == set(_EXTENDED_AREAS)
+    # The refusal names the unrecorded areas and tells the model to record coverage first.
+    refused = _payloads(provider.requests[1])[-1]
+    assert refused["status"] == "refused" and "record a coverage status" in refused["error"]
+    assert {c["area"] for c in state.coverage_history()} == set(_EXTENDED_AREAS)
+
+
+def test_consolidation_gate_opens_after_the_nudge_limit(state) -> None:
+    # A model that keeps trying to finish without recording coverage is let through after the cap,
+    # rather than looping forever.
+    agent, _ = _agent(state, [Reply(tool_calls=(_call("finish", i, summary="s"),)) for i in range(5)],
+                      limits=AgentLimits(max_finish_nudges=1))
+    result = agent.run()
+    assert result.reason is StopReason.FINISHED and result.steps == 2
+    assert len(state.events(action="agent.consolidation_nudge")) == 1
+
+
+def test_gate_disabled_lets_a_bare_finish_end_the_run(state) -> None:
+    agent, _ = _agent(state, [Reply(tool_calls=(_call("finish", 1, summary="s"),))],
+                      limits=AgentLimits(max_finish_nudges=0))
+    assert agent.run().reason is StopReason.FINISHED
+    assert state.events(action="agent.consolidation_nudge") == []
+
+
 # -- bounded execution -------------------------------------------------------------
 
 

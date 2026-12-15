@@ -497,7 +497,7 @@ Gate part (from the M6 brief): approval checks and the audit log. A consequentia
 - The 60-minute validity is fixed (D12); it is not configurable per session.
 - As with reviews, the actor is recorded as `operator`, not the person who ran the command.
 
-## 21. M6 slice 4 — capability probe and read-only device tools (on `feat/m6-capability-probe`, not merged)
+## 21. M6 slice 4 — capability probe and read-only device tools (merged, #26; follow-ups #27)
 
 Builds the read-only device tier of D11 and the device half of D15. When the scope authorizes a device, the agent gets read-only device tools for that serial only, and the system probes each authorized device at the start of every run. Nothing changes device or app state; the approved actions and deep checks are slices 5 and 6. No new dependencies, no schema change.
 
@@ -538,7 +538,7 @@ Run by the operator on Windows (PowerShell) at `91090cd`, session `s-20261215T08
 - The skills do not mention the device tools yet; the agent learns them from the tool descriptions, the system prompt and the briefing.
 
 
-## 22. M6 slice 5 — approval-gated non-root dynamic testing (on `feat/m6-slice5-dynamic-testing`, not merged)
+## 22. M6 slice 5 — approval-gated non-root dynamic testing (merged, #28)
 
 Builds the "approved actions" tier of D11 on top of the slice 4 read-only device tools: the agent can now drive the target app on an authorized device, but only through consequential tools that the operator approves one by one (D12). No root is required. No new dependencies, no schema change (the approval tables from slice 3 carry these actions).
 
@@ -574,4 +574,26 @@ So the slice-5 tooling itself is validated end to end on a real device: scope ch
 - Deep links are fired as a VIEW intent without a package constraint, so a link can resolve to another app; the operator sees the exact URI before approving.
 - `device.query_provider` only queries (read). Insert, update, delete and `call` are not built; neither is provider path traversal with crafted segments beyond what a single-quoted URI allows.
 - The `.ab` archive is stored as-is; DroidReaver does not unpack it (no `abe`/`android-backup-extractor` dependency). The agent sees only the size and whether data was captured.
-- Root-only methods (`root-storage`, Frida) remain for slice 6; `run-as` covers only debuggable apps.
+- Root-only methods (`root-storage`, Frida) remain for a later slice; `run-as` covers only debuggable apps.
+
+## 23. M6 slice 6 — finding synthesis, increment 1: the consolidation gate (on `feat/m6-slice6-finding-synthesis`, not merged)
+
+The live DVMA run (§22) proved the device tooling works but exposed the real gap: a Deep, steered run with all the evidence available produced **0 observations and 0 findings** and left 6 of 12 coverage areas unrecorded. GLM-4.6 gathers (lots of `code.read`) and never consolidates. The synthesis layer — evidence → conclusions — is what stands between DroidReaver and a pentest engine. The plan for closing it is in `plans/m6-slice6-finding-synthesis.md` (pieces A–E). This section records increment 1.
+
+**The consolidation gate.** The root agent may no longer call `finish` while a coverage area the depth expects has no recorded status. `finish` is refused with a message listing the unrecorded areas and telling the agent to record a status (covered/partial/not_applicable with evidence, or gap with a reason) and to turn gathered evidence into observations or findings first. So a run can no longer end with silent gaps — the "0 findings, 6 areas unrecorded" outcome is structurally prevented; at worst every area is an explicit, reasoned `gap`.
+
+| Piece | Where |
+|---|---|
+| `AgentLimits.max_finish_nudges` (default 0; the CLI `session run`/`assess` path sets it to 3). While it is >0 and not spent, `finish` is refused if any expected area is unrecorded. After that many refusals the gate opens, so a stubborn model cannot loop; the no-progress limit is the backstop | `droidreaver/assessment/agent.py` (`AgentLimits`, `_finish_gap`, the `finish` branch of `_dispatch`), `droidreaver/session_cli.py` |
+| The loop now treats a `finish` as ending the run only when the gate accepted it (status `finishing`), not merely because a `finish` call was made | `agent.py` (`_loop`) |
+| A system-prompt rule tells the agent up front to consolidate as it goes — record coverage and turn evidence into observations/findings per area — and that it cannot finish while an expected area has no status | `agent.py` (`SYSTEM_PROMPT`) |
+| Workers are gated only on their own assigned areas; the root owns whole-run consolidation | `agent.py` (`WorkerAgent._finish_gap`) |
+| Each refusal is logged as `agent.consolidation_nudge` with the unrecorded areas | `agent.py` |
+
+Tests: three new tests in `tests/test_agent.py` (finish refused until every expected area is recorded; the gate opens after the nudge limit; disabled lets a bare finish through), plus the `assess` end-to-end test now records coverage before finishing, exercising the gate through the real CLI. Full suite on Linux (Python 3.13): 1321 passed, 27 skipped, 76.3 % coverage.
+
+### Known limitations and what is next
+
+- **Not yet measured against the failing run.** The gate forces a coverage status per area, which prevents silent gaps, but whether it makes GLM-4.6 actually produce findings for the exported components and provider rows is unproven. The next step is the stronger-model experiment (plan piece E): rerun the same DVMA session on a stronger model to tell whether the remaining gap is the model or the loop.
+- The gate forces coverage to be recorded; it does not yet force an observation or finding where dynamic evidence plainly supports one (plan pieces B/C: per-area tool-call cap and dynamic-evidence steering). Those are the next increments.
+- Gap reporting (plan piece D) already exists in the report's coverage section; it is not changed here.

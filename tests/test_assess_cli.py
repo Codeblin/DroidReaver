@@ -52,9 +52,20 @@ def env(monkeypatch, tmp_path: Path, cfg_path: Path):
     return store, apk, script
 
 
+# Extended depth expects a status for each of these areas; the consolidation gate (enabled by the
+# CLI run) refuses finish until every one is recorded.
+_EXTENDED_AREAS = ("identity", "app-flags", "exported-components", "permissions", "package-structure",
+                   "signing", "native-code", "network-config", "component-code")
+
+
 def _finish_script(script: list) -> None:
     script.extend([
         Reply(tool_calls=(ToolCall("c1", "apk_inventory", {"apk": "placeholder"}),)),
+        Reply(tool_calls=tuple(
+            ToolCall(f"cov{i}", "record_coverage",
+                     {"area": a, "status": "gap", "note": "overview only in this run"})
+            for i, a in enumerate(_EXTENDED_AREAS)
+        )),
         Reply(tool_calls=(ToolCall("c2", "finish", {"summary": "Looked at the package."}),)),
     ])
 
