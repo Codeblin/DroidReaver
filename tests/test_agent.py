@@ -263,6 +263,34 @@ def test_gate_disabled_lets_a_bare_finish_end_the_run(state) -> None:
     assert state.events(action="agent.consolidation_nudge") == []
 
 
+def test_gathering_without_consolidating_is_steered(state) -> None:
+    apk = _apk(state)
+    script = [
+        Reply(tool_calls=(_call("apk_inventory", 1, apk=apk), _call("apk_manifest", 2, apk=apk))),  # 2 read-only
+        Reply(tool_calls=(_call("finish", 3, summary="done"),)),
+    ]
+    agent, provider = _agent(state, script, limits=AgentLimits(max_gather_streak=2))
+    result = agent.run()
+    assert result.reason is StopReason.FINISHED
+    assert len(state.events(action="agent.consolidation_cadence")) == 1
+    # The next request carries the steer telling the agent to consolidate.
+    assert "consolidate what you already have" in provider.requests[1].messages[-1].content
+
+
+def test_a_consolidation_action_resets_the_gather_streak(state) -> None:
+    apk = _apk(state)
+    script = [
+        Reply(tool_calls=(_call("apk_inventory", 1, apk=apk),)),  # streak 1
+        lambda req: Reply(tool_calls=(_call("record_observation", 2, title="t", detail="d",
+                                            evidence=[_inv(req, "apk.inventory")]),)),  # resets to 0
+        Reply(tool_calls=(_call("apk_manifest", 3, apk=apk),)),  # streak 1, below the cap
+        Reply(tool_calls=(_call("finish", 4, summary="s"),)),
+    ]
+    agent, _ = _agent(state, script, limits=AgentLimits(max_gather_streak=2))
+    assert agent.run().reason is StopReason.FINISHED
+    assert state.events(action="agent.consolidation_cadence") == []
+
+
 # -- bounded execution -------------------------------------------------------------
 
 

@@ -704,7 +704,7 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             model = AccountedModel(state, provider, pricing=settings.pricing)
             agent = SupervisedAgent(state, model, cancel=cancel, limits=AgentLimits(
                 max_steps=max_steps, max_workers=max_workers, max_parallel_workers=max_parallel,
-                max_finish_nudges=3))
+                max_finish_nudges=3, max_gather_streak=12))
             with console.status("[cyan]Agent working…[/]"):
                 result = agent.run()
         except RunnerBusy as e:
