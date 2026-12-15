@@ -10,6 +10,11 @@ Suggested result fields: invocation ID, tool/version, status, timestamps, bounde
 
 Initial adapters should prioritize read-only application artifact inspection, manifest/configuration parsing, package inventory, code navigation, device readiness and permitted observation collection. Existing tools such as JADX, Apktool, ADB, Frida or MobSF are candidates only where actually present or deliberately added; verify current support rather than assuming it.
 
+The agent reaches a core tool only through such an adapter, never by running it directly. The registry can install and run many tools (Ghidra, radare2, r2frida, Apktool, Androguard, apksigner, zipalign, uber-apk-signer, Objection, Drozer, mitmproxy, and more), but a tool is available to the agent only once a typed adapter wraps it. "Not yet exposed" means the adapter is not written, not that the core cannot run the tool; the maintainer can still run it by hand. Planned adapter groups, each added as its own slice and classified read-only or consequential:
+
+- Native binary analysis (read-only): Ghidra (headless) and radare2 over `.so` libraries and other native artifacts, with bounded tools to list JNI/exported symbols and imports, extract strings, and read a function's disassembly or decompilation. Flutter apps need dedicated handling to recover Dart from `libapp.so`. This closes the native gap left by the DEX-only code tools (blueprint 07, roadmap M9).
+- Exploitation and packaging (consequential, operator-approved, lab-scoped): build and run a proof-of-concept exploit, patch/modify code or resources, repackage (Apktool), re-sign (apksigner / uber-apk-signer / zipalign) and install on an authorized device. These are the least reversible actions and are sequenced last (blueprint 07, roadmap M10).
+
 ## Skill library
 
 Skills are versioned, discoverable and loaded on demand, not mandatory agent classes. A skill should describe when it is relevant, its knowledge references, applicable tools, limitations, expected evidence and safety considerations. Keep descriptions short enough for context-efficient selection. Community contributions should be reviewable and treated as data, not privileged runtime instructions.

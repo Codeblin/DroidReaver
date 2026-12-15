@@ -38,6 +38,14 @@ Add deterministic Markdown/JSON reports, coverage/limitations, progress views, w
 
 Expose carefully selected MCP capabilities, expand providers and refine reliability based on benchmark results. Gate: policy consistency across interfaces, stable compatibility, documented measured limitations.
 
+## M9 — Native binary analysis
+
+Give the agent read-only adapters over native code: Ghidra (headless) and/or radare2 on `.so` libraries, with bounded tools for JNI/exported symbols, imports, strings and per-function disassembly or decompilation, and dedicated handling to recover Dart from Flutter `libapp.so`. Closes the native gap the DEX-only code tools leave (blueprint 04). Gate: native output is stored as artifacts and cited like other evidence; tools are bounded and fail clearly when Ghidra/radare2 is not installed (never auto-installed); nothing executes the analyzed binary.
+
+## M10 — Demonstrated exploitation on authorized targets
+
+The headline capability for authorized black-box engagements (blueprints 01, 07): the agent builds and runs proof-of-concept exploits, patches/modifies the app, repackages (Apktool), re-signs (apksigner / uber-apk-signer / zipalign) and installs on an authorized lab device, chaining the dynamic tooling from M6. Every action is a typed, consequential, operator-approved tool bound to the session scope; the least reversible ones (install, repackage-and-run) surface the exact operation for approval. Gate: no exploitation or packaging action runs outside scope or without an operator approval; every step links to a PoC record and evidence; a success is claimed only with recorded evidence; pause/stop propagate and state-changing actions are never auto-repeated on recovery; a full run against an authorized lab target is audited end to end. Not production targets, not the app's real backend, never a raw shell.
+
 ## Working agreement
 
 Maintain small changes, automated tests and a record of architectural decisions. Do not introduce a dependency merely because it is fashionable. Preserve useful manual functionality. When a design assumption conflicts with repository reality, explain the conflict and propose alternatives instead of blindly applying this blueprint. A milestone is complete only when its acceptance criteria are met or explicitly revised with a documented reason.

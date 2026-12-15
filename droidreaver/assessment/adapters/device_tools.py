@@ -184,14 +184,16 @@ def parse_dumpsys_package(text: str, package: str) -> dict[str, Any] | None:
             out["flags"] = line[len("flags=["):].rstrip("]").split()
         elif line.startswith("privateFlags=["):
             out["private_flags"] = line[len("privateFlags=["):].rstrip("]").split()
-        elif line.startswith("userId="):
+        elif line.startswith(("userId=", "appId=")) and out.get("uid") is None:
+            # Older Android prints userId=, newer prints appId=.
             out["uid"] = _int(line.split("=", 1)[1].split()[0])
         elif line.startswith("firstInstallTime="):
             out["first_install"] = line.split("=", 1)[1]
         elif line.startswith("lastUpdateTime="):
             out["last_update"] = line.split("=", 1)[1]
         elif line.startswith("installerPackageName="):
-            out["installer"] = line.split("=", 1)[1]
+            value = line.split("=", 1)[1].strip()
+            out["installer"] = None if value in ("", "null") else value
     granted = []
     for raw in block:
         m = re.match(r"\s*([A-Za-z0-9_.]+): granted=true", raw)
