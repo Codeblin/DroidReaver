@@ -325,7 +325,7 @@ def test_approval_records_are_append_only(state, device) -> None:
 
 
 def test_schema_is_v10_and_v9_databases_gain_the_tables(state) -> None:
-    assert SCHEMA_VERSION == 10
+    assert SCHEMA_VERSION == 11
     db = sqlite3.connect(state.dir / "state.db")
     try:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
@@ -449,7 +449,7 @@ def test_report_lists_every_request_with_its_decisions_and_result(state, device)
     denied = _request(state, component=".Denied").data["approval_id"]
     state.decide_approval(denied, actor=OPERATOR_ACTOR, approve=False, reason="out of rules")
     report = build_report(state)
-    assert report["format_version"] == "10"
+    assert report["format_version"] == "11"
     assert report["counts"]["approvals"] == 3
     assert report["counts"]["approvals_by_status"] == {"consumed": 1, "denied": 1, "pending": 1}
     text = " ".join(report["limitations"])

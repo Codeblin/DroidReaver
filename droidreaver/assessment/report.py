@@ -23,7 +23,7 @@ from droidreaver.assessment.models import (
 )
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "10"
+REPORT_FORMAT_VERSION = "11"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
@@ -53,31 +53,57 @@ def _section(f: dict[str, Any]) -> str:
     return f["state"]
 
 
-def _resolve_evidence(state: SessionState, ref: str) -> dict[str, Any]:
-    att = state.attachment(ref)
-    if att is not None:
-        return {"id": ref, "type": "attachment", "filename": att["filename"], "note": att["note"],
-                "sha256": att["sha256"], "path": att["path"], "intact": att["intact"]}
-    inv = state.invocation(ref)
-    if inv is not None:
-        return {"id": ref, "type": "invocation", "tool": inv["tool"], "tool_version": inv["tool_version"],
-                "status": inv["status"], "artifacts": inv.get("artifacts", [])}
-    art = state.artifact(ref)
-    if art is not None:
-        return {"id": ref, "type": "artifact", "kind": art.kind, "sha256": art.sha256, "path": art.path,
-                "origin": art.origin, "intact": state.verify_artifact(art)}
-    return {"id": ref, "type": "unresolved"}
+class _Evidence:
+    """Resolves evidence references for one report and re-checks file hashes once each."""
+
+    def __init__(self, state: SessionState) -> None:
+        self.state = state
+        self._intact: dict[str, bool] = {}
+
+    def intact(self, art) -> bool:
+        if art.id not in self._intact:
+            self._intact[art.id] = self.state.verify_artifact(art)
+        return self._intact[art.id]
+
+    def resolve(self, ref: str) -> dict[str, Any]:
+        state = self.state
+        att = state.attachment(ref)
+        if att is not None:
+            return {"id": ref, "type": "attachment", "filename": att["filename"], "note": att["note"],
+                    "sha256": att["sha256"], "path": att["path"], "intact": att["intact"]}
+        inv = state.invocation(ref)
+        if inv is not None:
+            outputs = [state.artifact(a) for a in inv.get("artifacts", [])]
+            return {"id": ref, "type": "invocation", "tool": inv["tool"], "tool_version": inv["tool_version"],
+                    "status": inv["status"], "artifacts": inv.get("artifacts", []),
+                    # A tool's recorded outputs must still be on disk with their hash.
+                    "intact": all(a is not None and self.intact(a) for a in outputs)}
+        art = state.artifact(ref)
+        if art is not None:
+            return {"id": ref, "type": "artifact", "kind": art.kind, "sha256": art.sha256, "path": art.path,
+                    "origin": art.origin, "intact": self.intact(art)}
+        return {"id": ref, "type": "unresolved", "intact": False}
+
+    def problem(self, refs: list[str], base: str | None) -> str | None:
+        """``base`` (the store's own check), else the first cited file that no longer matches its hash."""
+        if base:
+            return base
+        for ref in refs:
+            if not self.resolve(ref)["intact"]:
+                return f"evidence {ref} no longer matches its recorded hash or is missing"
+        return None
 
 
-def _pocs(state: SessionState, finding_id: str) -> list[dict[str, Any]]:
+def _pocs(ev: _Evidence, finding_id: str) -> list[dict[str, Any]]:
     """A finding's PoC records with their results; files and evidence resolved and hash-checked."""
+    state = ev.state
     out = []
     for p in state.pocs(finding_id=finding_id):
         problem = state.poc_evidence_problem(p)
         out.append({
             **p,
-            "files": [_resolve_evidence(state, r) for r in p["files"]],
-            "results": [{**r, "evidence": [_resolve_evidence(state, e) for e in r["evidence"]]}
+            "files": [ev.resolve(r) for r in p["files"]],
+            "results": [{**r, "evidence": [ev.resolve(e) for e in r["evidence"]]}
                         for r in p["results"]],
             "current": p["superseded_by"] is None,
             "evidence_problem": problem,
@@ -95,10 +121,11 @@ def _poc_status(pocs: list[dict[str, Any]]) -> str:
     return "none"
 
 
-def _findings(state: SessionState) -> list[dict[str, Any]]:
+def _findings(ev: _Evidence) -> list[dict[str, Any]]:
+    state = ev.state
     out = []
     for f in state.findings():
-        pocs = _pocs(state, f["id"])
+        pocs = _pocs(ev, f["id"])
         history = state.finding_history(f["id"])
         agent_revs = [h for h in history if h["actor"] != OPERATOR_ACTOR]
         reviewed = f["review"] != Review.UNREVIEWED.value
@@ -109,9 +136,9 @@ def _findings(state: SessionState) -> list[dict[str, Any]]:
                 last_review, previous = h, h["review"]
         out.append({
             **f,
-            "supporting": [_resolve_evidence(state, r) for r in f["supporting"]],
-            "refuting": [_resolve_evidence(state, r) for r in f["refuting"]],
-            "evidence_problem": state.finding_evidence_problem(f),
+            "supporting": [ev.resolve(r) for r in f["supporting"]],
+            "refuting": [ev.resolve(r) for r in f["refuting"]],
+            "evidence_problem": ev.problem(f["supporting"] + f["refuting"], state.finding_evidence_problem(f)),
             "reviewed": reviewed,
             "reviewed_at": last_review["created_at"] if reviewed and last_review else None,
             "review_reason": last_review["reason"] if reviewed and last_review else None,
@@ -191,8 +218,9 @@ def _skills_used(state: SessionState) -> list[dict[str, Any]]:
     return list(seen.values())
 
 
-def _coverage(state: SessionState, depth) -> list[dict[str, Any]]:
+def _coverage(ev: _Evidence, depth) -> list[dict[str, Any]]:
     """Every expected area (recorded or not), then any other recorded area."""
+    state = ev.state
     current = state.coverage()
     expected = profile_for(depth).areas
     out = []
@@ -204,12 +232,12 @@ def _coverage(state: SessionState, depth) -> list[dict[str, Any]]:
             "expected": area_id in expected,
             "status": rec["status"] if rec else "not_recorded",
             "note": rec["note"] if rec else "",
-            "evidence": [_resolve_evidence(state, r) for r in rec["evidence"]] if rec else [],
+            "evidence": [ev.resolve(r) for r in rec["evidence"]] if rec else [],
             "recorded_at": rec["created_at"] if rec else None,
             "evidence_valid": True,
         }
         if rec and rec["evidence"]:
-            row["evidence_valid"] = state.check_evidence(rec["evidence"]) is None
+            row["evidence_valid"] = ev.problem(rec["evidence"], state.check_evidence(rec["evidence"])) is None
         out.append(row)
     return out
 
@@ -227,6 +255,7 @@ def _devices(state: SessionState, serials: tuple[str, ...]) -> list[dict[str, An
 
 
 def build_report(state: SessionState, *, generated_at: str | None = None) -> dict[str, Any]:
+    ev = _Evidence(state)
     with state.snapshot():
         s = state.session()
         invocations = state.invocations()
@@ -236,14 +265,14 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         usage = Ledger(state).summary()
         obs_out = []
         for o in observations:
-            problem = state.check_evidence(o["evidence"])
-            obs_out.append({**o, "evidence": [_resolve_evidence(state, r) for r in o["evidence"]],
+            problem = ev.problem(o["evidence"], state.check_evidence(o["evidence"]))
+            obs_out.append({**o, "evidence": [ev.resolve(r) for r in o["evidence"]],
                             "evidence_valid": problem is None, "evidence_problem": problem})
         apk = [a.to_dict() for a in state.artifacts(kind="apk")]
-        coverage = _coverage(state, s.depth)
+        coverage = _coverage(ev, s.depth)
         skills_used = _skills_used(state)
         workers = _workers(state, observations, usage)
-        findings = _findings(state)
+        findings = _findings(ev)
         attachments = state.attachments()
         approvals = state.approvals()
         devices = _devices(state, s.scope.permitted_devices)
@@ -327,7 +356,10 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
     by_review: dict[str, int] = {}
     by_severity: dict[str, int] = {}
     by_suggested: dict[str, int] = {}
+    matrix: dict[str, dict[str, int]] = {}
     for f in findings:
+        row = matrix.setdefault(f["severity"] or "unrated", {})
+        row[f["section"]] = row.get(f["section"], 0) + 1
         if f["suggested_severity"] and not f["severity"]:
             by_suggested[f["suggested_severity"]] = by_suggested.get(f["suggested_severity"], 0) + 1
         by_state[f["state"]] = by_state.get(f["state"], 0) + 1
@@ -429,6 +461,10 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
             # Agent suggestions on findings the operator has not given a severity (model-written).
             "findings_by_suggested_severity": dict(sorted(by_suggested.items(),
                                                           key=lambda kv: SEVERITY_ORDER[kv[0]])),
+            # Operator severity ("unrated" when none) x report section (verification and review status).
+            "findings_by_severity_and_status": {
+                sev: {k: matrix[sev][k] for k, _ in FINDING_SECTIONS if k in matrix[sev]}
+                for sev in [*SEVERITY_ORDER, "unrated"] if sev in matrix},
             "reviewed_findings": len(findings) - len(unreviewed),
             "unreviewed_findings": len(unreviewed),
             "pocs": len(all_pocs),
@@ -473,7 +509,7 @@ def _md_ref(e: dict[str, Any]) -> str:
         return (f"`{e['id']}` ({_md_escape(e['filename'])}, sha256 `{(e['sha256'] or '')[:16]}…`"
                 + ("" if e["intact"] else ", MODIFIED OR MISSING") + ")")
     if e["type"] == "invocation":
-        return f"`{e['id']}` ({e['tool']})"
+        return f"`{e['id']}` ({e['tool']}{'' if e['intact'] else ', OUTPUT MODIFIED OR MISSING'})"
     if e["type"] == "artifact":
         return f"`{e['id']}` ({e['kind']}{'' if e['intact'] else ', MODIFIED OR MISSING'})"
     return f"`{e['id']}` (does not resolve)"
@@ -735,6 +771,10 @@ def render_markdown(report: dict[str, Any]) -> str:
                   f"{_md_escape(f['suggested_severity_rationale'])}")
             if f["cvss"]:
                 w(f"CVSS vector *(entered by the tester, not scored by DroidReaver)*: `{f['cvss']}`")
+            if f["impact"]:
+                w(f"Impact *(tester)*: {_md_escape(f['impact'])}")
+            if f["remediation"]:
+                w(f"Remediation *(tester)*: {_md_escape(f['remediation'])}")
             w("")
             w("*Model-written claim:*")
             w("")
@@ -748,7 +788,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             for label, refs in (("Supporting evidence", f["supporting"]), ("Refuting evidence", f["refuting"])):
                 if refs:
                     w(f"{label}: " + ", ".join(
-                        f"`{e['id']}`" + (f" ({e['tool']})" if e["type"] == "invocation" else
+                        f"`{e['id']}`" + (f" ({e['tool']}{'' if e['intact'] else ', OUTPUT MODIFIED OR MISSING'})"
+                                          if e["type"] == "invocation" else
                                           f" ({e['kind']}{'' if e['intact'] else ', MODIFIED OR MISSING'})"
                                           if e["type"] == "artifact" else " (does not resolve)")
                         for e in refs))
@@ -762,7 +803,10 @@ def render_markdown(report: dict[str, Any]) -> str:
 
     w("## Observations (unverified)")
     w("")
-    if not report["observations"]:
+    if not report.get("observations_included", True):
+        w(f"Left out of this client report ({report['counts']['observations']} recorded).")
+        w("")
+    elif not report["observations"]:
         w("None recorded.")
         w("")
     for i, o in enumerate(report["observations"], 1):
@@ -779,7 +823,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         for ev in o["evidence"]:
             if ev["type"] == "invocation":
                 w(f"- `{ev['id']}` — `{ev['tool']}` v{ev['tool_version']}, {ev['status']}"
-                  + (f"; outputs {', '.join(f'`{a}`' for a in ev['artifacts'])}" if ev["artifacts"] else ""))
+                  + (f"; outputs {', '.join(f'`{a}`' for a in ev['artifacts'])}" if ev["artifacts"] else "")
+                  + ("" if ev["intact"] else "; OUTPUT MODIFIED OR MISSING"))
             elif ev["type"] == "artifact":
                 w(f"- `{ev['id']}` — {ev['kind']} `{ev['path']}`, sha256 `{ev['sha256'][:16]}…`, "
                   f"{'intact' if ev['intact'] else 'MODIFIED OR MISSING'}")
@@ -839,13 +884,14 @@ def render_markdown(report: dict[str, Any]) -> str:
         w("")
 
     u = report["usage"]
-    lim = u["limits"]
-    w("## Model usage")
-    w("")
-    w(f"- Calls: {', '.join(f'{k} {v}' for k, v in u['calls_by_status'].items()) or 'none'}")
-    w(f"- Tokens charged: {u['settled_tokens']:,} (input {u['input_tokens']:,}, output {u['output_tokens']:,})")
-    w(f"- Cost: ${u['settled_cost_usd']}" + (f" of ${lim['max_cost_usd']}" if lim["max_cost_usd"] else ""))
-    w("")
+    if u is not None:  # left out of client reports
+        lim = u["limits"]
+        w("## Model usage")
+        w("")
+        w(f"- Calls: {', '.join(f'{k} {v}' for k, v in u['calls_by_status'].items()) or 'none'}")
+        w(f"- Tokens charged: {u['settled_tokens']:,} (input {u['input_tokens']:,}, output {u['output_tokens']:,})")
+        w(f"- Cost: ${u['settled_cost_usd']}" + (f" of ${lim['max_cost_usd']}" if lim["max_cost_usd"] else ""))
+        w("")
 
     w("## Appendix: tool invocations")
     w("")

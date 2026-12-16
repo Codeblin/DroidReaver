@@ -634,3 +634,26 @@ No new dependency, no schema change; it reuses `max_finish_nudges` (the CLI sets
 - The empty-handed gate forces the agent to record *something* or explicitly say the app is clean; it cannot judge whether what it records is right. That is the model's job, which is why the experiment matters before more loop work.
 - The cadence nudge counts read-only calls run-wide, not per coverage area (tool calls are not tagged with an area). A true **per-area** cap (plan piece B) still needs area-tagged tool calls, which is not a small change; it is deferred until the experiment shows whether it is worth the plumbing.
 - Gap reporting (piece D) already exists in the report's coverage section.
+
+## M7 slice 3 — client-grade report, DOCX and HTML (on `feat/m7-slice3-html-report`, not merged)
+
+The maintainer asked for the client report as PDF or DOCX. DOCX is built with the standard library (zipfile + WordprocessingML), so no dependency; HTML shares the same layout and prints to PDF from a browser. A one-command `--format pdf` (slice 4) is still open: the plan's option 4 (drive an installed Edge/Chrome headless) keeps the core dependency-free.
+
+| Piece | Where |
+|---|---|
+| One document model in the blueprint 10 order (cover, executive summary, scope/assumptions/limitations, methodology, application context, finding summary, detailed findings, PoC evidence, coverage and outstanding work, appendices), rendered by `render_html` and `render_docx`, so both formats say the same thing | `droidreaver/assessment/client_report.py` |
+| `for_audience`: `client` refuses while findings are unreviewed or the session is running/stopping (human review before delivery), omits observations (unless asked), agent summary, worker notes, revision history and model cost, redacts every text with the provider redaction patterns, drops local paths and marks each evidence reference restricted. Counts are never edited | `client_report.py` |
+| Tester-written `impact` and `remediation` on finding revisions (schema 11), set with `session review --impact/--remediation`, kept across agent revisions like severity, never in the agent's briefing | `store.py`, `session_cli.py` |
+| Severity × status matrix in the counts; report format 11 | `report.py` |
+| Report evidence re-checks the hash of every tool output it cites (once per artifact per report); a tampered or missing output makes the observation/finding/coverage evidence invalid and adds a limitation. Before, only directly cited artifacts and attachments were hash-checked | `report.py` (`_Evidence`) |
+| `session report --format md|json|html|docx --audience internal|client --classification ... --include-observations`; the rendered file is stored as a session artifact and the event records format, audience and redaction counts | `session_cli.py` |
+
+Gate tests: `tests/test_report_gate.py` (counts match records; every evidence reference resolves or is flagged; paused, stopped, cancelled, empty and budget-exhausted sessions render in all four formats) and `tests/test_client_report.py` (audiences, redaction, restricted evidence, structure order, matrix, HTML self-contained and escaped, DOCX well-formed and byte-for-byte deterministic, CLI). Full suite on Linux: 1358 passed, 27 skipped, 77.3 % coverage. A sample client DOCX was converted with LibreOffice and the HTML printed with Chromium to check the layout.
+
+### Known limitations
+
+- Not opened in Microsoft Word yet; checked with LibreOffice only. Word is stricter about some package details.
+- No table of contents (Word can insert one; a field-based TOC would need Word to update it on open).
+- Redaction is pattern-based (same patterns as provider redaction): it favours recall, and a secret in an unusual format can still pass. Review the client file before delivery.
+- Description, coverage notes and open questions are agent-drafted text shown after review; the report labels them so, it does not rewrite them.
+- No PDF command yet (slice 4).
