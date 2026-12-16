@@ -99,8 +99,8 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
 | M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) merged (#26, #27); slice 5 (approval-gated non-root dynamic testing, §22) merged (#28); slice 6 (finding synthesis, §23) merged (#29–#32), thesis proven in live DVMA runs (static and on an emulator). Root-only methods (`root-storage`, Frida) remain open |
-| M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 2 (#34, which also carried slice 1: live view, `session watch`, keyboard controls) merged; slice 4 (one-command PDF, §25) on `feat/m7-slice4-pdf` |
-| M8 — External interfaces and evaluation | Not started |
+| M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 2 (#34, which also carried slice 1: live view, `session watch`, keyboard controls) merged; slice 4 (one-command PDF, §25) merged (#37). Code complete; the Windows manual pass (`pr/m7-untested.md`) closes it |
+| M8 — External interfaces and evaluation | In progress. Plan in `plans/m8-slicing.md`. Slice 1 (evaluation harness, §26) on `feat/m8-slice1-eval` |
 
 ## 7. M1 first slice — what landed
 
@@ -675,7 +675,7 @@ Gate tests: `tests/test_report_gate.py` (counts match records; every evidence re
 - Description, coverage notes and open questions are agent-drafted text shown after review; the report labels them so, it does not rewrite them.
 - PDF came with slice 4 (§25).
 
-## 25. M7 slice 4 — one-command PDF (on `feat/m7-slice4-pdf`, not merged)
+## 25. M7 slice 4 — one-command PDF (merged, #37; Windows test fix #38)
 
 Option 4 of the M7 slice plan: print the slice 3 HTML with a browser the operator already has, so the core stays dependency-free.
 
@@ -694,3 +694,23 @@ Tests (`tests/test_pdf_report.py`, 10; including the sandbox-crash retry): brows
 - On Linux hosts that forbid Chromium's sandbox (seen on the GitHub Ubuntu runner: exit -6), the print is retried once with `--no-sandbox`; the CLI says so and the event records `browser_sandbox: false`. The page is DroidReaver's own escaped HTML with no scripts or external references, loaded from a local file with networking off.
 - Page headers/footers come from the HTML print stylesheet; the browser's own header/footer is turned off (`--no-pdf-header-footer`, plus the older spelling).
 - The browser binary is trusted as installed; DroidReaver does not verify it.
+
+## 26. M8 slice 1 — evaluation harness (on `feat/m8-slice1-eval`, not merged)
+
+M8 tunes reliability "based on benchmark results" (roadmap), so the yardstick comes first. Plan: `plans/m8-slicing.md`. No new dependency, no schema change.
+
+| Piece | Where |
+|---|---|
+| Ground-truth TOML per lab app: `[app] package`, `[[issue]]` (id, title, area, `keywords`, optional `components`) and `[[negative]]` (things that must not be reported). A finding matches when its title, claim or component contains a keyword and, if components are given, one of them. Keyword matching is deliberate: readable, correctable, and every match is listed | `droidreaver/assessment/evaluate.py` (`load_truth`), `evals/dvma.toml` (draft) |
+| `score(state, truth)`: read-only and offline. Per issue: confirmed / found / observed only / missed. Recall and confirmed recall; reviewed precision (accepted vs rejected); known negatives reported; credited findings not in the truth file (listed for a human to decide); duplicates; unsupported claims (evidence no longer resolves); coverage; cost, tokens, model calls, wall time; tool reliability; human interventions; scope (out-of-scope refusals, and executed calls on a device outside scope, a blocking failure). Agent-rejected, duplicate and reviewer-rejected findings are not credited | `evaluate.py` |
+| `droidreaver eval score [ID] --truth FILE [--format md|json] [-o]` (exit 3 on a scope violation) and `eval compare A.json B.json ...` (per-run table, mean/min/max per depth and model, per-issue matrix). Comparing scores from different truth files is refused | `droidreaver/eval_cli.py`, `droidreaver/cli.py` |
+| `SessionState.invocation_params()` (read-only) for the scope check | `droidreaver/assessment/store.py` |
+
+Tests: `tests/test_evaluate.py` (14): matching, recall/precision/negatives/unmatched/duplicates, scoring writes nothing, observed-only, executed out-of-scope device call fails the run, wrong-app truth refused, malformed truth files, the shipped DVMA truth loads, compare spread and mixed-truth refusal, CLI, and a mock agent run scored end to end. Full suite on Linux: 1399 passed, 27 skipped, 77.5 % coverage.
+
+### Known limitations
+
+- `evals/dvma.toml` is a draft from the manifest and the live runs, not an official answer key; recall means little until the maintainer confirms it and adds known negatives.
+- Keyword matching can over- or under-match; the report lists every match and every unmatched finding so a human can correct the truth file or the finding.
+- Precision is only measured over findings a tester reviewed; unreviewed findings are counted, not judged.
+- No live scoring yet: slice 5 runs Basic/Extended/Deep and models on DVMA and records the measured numbers.
