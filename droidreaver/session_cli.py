@@ -911,11 +911,13 @@ def session_findings(session_id: str | None, state_filter: str | None, history_i
 @click.option("--use-suggested-severity", is_flag=True,
               help="Make the agent's suggested severity yours (--rationale optional)")
 @click.option("--clear-suggestion", is_flag=True, help="Remove the agent's suggested severity")
+@click.option("--impact", default=None, help="Your impact statement for the report (an empty string clears it)")
+@click.option("--remediation", default=None, help="Your remediation advice for the report (an empty string clears it)")
 @click.option("--reason", "-r", required=True, help="Why (recorded in the finding's history)")
 @click.option("--session", "session_id", default=None, help="Session ID (default: the latest session)")
 def session_review(finding_id: str, accept: bool, reject: bool, severity: str | None, rationale: str | None,
                    cvss: str | None, clear_cvss: bool, use_suggested_severity: bool, clear_suggestion: bool,
-                   reason: str, session_id: str | None) -> None:
+                   impact: str | None, remediation: str | None, reason: str, session_id: str | None) -> None:
     """Review a finding (f-...): accept or reject the agent's conclusion, set severity and a CVSS vector.
 
     Every change is a new revision in the finding's append-only history, with
@@ -925,12 +927,15 @@ def session_review(finding_id: str, accept: bool, reject: bool, severity: str | 
     DroidReaver checks the CVSS syntax and stores the vector as written; it
     does not compute a score. If the agent later revises the finding, the
     review lapses and the finding is unreviewed again.
+    --impact and --remediation are your text for the report; they are never
+    shown to the agent and stay when the agent revises the finding.
     """
     if accept and reject:
         raise click.UsageError("use --accept or --reject, not both")
-    if not (accept or reject or severity or cvss or clear_cvss or use_suggested_severity or clear_suggestion):
+    if not (accept or reject or severity or cvss or clear_cvss or use_suggested_severity or clear_suggestion
+            or impact is not None or remediation is not None):
         raise click.UsageError("nothing to record: give --accept, --reject, --severity, --use-suggested-severity, "
-                               "--clear-suggestion, --cvss or --clear-cvss")
+                               "--clear-suggestion, --cvss, --clear-cvss, --impact or --remediation")
     verdict = Review.ACCEPTED.value if accept else Review.REJECTED.value if reject else None
     store, _ = _store()
     session_id = _resolve(store, session_id)
@@ -939,7 +944,8 @@ def session_review(finding_id: str, accept: bool, reject: bool, severity: str | 
             rev = state.review_finding(finding_id, actor=OPERATOR_ACTOR, reason=reason, verdict=verdict,
                                        severity=severity, severity_rationale=rationale, cvss=cvss,
                                        clear_cvss=clear_cvss, use_suggested=use_suggested_severity,
-                                       clear_suggestion=clear_suggestion)
+                                       clear_suggestion=clear_suggestion, impact=impact,
+                                       remediation=remediation)
         except StoreError as e:
             console.print(f"[red]{escape(str(e))}[/]")
             sys.exit(1)
@@ -1272,34 +1278,64 @@ def session_poc_show(poc_id: str, session_id: str | None) -> None:
 
 @session_group.command("report")
 @click.argument("session_id", required=False)
-@click.option("--format", "fmt", type=click.Choice(["md", "json"]), default="md", show_default=True)
+@click.option("--format", "fmt", type=click.Choice(["md", "json", "html", "docx"]), default="md", show_default=True,
+              help="docx and html are the client-grade layout; docx needs --output")
+@click.option("--audience", type=click.Choice(["internal", "client"]), default="internal", show_default=True,
+              help="client: refuses while findings are unreviewed, leaves out working notes, redacts secrets "
+                   "and marks evidence restricted")
+@click.option("--classification", default="Confidential", show_default=True,
+              help="Classification shown on the cover and footer")
+@click.option("--include-observations", is_flag=True,
+              help="With --audience client: also list the unverified observations in an appendix")
 @click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the report to this file")
-def session_report(session_id: str | None, fmt: str, output: Path | None) -> None:
+def session_report(session_id: str | None, fmt: str, audience: str, classification: str,
+                   include_observations: bool, output: Path | None) -> None:
     """Render a report from the session's records (no model involved).
 
     The report is stored in the session as an artifact and printed, or written
-    to --output.
+    to --output. For a client deliverable use --format docx (or html, then the
+    browser's Print to PDF) with --audience client.
     """
+    from droidreaver.assessment.client_report import ReportGateError, for_audience, render_docx, render_html
     from droidreaver.assessment.models import Event
     from droidreaver.assessment.report import build_report, render_markdown
 
+    if fmt == "docx" and output is None:
+        raise click.UsageError("--format docx writes a binary file: give --output report.docx")
+    if include_observations and audience != "client":
+        raise click.UsageError("--include-observations goes with --audience client (internal reports always "
+                               "include observations)")
     store, _ = _store()
     session_id = _resolve(store, session_id)
     with _open(store, session_id) as state:
-        report = build_report(state)
-        text = render_markdown(report) if fmt == "md" else json.dumps(report, indent=2, sort_keys=True) + "\n"
+        try:
+            report = for_audience(build_report(state), audience, include_observations=include_observations,
+                                  classification=classification)
+        except ReportGateError as e:
+            console.print(f"[red]Client report refused:[/] {escape(str(e))}")
+            sys.exit(1)
+        if fmt == "md":
+            data = render_markdown(report).encode("utf-8")
+        elif fmt == "json":
+            data = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        elif fmt == "html":
+            data = render_html(report).encode("utf-8")
+        else:
+            data = render_docx(report)
         ref = state.store_bytes(
-            text.encode("utf-8"),
-            filename=f"report.{fmt}",
+            data,
+            filename=f"report-{audience}.{fmt}" if audience != "internal" else f"report.{fmt}",
             kind="report",
             origin="operator",
             session_id=report["session"]["id"],
         )
         state.add_event(Event(session_id=report["session"]["id"], actor="operator", action="report.rendered",
-                              result="ok", correlation_id=ref.id, data={"format": fmt, "counts": report["counts"]}))
+                              result="ok", correlation_id=ref.id,
+                              data={"format": fmt, "audience": audience, "counts": report["counts"],
+                                    "redactions": report["redactions"]}))
     if output:
-        output.write_text(text, encoding="utf-8")
+        output.write_bytes(data)
         console.print(f"Report written to {output} [dim](artifact {ref.id})[/]")
     else:
-        click.echo(text, nl=False)
+        click.echo(data.decode("utf-8"), nl=False)
