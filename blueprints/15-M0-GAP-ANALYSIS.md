@@ -99,7 +99,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
 | M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) merged (#26, #27); slice 5 (approval-gated non-root dynamic testing, §22) merged (#28); slice 6 (finding synthesis, §23) merged (#29–#32), thesis proven in live DVMA runs (static and on an emulator). Root-only methods (`root-storage`, Frida) remain open |
-| M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 1 (live view and `session watch`) and slice 2 (keyboard controls) on their branches; slice 4 (one-command PDF) open |
+| M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 2 (#34, which also carried slice 1: live view, `session watch`, keyboard controls) merged; slice 4 (one-command PDF, §25) on `feat/m7-slice4-pdf` |
 | M8 — External interfaces and evaluation | Not started |
 
 ## 7. M1 first slice — what landed
@@ -673,4 +673,24 @@ Gate tests: `tests/test_report_gate.py` (counts match records; every evidence re
 - No table of contents (Word can insert one; a field-based TOC would need Word to update it on open).
 - Redaction is pattern-based (same patterns as provider redaction): it favours recall, and a secret in an unusual format can still pass. Review the client file before delivery.
 - Description, coverage notes and open questions are agent-drafted text shown after review; the report labels them so, it does not rewrite them.
-- No PDF command yet (slice 4).
+- PDF came with slice 4 (§25).
+
+## 25. M7 slice 4 — one-command PDF (on `feat/m7-slice4-pdf`, not merged)
+
+Option 4 of the M7 slice plan: print the slice 3 HTML with a browser the operator already has, so the core stays dependency-free.
+
+| Piece | Where |
+|---|---|
+| `find_browser`: `--browser PATH`, then `DROIDREAVER_BROWSER`, then `msedge` / `chrome` / `google-chrome` / `chromium` on PATH, then the usual install folders (Program Files and LocalAppData on Windows, /Applications on macOS). A named browser that does not exist is an error, not a silent fallback. Never installs anything | `droidreaver/assessment/pdf.py` |
+| `html_to_pdf`: writes the HTML to a private temp folder and runs the browser through `proc.run_argv` (argv list, 120 s timeout, process tree killed) with `--headless`, a throwaway `--user-data-dir`, extensions/sync/component updates/background networking off and `--print-to-pdf`; `--no-sandbox` only when running as root on Linux. The output must start with `%PDF-`, otherwise the browser's own last lines are reported | `pdf.py` |
+| `session report --format pdf -o FILE [--browser PATH]`, any audience; the PDF is stored as a report artifact and the `report.rendered` event names the browser. Without a browser the command exits 2 and points to `--browser`, `--format docx` or `html` | `droidreaver/session_cli.py` |
+| Threat model: what the PDF path runs and that nothing leaves the host | `THREAT_MODEL.md` |
+
+Tests (`tests/test_pdf_report.py`, 10; including the sandbox-crash retry): browser discovery order and refusal; argv is headless/offline with a throwaway profile; a browser that writes nothing or a non-PDF is an error; a hanging browser is killed; the CLI needs `--output` and a browser; a fake browser path stores the artifact and event; a real Chromium prints the client report (skipped where none is installed). A sample client PDF was printed with Chromium on Linux and checked visually.
+
+### Known limitations
+
+- Not run with Edge or Chrome on Windows yet; only Chromium on Linux. The Windows install-folder lookup is untested.
+- On Linux hosts that forbid Chromium's sandbox (seen on the GitHub Ubuntu runner: exit -6), the print is retried once with `--no-sandbox`; the CLI says so and the event records `browser_sandbox: false`. The page is DroidReaver's own escaped HTML with no scripts or external references, loaded from a local file with networking off.
+- Page headers/footers come from the HTML print stylesheet; the browser's own header/footer is turned off (`--no-pdf-header-footer`, plus the older spelling).
+- The browser binary is trusted as installed; DroidReaver does not verify it.

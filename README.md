@@ -342,6 +342,7 @@ Read-only static analysis of an APK you are authorized to test, by a model you c
 | `droidreaver session run [ID] --workers 3 --parallel 2` | Let the agent delegate tasks to up to 3 workers, at most 2 running at the same time |
 | `droidreaver session pause [ID]` | Pause a running session from another terminal; the agent and its workers stop at their next step |
 | `droidreaver session watch [ID]` | Watch a run live from another terminal: budget, steps, workers, findings, coverage, pending approvals and recent activity (`--once` prints one frame). Keys: `p` pause, `s` stop, `a` approvals (`y` approve / `n` deny, each asks first), `w` workers, `f` findings, `q` quit watching. `session run` shows the same view and keys in a terminal; `--plain` turns it off |
+| `droidreaver session report [ID] --format pdf -o report.pdf [--audience client]` | Client-grade PDF, printed by an Edge, Chrome or Chromium you already have (headless, offline); `--browser PATH` picks one. DroidReaver never installs a browser |
 | `droidreaver session findings [ID] [--state confirmed] [--history f-...]` | List the agent's findings and their state, or every revision of one finding |
 | `droidreaver session resolve q-... --resolution "..."` | Answer an open question; the agent sees the answer on its next run |
 | `droidreaver session review f-... --accept --severity high --rationale "..." --reason "..."` | Review a finding: `--accept` or `--reject` the agent's conclusion, set a severity (critical, high, medium, low, info) and optionally a CVSS 3.1 or 4.0 vector with `--cvss` |
