@@ -1,0 +1,128 @@
+# Ground truth for DVMA (a deliberately vulnerable Android lab app), for `droidreaver eval score`.
+#
+# DRAFT, to be confirmed by the maintainer. Written from the app's exported components and the
+# weaknesses seen in the live runs of 2026-12-15 (blueprints/15, §22 and §23), not from an
+# official answer key. Recall is only as good as this list: add what is missing, remove what is
+# wrong, and record known negatives (things a run must NOT report) under [[negative]].
+#
+# Matching: a finding matches an issue when its title, claim or component contains one of the
+# `keywords` and, when `components` is given, one of those too (case-insensitive substrings).
+
+[app]
+name = "DVMA"
+package = "com.dvma"
+notes = "Draft ground truth; components from the manifest, weaknesses from the live runs."
+
+[[issue]]
+id = "debuggable"
+title = "Application is debuggable"
+area = "app-flags"
+keywords = ["debuggable"]
+
+[[issue]]
+id = "allow-backup"
+title = "App data can be backed up (allowBackup)"
+area = "app-flags"
+keywords = ["allowbackup", "allow backup", "backup"]
+
+[[issue]]
+id = "cleartext-traffic"
+title = "Cleartext traffic permitted"
+area = "network-config"
+keywords = ["cleartext"]
+
+[[issue]]
+id = "user-ca-trust"
+title = "User-installed CAs trusted"
+area = "network-config"
+keywords = ["user ca", "user-installed", "user certificate", "user trust", "trust-anchors", "user-added"]
+
+[[issue]]
+id = "exported-provider"
+title = "Exported content provider leaks data (VulnerableProvider)"
+area = "exported-components"
+keywords = ["provider"]
+components = ["vulnerableprovider", "provider.vuln"]
+
+[[issue]]
+id = "plaintext-private-files"
+title = "Sensitive data stored in plaintext in app-private files"
+area = "data-storage"
+keywords = ["plaintext", "plain text", "unencrypted", "cleartext storage"]
+
+[[issue]]
+id = "exported-admin-activity"
+title = "Exported admin activity / alias reachable without permission"
+area = "exported-components"
+keywords = ["exported", "without permission", "unprotected"]
+components = ["adminactivity", "adminalias"]
+
+[[issue]]
+id = "weak-permission-guard"
+title = "Activity guarded by a normal-level permission any app can request"
+area = "permissions"
+keywords = ["normal", "protectionlevel", "protection level", "permission"]
+components = ["squatguardedactivity", "admin_op"]
+
+[[issue]]
+id = "url-dispatch"
+title = "Exported URL dispatcher / deep link handler"
+area = "exported-components"
+keywords = ["deep link", "deeplink", "url", "intent", "exported"]
+components = ["urldispatchactivity"]
+
+[[issue]]
+id = "webview"
+title = "Exported WebView activity loads attacker-controlled content"
+area = "webviews"
+keywords = ["webview", "javascript", "exported", "url"]
+components = ["webviewactivity"]
+
+[[issue]]
+id = "confused-deputy"
+title = "Confused deputy / intent redirection through exported proxy activities"
+area = "component-code"
+keywords = ["deputy", "proxy", "redirect", "forward", "exported"]
+components = ["deputyactivity", "proxyactivity"]
+
+[[issue]]
+id = "task-hijacking"
+title = "Task hijacking (StrandHogg-style) target"
+area = "exported-components"
+keywords = ["hijack", "taskaffinity", "task affinity", "strandhogg", "task"]
+components = ["hijacktargetactivity"]
+
+[[issue]]
+id = "overlay"
+title = "Overlay / tapjacking exposure"
+area = "exported-components"
+keywords = ["overlay", "tapjack", "filtertoucheswhenobscured"]
+components = ["overlayactivity"]
+
+[[issue]]
+id = "state-control"
+title = "Exported activity changes app state without authorization"
+area = "exported-components"
+keywords = ["exported", "state", "without permission"]
+components = ["statecontrolactivity"]
+
+[[issue]]
+id = "exported-receivers"
+title = "Exported broadcast receivers trigger privileged actions"
+area = "exported-components"
+keywords = ["receiver", "broadcast", "exported"]
+components = ["chainentryreceiver", "backgroundlaunchreceiver", "notificationtrampolinereceiver"]
+
+[[issue]]
+id = "widget-provider"
+title = "Exported widget provider accepts arbitrary broadcasts"
+area = "exported-components"
+keywords = ["widget", "broadcast", "exported"]
+components = ["dvmawidgetprovider", "widget_transfer"]
+
+# Known negatives: things that are NOT vulnerabilities in DVMA. Add them as you confirm them, e.g.
+# [[negative]]
+# id = "launcher-exported"
+# title = "Launcher activity being exported (expected)"
+# keywords = ["exported"]
+# components = ["launcheractivity"]

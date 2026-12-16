@@ -776,6 +776,11 @@ class SessionState:
     def _invocation_from_row(row: sqlite3.Row) -> dict[str, Any]:
         return {**json.loads(row["result_json"]), "actor": row["actor"]}
 
+    def invocation_params(self) -> dict[str, dict[str, Any]]:
+        """The parameters each invocation was called with, by invocation ID (for evaluation)."""
+        rows = self._conn.execute("SELECT id, params_json FROM tool_invocations")
+        return {r["id"]: json.loads(r["params_json"]) for r in rows}
+
     def invocations(self) -> list[dict[str, Any]]:
         rows = self._conn.execute("SELECT result_json, actor FROM tool_invocations ORDER BY started_at, rowid")
         return [self._invocation_from_row(r) for r in rows]
