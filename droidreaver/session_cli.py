@@ -347,9 +347,14 @@ def session_watch(session_id: str | None, interval: float, once: bool) -> None:
     Shows budget, steps, workers, findings, coverage, pending approvals and
     recent activity, refreshed from the session's records. It only reads: it
     never takes the runner lock or changes the session, so it is safe to run
-    in a second terminal next to `session run` or `assess`. Ctrl+C stops
-    watching; the run continues. Use `session pause` or `session stop` to
-    control the run.
+    in a second terminal next to `session run` or `assess`. Ctrl+C or q stops
+    watching; the run continues.
+
+    Keys: p pauses the run, s stops it (asks first), a lists pending approvals
+    (y approves, n denies, each asks first), w shows workers (task, areas,
+    recent tools, summary), f lists findings. Controls use the same records as
+    `session pause/stop/approve/deny`: the agent sees a pause or stop before its
+    next step, and an approved action runs once when the session is resumed.
     """
     import time
 
@@ -368,14 +373,21 @@ def session_watch(session_id: str | None, interval: float, once: bool) -> None:
 
     from rich.live import Live
 
+    from droidreaver.assessment.live_controls import LiveController
+    from droidreaver.keys import KeyReader
+
     try:
-        with Live(render(snap), console=console, refresh_per_second=4) as live, \
-                LiveObserver(session_dir, live, interval=interval) as observer:
-            while observer.last is None or observer.last["active"]:
+        with KeyReader() as keys, Live(render(snap), console=console, refresh_per_second=4) as live, \
+                LiveObserver(session_dir, live, interval=interval, controller=LiveController(allow_quit=True),
+                             keys=keys) as observer:
+            while not observer.quit and (observer.last is None or observer.last["active"]):
                 time.sleep(0.2)
     except KeyboardInterrupt:
         console.print("[yellow]Stopped watching.[/] The run continues; "
                       f"[cyan]droidreaver session pause {session_id}[/] or [cyan]session stop[/] controls it.")
+        return
+    if observer.quit:
+        console.print("Stopped watching. The run continues unless you paused or stopped it.")
         return
     run = (observer.last or {}).get("run") or {}
     console.print(f"Run ended: {run.get('reason') or 'stopped'}. "
@@ -673,8 +685,9 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
     `session stop` from another terminal, or Ctrl+C, also stops running workers.
 
     In a terminal the run shows a live view (budget, steps, workers, findings,
-    coverage, recent activity); `session watch` shows the same view from
-    another terminal. Use --plain for a spinner only.
+    coverage, recent activity) with keys: p pause, s stop, a approvals, w
+    workers, f findings (see `session watch --help`). `session watch` shows the
+    same view from another terminal. Use --plain for a spinner only.
     """
     import signal
 
@@ -764,9 +777,12 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                 from rich.live import Live
 
                 from droidreaver.assessment.live import LiveObserver
+                from droidreaver.assessment.live_controls import LiveController
+                from droidreaver.keys import KeyReader
 
-                with Live(Text("Starting the agent…", style="cyan"), console=console, refresh_per_second=4,
-                          transient=False) as live, LiveObserver(state.dir, live):
+                with KeyReader() as keys, Live(Text("Starting the agent…", style="cyan"), console=console,
+                                               refresh_per_second=4, transient=False) as live, \
+                        LiveObserver(state.dir, live, controller=LiveController(), keys=keys):
                     result = agent.run()
         except RunnerBusy as e:
             console.print(f"[red]{escape(str(e))}[/]")

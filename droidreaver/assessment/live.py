@@ -13,6 +13,7 @@ APK; they are rendered as plain text, never as markup.
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -120,6 +121,7 @@ def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = 
         observations = state.observations()
         coverage = state.coverage()
         pending = state.approvals(status=ApprovalStatus.PENDING.value)
+        invocations = state.invocations() if workers else []
 
     run: dict[str, Any] | None = None
     for e in events:
@@ -169,7 +171,14 @@ def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = 
             "limit_tokens": limits.get("max_tokens"),
         },
         "workers": [{"id": w["id"], "status": w["status"], "objective": _cap(w["objective"], 60),
-                     "steps": w["steps"], "max_steps": w["max_steps"]} for w in workers],
+                     "task": _cap(w["objective"], 400), "areas": list(w.get("areas") or []),
+                     "steps": w["steps"], "max_steps": w["max_steps"], "stop_reason": w.get("stop_reason") or "",
+                     "summary": _cap(w.get("summary"), 400),
+                     "recent_tools": [f"{r['tool']} -> {r['status']}" for r in invocations
+                                      if r.get("actor") == w["id"]][-5:]} for w in workers],
+        "finding_list": [{"id": f["id"], "state": f["state"], "severity": f.get("severity"),
+                          "suggested_severity": f.get("suggested_severity"), "review": f.get("review"),
+                          "title": _cap(f.get("title"), 120)} for f in findings][-50:],
         "findings": {"total": len(findings), "by_state": by_state, "unreviewed": unreviewed,
                      "by_severity": {k: by_severity[k] for k in _SEVERITY_ORDER if k in by_severity},
                      "by_suggested_severity": {k: by_suggested[k] for k in _SEVERITY_ORDER if k in by_suggested}},
@@ -178,7 +187,8 @@ def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = 
                      "recorded": sum(1 for a in expected if a in coverage),
                      "by_status": _count(coverage[a]["status"] for a in expected if a in coverage),
                      "unrecorded": [a for a in expected if a not in coverage]},
-        "pending_approvals": [{"id": a["id"], "tool": a.get("tool", "?")} for a in pending],
+        "pending_approvals": [{"id": a["id"], "tool": a.get("tool", "?"), "device": a.get("device") or "",
+                               "preview": _cap(a.get("preview"), 300)} for a in pending],
         "recent": [{"ts": e.ts, "actor": e.actor, "text": _feed_line(e)} for e in feed[-recent:]],
     }
 
@@ -217,7 +227,7 @@ def _budget_text(b: dict[str, Any]) -> str:
     return "  ".join(parts)
 
 
-def render(snap: dict[str, Any]):
+def render(snap: dict[str, Any], *, pane: Any = None, footer: Any = None):
     """A rich renderable for one snapshot. Untrusted strings are never parsed as markup."""
     s, run = snap["session"], snap["run"]
     head = Text()
@@ -289,17 +299,28 @@ def render(snap: dict[str, Any]):
     parts.append(Panel(feed, title="Recent activity", border_style="dim"))
     if c["unrecorded"] and snap["active"]:
         parts.append(Text("Not yet recorded: " + ", ".join(c["unrecorded"]), style="dim"))
+    if pane is not None:
+        parts.append(pane)
+    if footer is not None:
+        parts.append(footer)
     return Panel(Group(*parts), border_style="cyan" if snap["active"] else "yellow")
 
 
 class LiveObserver:
-    """Refresh a ``rich.live.Live`` from a session, on its own thread and connection."""
+    """Refresh a ``rich.live.Live`` from a session, on its own thread and connection.
 
-    def __init__(self, session_dir: Path, live, *, interval: float = 1.0) -> None:
+    With a ``controller`` and a ``keys`` reader, the same thread also reads keys and
+    hands them to the controller, which acts through this thread's connection.
+    """
+
+    def __init__(self, session_dir: Path, live, *, interval: float = 1.0, controller=None, keys=None) -> None:
         self.session_dir = Path(session_dir)
         self.live = live
         self.interval = interval
+        self.controller = controller
+        self.keys = keys
         self.last: dict[str, Any] | None = None
+        self.quit = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="droidreaver-live", daemon=True)
 
@@ -311,6 +332,34 @@ class LiveObserver:
         self._stop.set()
         self._thread.join(timeout=max(self.interval * 3, 2.0))
 
+    def _frame(self, state: SessionState) -> None:
+        try:
+            self.last = snapshot(state)
+            if self.controller is None:
+                self.live.update(render(self.last))
+            else:
+                self.live.update(render(self.last, pane=self.controller.pane(self.last),
+                                        footer=self.controller.footer()))
+        except Exception:  # noqa: BLE001 - a busy or mid-migration read; try again next tick
+            pass
+
+    def _wait(self, state: SessionState) -> None:
+        """Wait one interval; with keys, poll them and redraw after each one handled."""
+        if self.controller is None or self.keys is None or not getattr(self.keys, "enabled", False):
+            self._stop.wait(self.interval)
+            return
+        end = time.monotonic() + self.interval
+        while not self._stop.is_set() and time.monotonic() < end:
+            key = self.keys.read(0.05)
+            if key is None:
+                continue
+            try:
+                if self.controller.handle(key, state, self.last or {}):
+                    self.quit = True
+            except Exception as e:  # noqa: BLE001 - a refused action must not break the view
+                self.controller.message = f"error: {e}"
+            self._frame(state)
+
     def _loop(self) -> None:
         try:
             state = SessionState(self.session_dir)
@@ -319,13 +368,9 @@ class LiveObserver:
         try:
             while True:
                 stopping = self._stop.is_set()
-                try:
-                    self.last = snapshot(state)
-                    self.live.update(render(self.last))
-                except Exception:  # noqa: BLE001 - a busy or mid-migration read; try again next tick
-                    pass
+                self._frame(state)
                 if stopping:
                     break
-                self._stop.wait(self.interval)  # a stop request still gets one final frame
+                self._wait(state)  # a stop request still gets one final frame
         finally:
             state.close()
