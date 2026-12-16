@@ -99,7 +99,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
 | M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) merged (#26, #27); slice 5 (approval-gated non-root dynamic testing, §22) merged (#28); slice 6 (finding synthesis, §23) merged (#29–#32), thesis proven in live DVMA runs (static and on an emulator). Root-only methods (`root-storage`, Frida) remain open |
-| M7 — Reporting and terminal UX | Not started |
+| M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 1 (live view and `session watch`) and slice 2 (keyboard controls) on their branches; slice 4 (one-command PDF) open |
 | M8 — External interfaces and evaluation | Not started |
 
 ## 7. M1 first slice — what landed
@@ -651,3 +651,26 @@ So the loop changes alone (coverage gate, gather cadence, dynamic steering, empt
 - Gap reporting (piece D) already exists in the report's coverage section.
 - Root-only validation methods (`root-storage`, Frida) remain open for a later M6 slice.
 - Next: M7 (reporting and terminal UX).
+
+## 24. M7 slice 3 — client-grade report, DOCX and HTML (merged, #33)
+
+The maintainer asked for the client report as PDF or DOCX. DOCX is built with the standard library (zipfile + WordprocessingML), so no dependency; HTML shares the same layout and prints to PDF from a browser. A one-command `--format pdf` (slice 4) is still open: the plan's option 4 (drive an installed Edge/Chrome headless) keeps the core dependency-free.
+
+| Piece | Where |
+|---|---|
+| One document model in the blueprint 10 order (cover, executive summary, scope/assumptions/limitations, methodology, application context, finding summary, detailed findings, PoC evidence, coverage and outstanding work, appendices), rendered by `render_html` and `render_docx`, so both formats say the same thing | `droidreaver/assessment/client_report.py` |
+| `for_audience`: `client` refuses while findings are unreviewed or the session is running/stopping (human review before delivery), omits observations (unless asked), agent summary, worker notes, revision history and model cost, redacts every text with the provider redaction patterns, drops local paths and marks each evidence reference restricted. Counts are never edited | `client_report.py` |
+| Tester-written `impact` and `remediation` on finding revisions (schema 11), set with `session review --impact/--remediation`, kept across agent revisions like severity, never in the agent's briefing | `store.py`, `session_cli.py` |
+| Severity × status matrix in the counts; report format 11 | `report.py` |
+| Report evidence re-checks the hash of every tool output it cites (once per artifact per report); a tampered or missing output makes the observation/finding/coverage evidence invalid and adds a limitation. Before, only directly cited artifacts and attachments were hash-checked | `report.py` (`_Evidence`) |
+| `session report --format md|json|html|docx --audience internal|client --classification ... --include-observations`; the rendered file is stored as a session artifact and the event records format, audience and redaction counts | `session_cli.py` |
+
+Gate tests: `tests/test_report_gate.py` (counts match records; every evidence reference resolves or is flagged; paused, stopped, cancelled, empty and budget-exhausted sessions render in all four formats) and `tests/test_client_report.py` (audiences, redaction, restricted evidence, structure order, matrix, HTML self-contained and escaped, DOCX well-formed and byte-for-byte deterministic, CLI). Full suite on Linux: 1358 passed, 27 skipped, 77.3 % coverage. A sample client DOCX was converted with LibreOffice and the HTML printed with Chromium to check the layout.
+
+### Known limitations
+
+- Not opened in Microsoft Word yet; checked with LibreOffice only. Word is stricter about some package details.
+- No table of contents (Word can insert one; a field-based TOC would need Word to update it on open).
+- Redaction is pattern-based (same patterns as provider redaction): it favours recall, and a secret in an unusual format can still pass. Review the client file before delivery.
+- Description, coverage notes and open questions are agent-drafted text shown after review; the report labels them so, it does not rewrite them.
+- No PDF command yet (slice 4).

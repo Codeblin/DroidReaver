@@ -238,7 +238,7 @@ def test_v7_databases_upgrade_to_current(state) -> None:
     for _ in range(2):  # idempotent
         with SessionState(state.dir) as reopened:
             version = reopened._conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
-            assert version == str(SCHEMA_VERSION) == "10"
+            assert version == str(SCHEMA_VERSION) == "11"
             f = reopened.finding(fid)
             assert (f["review"], f["severity"], f["severity_rationale"], f["cvss"]) == ("unreviewed", None, "", None)
     with SessionState(state.dir) as reopened:
@@ -306,7 +306,7 @@ def test_report_sections_follow_review_and_severity(state) -> None:
     state.review_finding(disputed, actor=OPERATOR_ACTOR, reason="debug flavour only", verdict="rejected")
 
     report = build_report(state)
-    assert report["format_version"] == "10" and report["draft"] is True
+    assert report["format_version"] == "11" and report["draft"] is True
     c = report["counts"]
     assert c["findings"] == 5 and c["reviewed_findings"] == 3 and c["unreviewed_findings"] == 2
     assert c["confirmed_findings"] == 4 and c["confirmed_reviewed_findings"] == 2
