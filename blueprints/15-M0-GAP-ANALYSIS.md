@@ -98,8 +98,8 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M3 — Single supervised agent | Merged (#12); gate met (see §9) |
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
-| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) merged (#26); slice 5 (approval-gated non-root dynamic testing, §22) on `feat/m6-slice5-dynamic-testing`; slices 6–7 not started |
-| M7 — Reporting and terminal UX | Not started |
+| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) merged (#26, #27); slice 5 (approval-gated non-root dynamic testing, §22) merged (#28); slice 6 (finding synthesis, §23) merged (#29–#32), thesis proven in live DVMA runs (static and on an emulator). Root-only methods (`root-storage`, Frida) remain open |
+| M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 1 (live view and `session watch`) and slice 2 (keyboard controls) on their branches; slice 4 (one-command PDF) open |
 | M8 — External interfaces and evaluation | Not started |
 
 ## 7. M1 first slice — what landed
@@ -616,7 +616,7 @@ The map is advisory steering only; it never changes scope, the capability probe,
 
 Tests: three new tests in `tests/test_device_actions.py` (a gap in a validatable area is hinted; no hint for an area the method cannot validate; no hint without a device). Full suite on Linux: 1326 passed, 27 skipped, 76.3 % coverage.
 
-### Increment 4: the empty-handed finish gate (on `feat/m6-slice6-empty-handed-gate`, not merged)
+### Increment 4: the empty-handed finish gate (merged, #32)
 
 The exact failing outcome was 0 observations and 0 findings after ~250 successful tool calls. The coverage gate (increment 1) forces a status per area, but a run could still record every area as `covered`/`gap` and finish having concluded nothing from real evidence. This increment closes that: the root may not `finish` while it has gathered evidence but recorded nothing from it.
 
@@ -628,14 +628,31 @@ The exact failing outcome was 0 observations and 0 findings after ~250 successfu
 
 No new dependency, no schema change; it reuses `max_finish_nudges` (the CLI sets 3). Tests: two new in `tests/test_agent.py` (finish refused when evidence was gathered but nothing recorded, then accepted once an observation exists; the gate opens after the nudge limit). Full suite on Linux: 1328 passed, 27 skipped, 76.4 % coverage.
 
+### Live results on DVMA (2026-12-15): the synthesis thesis is proven
+
+Both parts of `pr/m6-slice6-synthesis-experiment.md` were run by the maintainer on Windows with GLM-4.6 and the four increments merged. Same app (DVMA) as the run in §22 that produced 0 observations and 0 findings.
+
+- **Part 1, static, Deep depth (no device).** **18 findings**, and every expected coverage area has a recorded status (full coverage). Before slice 6 the comparable run ended with 0 findings and 6 of 12 areas unrecorded.
+- **Part 2, live, Deep depth on an API-37 emulator (non-root).** **26 findings and 52 observations**, all **12 of 12** coverage areas covered. The agent used the approved device actions as evidence instead of only reading code:
+  - the exported `VulnerableProvider` was **confirmed dynamically**: the live `device.query_provider` call returned the `alice`, `bob` and `admin` rows;
+  - the **plaintext private files** were confirmed through `device.run_as`.
+- **The approval gate held.** The operator approved 2 device actions, which ran; 2 `device.run_as` reads were still **pending** at the end of the run and did not run.
+- **Runs stopped on limits, not failures.** Both live runs paused on the step or budget limit; no tool or loop error ended them.
+
+So the loop changes alone (coverage gate, gather cadence, dynamic steering, empty-handed gate) turned GLM-4.6 from "gathers but never concludes" into a run that synthesises cited findings, including dynamically confirmed ones. The stronger-model comparison (plan piece E, Part 3) was not needed to locate the gap and was not run.
+
+**State the results leave behind.** The 26 findings are agent output: **none has been reviewed by the operator yet, and no tester severity is set**, so they carry only the agent's suggested severity and are not confirmed vulnerabilities in the report sense (§18). The 2 pending run-as approvals can be approved and the session resumed, or denied.
+
 ### Known limitations and what is next
 
-- **Not yet measured against the failing run.** The four increments (coverage gate, gather-cadence, dynamic steering, empty-handed gate) shape the loop so a run cannot end silent or empty-handed, but whether they make GLM-4.6 actually produce *correct* findings for the exported components and provider rows is unproven. The next step is the stronger-model experiment (plan piece E): rerun the same DVMA session to tell whether the remaining gap is the model or the loop. Steps: `pr/m6-slice6-synthesis-experiment.md`.
-- The empty-handed gate forces the agent to record *something* or explicitly say the app is clean; it cannot judge whether what it records is right. That is the model's job, which is why the experiment matters before more loop work.
-- The cadence nudge counts read-only calls run-wide, not per coverage area (tool calls are not tagged with an area). A true **per-area** cap (plan piece B) still needs area-tagged tool calls, which is not a small change; it is deferred until the experiment shows whether it is worth the plumbing.
+- **Correctness is reviewed by the operator, not by the loop.** The gates make a run consolidate; they cannot judge whether each finding is right. The live findings above are unreviewed (no tester severity), so their precision is not yet measured.
+- The empty-handed gate forces the agent to record *something* or explicitly say the app is clean; it cannot judge whether what it records is right.
+- The cadence nudge counts read-only calls run-wide, not per coverage area (tool calls are not tagged with an area). A true **per-area** cap (plan piece B) is deferred; the live results above show it is not needed to close the synthesis gap.
 - Gap reporting (piece D) already exists in the report's coverage section.
+- Root-only validation methods (`root-storage`, Frida) remain open for a later M6 slice.
+- Next: M7 (reporting and terminal UX).
 
-## M7 slice 3 — client-grade report, DOCX and HTML (on `feat/m7-slice3-html-report`, not merged)
+## 24. M7 slice 3 — client-grade report, DOCX and HTML (merged, #33)
 
 The maintainer asked for the client report as PDF or DOCX. DOCX is built with the standard library (zipfile + WordprocessingML), so no dependency; HTML shares the same layout and prints to PDF from a browser. A one-command `--format pdf` (slice 4) is still open: the plan's option 4 (drive an installed Edge/Chrome headless) keeps the core dependency-free.
 
