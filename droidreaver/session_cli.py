@@ -18,6 +18,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from droidreaver import __version__
 from droidreaver.assessment.budget import (
@@ -335,6 +336,52 @@ def session_show(session_id: str | None, n_events: int) -> None:
         console.print(ev)
 
 
+@session_group.command("watch")
+@click.argument("session_id", required=False)
+@click.option("--interval", type=click.FloatRange(0.2, 30.0), default=1.0, show_default=True,
+              help="Seconds between refreshes")
+@click.option("--once", is_flag=True, help="Print the current view once and exit")
+def session_watch(session_id: str | None, interval: float, once: bool) -> None:
+    """Watch a session's agent run live (read-only).
+
+    Shows budget, steps, workers, findings, coverage, pending approvals and
+    recent activity, refreshed from the session's records. It only reads: it
+    never takes the runner lock or changes the session, so it is safe to run
+    in a second terminal next to `session run` or `assess`. Ctrl+C stops
+    watching; the run continues. Use `session pause` or `session stop` to
+    control the run.
+    """
+    import time
+
+    from droidreaver.assessment.live import LiveObserver, render, snapshot
+
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        snap = snapshot(state)
+        session_dir = state.dir
+    if once or not snap["active"] or not console.is_terminal:
+        console.print(render(snap))
+        if not snap["active"] and not once:
+            console.print("[dim]No agent run is in progress on this session; this is its current state.[/]")
+        return
+
+    from rich.live import Live
+
+    try:
+        with Live(render(snap), console=console, refresh_per_second=4) as live, \
+                LiveObserver(session_dir, live, interval=interval) as observer:
+            while observer.last is None or observer.last["active"]:
+                time.sleep(0.2)
+    except KeyboardInterrupt:
+        console.print("[yellow]Stopped watching.[/] The run continues; "
+                      f"[cyan]droidreaver session pause {session_id}[/] or [cyan]session stop[/] controls it.")
+        return
+    run = (observer.last or {}).get("run") or {}
+    console.print(f"Run ended: {run.get('reason') or 'stopped'}. "
+                  f"Report: [cyan]droidreaver session report {session_id}[/]")
+
+
 @session_group.command("tools")
 def session_tools() -> None:
     """List tools available to sessions (and later, to agents)."""
@@ -607,8 +654,9 @@ def _agent_tools(state) -> list[str]:
 @click.option("--parallel", "max_parallel", type=click.IntRange(1, 4), default=1, show_default=True,
               help="Workers that may run at the same time (with --workers); 1 runs them one after another")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Start without the confirmation prompt")
+@click.option("--plain", is_flag=True, help="No live view; show a spinner only (the default when not a terminal)")
 def session_run(session_id: str | None, max_steps: int, max_workers: int, assume_yes: bool,
-                max_parallel: int) -> None:
+                max_parallel: int, plain: bool = False) -> None:
     """Run the supervised analysis agent on a session (read-only tools).
 
     The agent gets the static APK tools, plus read-only device tools when the
@@ -623,6 +671,10 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
     a share of the remaining budget, the same read-only tools and no delegation.
     With --parallel N, up to N workers run at the same time. `session pause` or
     `session stop` from another terminal, or Ctrl+C, also stops running workers.
+
+    In a terminal the run shows a live view (budget, steps, workers, findings,
+    coverage, recent activity); `session watch` shows the same view from
+    another terminal. Use --plain for a spinner only.
     """
     import signal
 
@@ -705,8 +757,17 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             agent = SupervisedAgent(state, model, cancel=cancel, limits=AgentLimits(
                 max_steps=max_steps, max_workers=max_workers, max_parallel_workers=max_parallel,
                 max_finish_nudges=3, max_gather_streak=12))
-            with console.status("[cyan]Agent working…[/]"):
-                result = agent.run()
+            if plain or not console.is_terminal:
+                with console.status("[cyan]Agent working…[/]"):
+                    result = agent.run()
+            else:
+                from rich.live import Live
+
+                from droidreaver.assessment.live import LiveObserver
+
+                with Live(Text("Starting the agent…", style="cyan"), console=console, refresh_per_second=4,
+                          transient=False) as live, LiveObserver(state.dir, live):
+                    result = agent.run()
         except RunnerBusy as e:
             console.print(f"[red]{escape(str(e))}[/]")
             sys.exit(1)
