@@ -135,6 +135,16 @@ Transcripts show exactly what was sent. They contain redacted target data, so tr
 - Read the transcripts after a real run and check the redaction counts in the events. If something sensitive got through, remove the session folder from shared storage and handle it as a disclosure under your engagement terms.
 - Keep API keys in the environment, not in `droidreaver.toml` or shell history files that are synced or committed.
 
+## MCP Clients
+
+`droidreaver mcp serve [SESSION]` exposes one session to an MCP client (for example Claude Code or Claude Desktop) over stdio. It opens no network port; the client launches it as a subprocess. It is read-only by construction:
+
+- **Tools:** only the session's read-only tools (APK, code, artifact and, when a device is in scope, read-only device tools), each called through the same gateway as `session tool` and the agent: the same scope checks, session-status checks, invocation records and audit events, recorded as actor `mcp`. Tools run only while the session accepts tool work (initializing or running).
+- **Not available:** consequential actions (driving the app on a device) are not listed and are refused before the gateway, so an MCP client cannot even queue an approval. Approvals, review, budget, scope, provider configuration and any shell are not exposed.
+- **Resources:** the session summary, findings, observations, coverage, the internal report and readable tool artifacts (not the APK itself, not transcripts).
+- **What leaves the machine:** whatever the server returns goes to the MCP client, and from there to the model the client uses, under that client's own data policy, not DroidReaver's provider settings. Every returned text is redacted with the same patterns as provider requests (keys, tokens, credentials in URLs, e-mail addresses) and capped in size. Redaction is pattern-based; a secret in an unusual format can still pass.
+- APK content in tool output is untrusted data; the server's instructions tell the client so, but the client's model decides how to treat it.
+
 ## Reproducibility
 
 `droidreaver.lock.toml` is a reproducibility and audit feature. Two users restoring from the same lockfile should converge on the same DroidReaver-managed tool versions where upstream sources still provide the referenced artifacts. For direct and GitHub Release artifacts, recorded SHA-256 digests are enforced during restore so an upstream artifact changing under the same version fails closed instead of silently changing the environment.

@@ -100,7 +100,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
 | M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) merged (#26, #27); slice 5 (approval-gated non-root dynamic testing, §22) merged (#28); slice 6 (finding synthesis, §23) merged (#29–#32), thesis proven in live DVMA runs (static and on an emulator). Root-only methods (`root-storage`, Frida) remain open |
 | M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 2 (#34, which also carried slice 1: live view, `session watch`, keyboard controls) merged; slice 4 (one-command PDF, §25) merged (#37). Code complete; the Windows manual pass (`pr/m7-untested.md`) closes it |
-| M8 — External interfaces and evaluation | In progress. Plan in `plans/m8-slicing.md`. Slice 1 (evaluation harness, §26) on `feat/m8-slice1-eval` |
+| M8 — External interfaces and evaluation | In progress. Plan in `plans/m8-slicing.md`. Slice 1 (evaluation harness, §26) merged (#39); slices 2-3 (read-only MCP server and policy consistency, §27) on `feat/m8-slice2-mcp` |
 
 ## 7. M1 first slice — what landed
 
@@ -695,7 +695,7 @@ Tests (`tests/test_pdf_report.py`, 10; including the sandbox-crash retry): brows
 - Page headers/footers come from the HTML print stylesheet; the browser's own header/footer is turned off (`--no-pdf-header-footer`, plus the older spelling).
 - The browser binary is trusted as installed; DroidReaver does not verify it.
 
-## 26. M8 slice 1 — evaluation harness (on `feat/m8-slice1-eval`, not merged)
+## 26. M8 slice 1 — evaluation harness (merged, #39)
 
 M8 tunes reliability "based on benchmark results" (roadmap), so the yardstick comes first. Plan: `plans/m8-slicing.md`. No new dependency, no schema change.
 
@@ -714,3 +714,24 @@ Tests: `tests/test_evaluate.py` (14): matching, recall/precision/negatives/unmat
 - Keyword matching can over- or under-match; the report lists every match and every unmatched finding so a human can correct the truth file or the finding.
 - Precision is only measured over findings a tester reviewed; unreviewed findings are counted, not judged.
 - No live scoring yet: slice 5 runs Basic/Extended/Deep and models on DVMA and records the measured numbers.
+
+## 27. M8 slices 2-3 — read-only MCP server and policy consistency (on `feat/m8-slice2-mcp`, not merged)
+
+Maintainer decision (2026-12-16): standard library, no `mcp` SDK (it would add pydantic, anyio and httpx).
+
+| Piece | Where |
+|---|---|
+| `McpServer`: newline-delimited JSON-RPC 2.0 over stdio, logs on stderr. Dual-era: the 2026-07-28 stateless protocol (`server/discover`, per-request `_meta` protocol version, `UnsupportedProtocolVersion` -32022, `resultType`, `ttlMs`/`cacheScope`) and the legacy `initialize` handshake (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) that most clients still speak. No batching, no server-initiated requests | `droidreaver/assessment/mcp_server.py` |
+| Tools: the session's read-only tools from `default_tools(scope)` that are installed, sorted, with the agent's JSON schemas and `readOnlyHint`. Calls go through `ToolGateway.invoke` as actor `mcp`; the reply is the agent's payload shape, redacted and capped. Consequential tools are refused before the gateway (nothing queued); unknown tools are a JSON-RPC -32602 | `mcp_server.py` |
+| Resources: `droidreaver://session`, `findings`, `observations`, `coverage`, `report` (internal Markdown) and `droidreaver://artifact/{id}` for artifact kinds `artifact.read` allows (hash-verified); never the APK or transcripts. Unknown URIs are -32602 | `mcp_server.py` |
+| `droidreaver mcp serve [ID]`: stdout carries only the protocol; status goes to stderr | `droidreaver/mcp_cli.py`, `droidreaver/cli.py` |
+| Threat model: an "MCP Clients" section (what is exposed, what leaves the machine, redaction limits) | `THREAT_MODEL.md` |
+
+Gate part "policy consistency across interfaces": `tests/test_policy_consistency.py` runs the same calls through `session tool`, the gateway as the agent calls it, a real mock-agent run, and MCP. A missing parameter, an artifact from outside the session, a device outside scope, a wrong parameter type and an inactive session are refused with the same status and error category everywhere; unknown tools run nowhere; consequential actions are queued by the CLI and the agent and never by MCP. `tests/test_mcp.py` (13) covers both eras, version errors, tool listing with and without a device, gateway calls as `mcp`, redaction of a planted key, refusals without queuing, a paused session, resources, stdio framing and the CLI. Full suite on Linux: 1420 passed, 27 skipped, 77.8 % coverage.
+
+### Known limitations
+
+- Not yet tried with a real MCP client (Claude Code, Claude Desktop); tested with JSON-RPC messages only.
+- Tools only run while the session is initializing or running, as for `session tool`; on a finished session the client can read resources but not run tools. Whether MCP should be allowed to run read-only tools on a finished session is a policy choice for later.
+- What the client's model does with the data is outside DroidReaver's control (see THREAT_MODEL).
+- No Streamable HTTP transport; stdio only.
