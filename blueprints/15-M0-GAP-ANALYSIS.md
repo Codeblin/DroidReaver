@@ -686,10 +686,11 @@ Option 4 of the M7 slice plan: print the slice 3 HTML with a browser the operato
 | `session report --format pdf -o FILE [--browser PATH]`, any audience; the PDF is stored as a report artifact and the `report.rendered` event names the browser. Without a browser the command exits 2 and points to `--browser`, `--format docx` or `html` | `droidreaver/session_cli.py` |
 | Threat model: what the PDF path runs and that nothing leaves the host | `THREAT_MODEL.md` |
 
-Tests (`tests/test_pdf_report.py`, 8): browser discovery order and refusal; argv is headless/offline with a throwaway profile; a browser that writes nothing or a non-PDF is an error; a hanging browser is killed; the CLI needs `--output` and a browser; a fake browser path stores the artifact and event; a real Chromium prints the client report (skipped where none is installed). A sample client PDF was printed with Chromium on Linux and checked visually.
+Tests (`tests/test_pdf_report.py`, 10; including the sandbox-crash retry): browser discovery order and refusal; argv is headless/offline with a throwaway profile; a browser that writes nothing or a non-PDF is an error; a hanging browser is killed; the CLI needs `--output` and a browser; a fake browser path stores the artifact and event; a real Chromium prints the client report (skipped where none is installed). A sample client PDF was printed with Chromium on Linux and checked visually.
 
 ### Known limitations
 
 - Not run with Edge or Chrome on Windows yet; only Chromium on Linux. The Windows install-folder lookup is untested.
+- On Linux hosts that forbid Chromium's sandbox (seen on the GitHub Ubuntu runner: exit -6), the print is retried once with `--no-sandbox`; the CLI says so and the event records `browser_sandbox: false`. The page is DroidReaver's own escaped HTML with no scripts or external references, loaded from a local file with networking off.
 - Page headers/footers come from the HTML print stylesheet; the browser's own header/footer is turned off (`--no-pdf-header-footer`, plus the older spelling).
 - The browser binary is trusted as installed; DroidReaver does not verify it.

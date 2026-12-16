@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from droidreaver.assessment.proc import run_argv
@@ -28,6 +29,12 @@ _NAMES = ("msedge", "chrome", "google-chrome", "google-chrome-stable", "chromium
 
 class PdfError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True)
+class PdfResult:
+    data: bytes
+    sandboxed: bool  # False when Chromium's sandbox could not start and the print ran without it
 
 
 def _known_paths() -> list[Path]:
@@ -64,7 +71,7 @@ def find_browser(explicit: str | None = None) -> Path | None:
     return None
 
 
-def _argv(browser: Path, html: Path, pdf: Path, profile: Path) -> list[str]:
+def _argv(browser: Path, html: Path, pdf: Path, profile: Path, *, sandbox: bool = True) -> list[str]:
     argv = [
         str(browser),
         "--headless",
@@ -81,24 +88,53 @@ def _argv(browser: Path, html: Path, pdf: Path, profile: Path) -> list[str]:
         "--print-to-pdf-no-header",  # older Chromium spelling; unknown flags are ignored
         f"--print-to-pdf={pdf}",
     ]
-    if sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0:
-        argv.append("--no-sandbox")  # Chromium refuses to start as root otherwise
+    if not sandbox:
+        argv.append("--no-sandbox")
     argv.append(html.resolve().as_uri())
     return argv
 
 
-def html_to_pdf(html: str, browser: Path, *, timeout_s: float = PDF_TIMEOUT_S) -> bytes:
-    """Print ``html`` to PDF with ``browser`` (headless). Raises PdfError with the browser's own message."""
+def _sandbox_default() -> bool:
+    # Chromium refuses to start its sandbox as root on Linux.
+    return not (sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() == 0)
+
+
+def _sandbox_failed(result) -> bool:
+    """Chromium aborts at start-up when the host forbids its sandbox (e.g. Ubuntu 24.04 AppArmor
+    restricting unprivileged user namespaces): a signal exit, or a sandbox message on stderr."""
+    text = (result.stderr or "").lower()
+    return (result.returncode is not None and result.returncode < 0) or "sandbox" in text
+
+
+def _print_once(browser: Path, root: Path, src: Path, sandbox: bool, timeout_s: float):
+    out = root / "report.pdf"
+    out.unlink(missing_ok=True)
+    result = run_argv(_argv(browser, src, out, root / "profile", sandbox=sandbox), timeout_s=timeout_s, cwd=root)
+    if result.timed_out:
+        raise PdfError(f"{browser.name} did not finish printing within {int(timeout_s)} s")
+    data = out.read_bytes() if out.is_file() else b""
+    return result, data
+
+
+def html_to_pdf(html: str, browser: Path, *, timeout_s: float = PDF_TIMEOUT_S) -> PdfResult:
+    """Print ``html`` to PDF with ``browser`` (headless). Raises PdfError with the browser's own message.
+
+    On Linux, if Chromium cannot start its sandbox, the print is retried once without it.
+    The page is DroidReaver's own escaped HTML with no scripts and no external references,
+    loaded from a local file with networking off; the result says when this happened.
+    """
+    sandbox = _sandbox_default()
     with tempfile.TemporaryDirectory(prefix="droidreaver-pdf-") as tmp:
         root = Path(tmp)
-        src, out, profile = root / "report.html", root / "report.pdf", root / "profile"
+        src = root / "report.html"
         src.write_text(html, encoding="utf-8")
-        result = run_argv(_argv(browser, src, out, profile), timeout_s=timeout_s, cwd=root)
-        if result.timed_out:
-            raise PdfError(f"{browser.name} did not finish printing within {int(timeout_s)} s")
-        data = out.read_bytes() if out.is_file() else b""
+        result, data = _print_once(browser, root, src, sandbox, timeout_s)
+        if not data.startswith(b"%PDF-") and sandbox and sys.platform.startswith("linux") \
+                and _sandbox_failed(result):
+            sandbox = False
+            result, data = _print_once(browser, root, src, sandbox, timeout_s)
         if not data.startswith(b"%PDF-"):
             detail = (result.stderr or result.stdout).strip().splitlines()[-3:]
             raise PdfError(f"{browser.name} produced no PDF (exit {result.returncode})"
                            + (": " + " | ".join(detail) if detail else ""))
-        return data
+        return PdfResult(data, sandboxed=sandbox)

@@ -1426,7 +1426,11 @@ def session_report(session_id: str | None, fmt: str, audience: str, classificati
             from droidreaver.assessment.pdf import PdfError, html_to_pdf
 
             try:
-                data = html_to_pdf(render_html(report), browser_path)
+                printed = html_to_pdf(render_html(report), browser_path)
+                data = printed.data
+                if not printed.sandboxed:
+                    console.print(f"[yellow]{browser_path.name} could not start its sandbox here; the PDF was "
+                                  "printed without it (local file, no scripts, networking off).[/]")
             except PdfError as e:
                 console.print(f"[red]PDF not written:[/] {escape(str(e))}")
                 sys.exit(1)
@@ -1443,7 +1447,8 @@ def session_report(session_id: str | None, fmt: str, audience: str, classificati
                               result="ok", correlation_id=ref.id,
                               data={"format": fmt, "audience": audience, "counts": report["counts"],
                                     "redactions": report["redactions"],
-                                    **({"browser": browser_path.name} if browser_path else {})}))
+                                    **({"browser": browser_path.name, "browser_sandbox": printed.sandboxed}
+                                       if browser_path else {})}))
     if output:
         output.write_bytes(data)
         console.print(f"Report written to {output} [dim](artifact {ref.id})[/]")

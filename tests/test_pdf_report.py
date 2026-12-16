@@ -53,6 +53,9 @@ def test_find_browser_returns_none_when_nothing_is_installed(monkeypatch) -> Non
 
 def test_argv_is_headless_offline_with_a_throwaway_profile(tmp_path) -> None:
     argv = _argv(Path("/b/chrome"), tmp_path / "r.html", tmp_path / "r.pdf", tmp_path / "p")
+    assert "--no-sandbox" not in argv
+    assert "--no-sandbox" in _argv(Path("/b/chrome"), tmp_path / "r.html", tmp_path / "r.pdf", tmp_path / "p",
+                                   sandbox=False)
     assert argv[0] == "/b/chrome" and "--headless" in argv and argv[-1].startswith("file://")
     for flag in ("--disable-extensions", "--disable-sync", "--disable-background-networking", "--no-first-run"):
         assert flag in argv
@@ -66,6 +69,30 @@ def test_a_browser_that_writes_no_pdf_is_an_error(tmp_path) -> None:
     fake = _fake_browser(tmp_path, "open(out, 'wb').write(b'not a pdf')\n")
     with pytest.raises(PdfError, match="produced no PDF"):
         html_to_pdf("<p>x</p>", fake)
+
+
+def test_a_sandbox_crash_is_retried_once_without_the_sandbox(tmp_path, monkeypatch) -> None:
+    if not sys.platform.startswith("linux"):
+        pytest.skip("the retry is Linux-only")
+    monkeypatch.setattr(pdf, "_sandbox_default", lambda: True)
+    log = tmp_path / "calls"
+    fake = _fake_browser(tmp_path, (
+        f"open({str(log)!r}, 'a').write(' '.join(a for a in sys.argv if a == '--no-sandbox') + '|')\n"
+        "if '--no-sandbox' not in sys.argv:\n"
+        "    sys.stderr.write('No usable sandbox!\\n'); import os, signal; os.kill(os.getpid(), signal.SIGABRT)\n"
+        "open(out, 'wb').write(b'%PDF-1.7 ok')\n"))
+    res = html_to_pdf("<p>x</p>", fake)
+    assert res.data.startswith(b"%PDF-") and res.sandboxed is False
+    assert log.read_text() == "|--no-sandbox|"  # sandboxed first, then exactly one retry
+
+
+def test_a_normal_failure_is_not_retried_without_the_sandbox(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(pdf, "_sandbox_default", lambda: True)
+    log = tmp_path / "calls"
+    fake = _fake_browser(tmp_path, f"open({str(log)!r}, 'a').write('x')\nsys.exit(3)\n")
+    with pytest.raises(PdfError):
+        html_to_pdf("<p>x</p>", fake)
+    assert log.read_text() == "x"
 
 
 def test_a_hanging_browser_is_killed(tmp_path) -> None:
@@ -96,6 +123,7 @@ def test_cli_pdf_with_a_fake_browser_stores_the_artifact(cli_env, sid, tmp_path)
     with cli_env.open(sid) as st:
         [ev] = st.events(action="report.rendered")
         assert ev.data["format"] == "pdf" and ev.data["browser"] == "fakebrowser"
+        assert isinstance(ev.data["browser_sandbox"], bool)
         assert st.artifact(ev.correlation_id).path.endswith("report.pdf")
 
 
