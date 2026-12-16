@@ -56,7 +56,7 @@ def test_argv_is_headless_offline_with_a_throwaway_profile(tmp_path) -> None:
     assert "--no-sandbox" not in argv
     assert "--no-sandbox" in _argv(Path("/b/chrome"), tmp_path / "r.html", tmp_path / "r.pdf", tmp_path / "p",
                                    sandbox=False)
-    assert argv[0] == "/b/chrome" and "--headless" in argv and argv[-1].startswith("file://")
+    assert argv[0] == str(Path("/b/chrome")) and "--headless" in argv and argv[-1].startswith("file://")
     for flag in ("--disable-extensions", "--disable-sync", "--disable-background-networking", "--no-first-run"):
         assert flag in argv
     assert f"--user-data-dir={tmp_path / 'p'}" in argv and f"--print-to-pdf={tmp_path / 'r.pdf'}" in argv
