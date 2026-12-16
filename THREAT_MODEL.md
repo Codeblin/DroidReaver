@@ -62,6 +62,8 @@ DroidReaver should not require host root/admin privileges for normal repo-local 
 
 DroidReaver stores managed tools and cache data under the configured install directory, commonly `./.droidreaver/` for repo-local workspaces or `~/.droidreaver/` for global state. Commands such as `pull`, `screenshot`, proxy setup, and logcat operate locally unless the underlying tool is explicitly configured by the user to send data elsewhere. The exception is `droidreaver session run`, which sends redacted APK data, and read-only device data when a device is in scope, to the configured model provider (see [Model Provider Data](#model-provider-data)).
 
+`droidreaver session report --format pdf` starts a browser that is already installed (Edge, Chrome or Chromium, or the one named with `--browser` / `DROIDREAVER_BROWSER`); DroidReaver never downloads or installs one. The browser runs headless through the bounded runner (argv list, timeout, process tree killed on expiry) with a throwaway profile in a private temporary folder, with extensions, sync, component updates and background networking turned off, and prints a self-contained HTML file that references nothing external. The report content therefore stays on the host, but the browser binary itself is trusted as installed.
+
 Do not store client secrets, target app data, screenshots, or packet captures in a public repository. `.droidreaver/tools/` and cache directories are intended to be ignored by git.
 
 ## Model Provider Data

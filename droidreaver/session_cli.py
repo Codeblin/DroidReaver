@@ -1355,8 +1355,11 @@ def session_poc_show(poc_id: str, session_id: str | None) -> None:
 
 @session_group.command("report")
 @click.argument("session_id", required=False)
-@click.option("--format", "fmt", type=click.Choice(["md", "json", "html", "docx"]), default="md", show_default=True,
-              help="docx and html are the client-grade layout; docx needs --output")
+@click.option("--format", "fmt", type=click.Choice(["md", "json", "html", "docx", "pdf"]), default="md",
+              show_default=True, help="docx, html and pdf are the client-grade layout; docx and pdf need --output")
+@click.option("--browser", default=None, metavar="PATH",
+              help="With --format pdf: the Edge, Chrome or Chromium to print with (default: DROIDREAVER_BROWSER, "
+                   "then an installed one)")
 @click.option("--audience", type=click.Choice(["internal", "client"]), default="internal", show_default=True,
               help="client: refuses while findings are unreviewed, leaves out working notes, redacts secrets "
                    "and marks evidence restricted")
@@ -1367,19 +1370,40 @@ def session_poc_show(poc_id: str, session_id: str | None) -> None:
 @click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the report to this file")
 def session_report(session_id: str | None, fmt: str, audience: str, classification: str,
-                   include_observations: bool, output: Path | None) -> None:
+                   include_observations: bool, output: Path | None, browser: str | None = None) -> None:
     """Render a report from the session's records (no model involved).
 
     The report is stored in the session as an artifact and printed, or written
-    to --output. For a client deliverable use --format docx (or html, then the
-    browser's Print to PDF) with --audience client.
+    to --output. For a client deliverable use --format docx or pdf (or html,
+    then the browser's Print to PDF) with --audience client.
+
+    --format pdf prints the HTML layout with an Edge, Chrome or Chromium that is
+    already installed, headless and offline, with a throwaway profile.
+    DroidReaver never installs a browser.
     """
     from droidreaver.assessment.client_report import ReportGateError, for_audience, render_docx, render_html
     from droidreaver.assessment.models import Event
     from droidreaver.assessment.report import build_report, render_markdown
 
-    if fmt == "docx" and output is None:
-        raise click.UsageError("--format docx writes a binary file: give --output report.docx")
+    if fmt in ("docx", "pdf") and output is None:
+        raise click.UsageError(f"--format {fmt} writes a binary file: give --output report.{fmt}")
+    if browser and fmt != "pdf":
+        raise click.UsageError("--browser goes with --format pdf")
+    browser_path = None
+    if fmt == "pdf":
+        from droidreaver.assessment.pdf import PdfError, find_browser
+
+        try:
+            browser_path = find_browser(browser)
+        except PdfError as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(2)
+        if browser_path is None:
+            console.print("[red]No Edge, Chrome or Chromium found to print the PDF with.[/] Point to one with "
+                          "[cyan]--browser PATH[/] or [cyan]DROIDREAVER_BROWSER[/], or use [cyan]--format docx[/] "
+                          "or [cyan]--format html[/] and the browser's Print to PDF. DroidReaver does not install "
+                          "browsers.")
+            sys.exit(2)
     if include_observations and audience != "client":
         raise click.UsageError("--include-observations goes with --audience client (internal reports always "
                                "include observations)")
@@ -1398,6 +1422,14 @@ def session_report(session_id: str | None, fmt: str, audience: str, classificati
             data = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
         elif fmt == "html":
             data = render_html(report).encode("utf-8")
+        elif fmt == "pdf":
+            from droidreaver.assessment.pdf import PdfError, html_to_pdf
+
+            try:
+                data = html_to_pdf(render_html(report), browser_path)
+            except PdfError as e:
+                console.print(f"[red]PDF not written:[/] {escape(str(e))}")
+                sys.exit(1)
         else:
             data = render_docx(report)
         ref = state.store_bytes(
@@ -1410,7 +1442,8 @@ def session_report(session_id: str | None, fmt: str, audience: str, classificati
         state.add_event(Event(session_id=report["session"]["id"], actor="operator", action="report.rendered",
                               result="ok", correlation_id=ref.id,
                               data={"format": fmt, "audience": audience, "counts": report["counts"],
-                                    "redactions": report["redactions"]}))
+                                    "redactions": report["redactions"],
+                                    **({"browser": browser_path.name} if browser_path else {})}))
     if output:
         output.write_bytes(data)
         console.print(f"Report written to {output} [dim](artifact {ref.id})[/]")
