@@ -175,7 +175,11 @@ def test_cli_serve_speaks_only_protocol_on_stdout(monkeypatch, store, sid) -> No
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
     ]) + "\n"
-    r = CliRunner().invoke(main, ["--no-banner", "mcp", "serve", sid], input=stdin)
+    try:  # Click < 8.2 mixes stderr into stdout unless told not to; 8.2+ always keeps them apart
+        runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        runner = CliRunner()
+    r = runner.invoke(main, ["--no-banner", "mcp", "serve", sid], input=stdin)
     assert r.exit_code == 0, r.output
     replies = [json.loads(line) for line in r.stdout.splitlines() if line.strip()]
     assert [x["id"] for x in replies] == [1, 2] and replies[1]["result"]["tools"]
