@@ -1,0 +1,156 @@
+"""M7 slice 1: the live view is read-only, counts from records and shows a run as it happens."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import pytest
+from rich.console import Console
+
+from droidreaver.assessment.live import LiveObserver, render, snapshot
+from droidreaver.providers.mock import Reply
+from tests.test_agent import _agent, _apk, _call, _happy_script, sid, state, store  # noqa: F401 (fixtures)
+from tests.test_assess_cli import PKG, _cli, _finish_script, cfg_path, env  # noqa: F401 (fixtures)
+
+
+def _text(renderable, width: int = 140) -> str:
+    console = Console(file=io.StringIO(), width=width, record=True, color_system=None)
+    console.print(renderable)
+    return console.export_text()
+
+
+def _events(state) -> list[tuple]:
+    return [(e.seq, e.action) for e in state.events()]
+
+
+def test_snapshot_of_a_new_session_has_no_run(state) -> None:
+    before = _events(state)
+    snap = snapshot(state)
+    assert snap["run"] is None and snap["active"] is False and snap["elapsed_s"] is None
+    assert snap["coverage"]["recorded"] == 0 and snap["coverage"]["expected"] == len(snap["coverage"]["unrecorded"])
+    assert snap["findings"]["total"] == 0 and snap["pending_approvals"] == []
+    assert snap["budget"]["limit_tokens"] == 2_000_000
+    out = _text(render(snap))
+    assert "DROIDREAVER" in out and PKG in out and "no activity yet" in out
+    assert _events(state) == before  # reading writes nothing
+
+
+def test_snapshot_mid_run_shows_an_active_run(store, sid, state) -> None:
+    seen: list[dict] = []
+
+    def look(_req):
+        with store.open(sid) as other:  # a second connection, as `session watch` would use
+            seen.append(snapshot(other))
+        return Reply(tool_calls=(_call("finish", 9, summary="done"),))
+
+    script = _happy_script(_apk(state))
+    script.insert(3, look)
+    agent, _ = _agent(state, script)
+    agent.run()
+
+    [mid] = seen
+    assert mid["active"] is True and mid["session"]["status"] == "running"
+    assert mid["run"]["root_calls"] == 3 and mid["run"]["reason"] is None
+    assert mid["observations"] == 2
+    texts = [r["text"] for r in mid["recent"]]
+    assert "agent run started" in texts and any(t.startswith("apk.manifest -> ok") for t in texts)
+    assert "(running)" in _text(render(mid))
+
+    after = snapshot(state)
+    assert after["active"] is False and after["run"]["reason"] == "finished"
+    assert after["run"]["root_calls"] == 4 and after["run"]["model_calls"] == 4
+    assert "Stopped: finished" in _text(render(after))
+
+
+def test_untrusted_text_is_not_rendered_as_markup(state) -> None:
+    apk = _apk(state)
+    title = "[bold red]Injected[/] [link=http://x]click[/link]"
+    script = [
+        Reply(tool_calls=(_call("apk_manifest", 1, apk=apk),)),
+        lambda req: Reply(tool_calls=(_call(
+            "record_observation", 2, title=title, detail="d", component="manifest",
+            evidence=[next(e.correlation_id for e in state.events(action="tool.invoked"))]),)),
+        Reply(tool_calls=(_call("finish", 3, summary="s"),)),
+    ]
+    agent, _ = _agent(state, script)
+    agent.run()
+    out = _text(render(snapshot(state)), width=220)
+    assert "[bold red]Injected[/]" in out
+
+
+def test_observer_refreshes_on_its_own_thread_and_ends_with_a_final_frame(state) -> None:
+    class FakeLive:
+        def __init__(self) -> None:
+            self.frames: list = []
+
+        def update(self, renderable) -> None:
+            self.frames.append(renderable)
+
+    live = FakeLive()
+    agent, _ = _agent(state, _happy_script(_apk(state)))
+    with LiveObserver(state.dir, live, interval=0.05) as observer:
+        agent.run()
+    assert live.frames, "the observer never rendered"
+    assert observer.last["active"] is False and observer.last["run"]["reason"] == "finished"
+
+
+# -- CLI -------------------------------------------------------------------------
+
+
+def test_watch_once_prints_the_view(env, tmp_path: Path, monkeypatch) -> None:
+    store, apk, script = env
+    _finish_script(script)
+    monkeypatch.chdir(tmp_path)
+    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "500000", "--yes")
+    assert r.exit_code == 0, r.output
+    [sid_] = store.list_ids()
+    with store.open(sid_) as st:
+        before = len(st.events())
+
+    r = _cli("session", "watch", "--once")
+    assert r.exit_code == 0, r.output
+    assert "DROIDREAVER" in r.output and PKG in r.output and "Coverage: 9/9" in r.output
+    assert "Stopped: finished" in r.output
+
+    r = _cli("session", "watch", sid_)
+    assert r.exit_code == 0 and "No agent run is in progress" in r.output
+    with store.open(sid_) as st:
+        assert len(st.events()) == before  # watching never writes
+
+
+def test_run_in_a_terminal_uses_the_live_view(env, monkeypatch) -> None:
+    from droidreaver import session_cli
+
+    store, apk, script = env
+    r = _cli("session", "init", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "500000",
+             "--yes")
+    assert r.exit_code == 0, r.output
+    [sid_] = store.list_ids()
+    _finish_script(script)
+    buf = io.StringIO()
+    monkeypatch.setattr(session_cli, "console", Console(file=buf, force_terminal=True, width=140,
+                                                        color_system=None))
+    r = _cli("session", "run", sid_, "--yes")
+    assert r.exit_code == 0, r.output
+    out = buf.getvalue()
+    assert "DROIDREAVER" in out and "Recent activity" in out and "Run ended: finished" in out
+
+
+@pytest.mark.parametrize("flag", ["--plain"])
+def test_run_plain_keeps_the_spinner_output(env, monkeypatch, flag) -> None:
+    from droidreaver import session_cli
+
+    store, apk, script = env
+    r = _cli("session", "init", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "500000",
+             "--yes")
+    assert r.exit_code == 0, r.output
+    [sid_] = store.list_ids()
+    _finish_script(script)
+    buf = io.StringIO()
+    monkeypatch.setattr(session_cli, "console", Console(file=buf, force_terminal=True, width=140,
+                                                        color_system=None))
+    r = _cli("session", "run", sid_, "--yes", flag)
+    assert r.exit_code == 0, r.output
+    out = buf.getvalue()
+    assert "Recent activity" not in out and "Run ended: finished" in out
