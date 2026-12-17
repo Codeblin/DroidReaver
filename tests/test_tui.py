@@ -97,6 +97,31 @@ def test_approve_and_deny_a_pending_action() -> None:
     _run(scenario())
 
 
+def test_roster_grows_across_ticks_without_duplicate_ids() -> None:
+    # Regression: the roster used to remove+remount rows each time it changed, but
+    # Textual's removal is deferred, so remounting the same id crashed (DuplicateIds).
+    async def scenario() -> None:
+        world = DemoWorld()  # starts with ROOT only
+        app = tui.EngageApp(world, close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            assert len(app.query(tui.AgentRow)) == 1  # ROOT
+            world.workers.append(_Agent(id="w1", label="A-01", role="Manifest", status="running"))
+            app._tick()
+            await pilot.pause()
+            assert len(app.query(tui.AgentRow)) == 2
+            app.selected = 1  # a selected row must survive the next roster growth
+            world.workers.append(_Agent(id="w2", label="A-02", role="Storage", status="running"))
+            app._tick()
+            await pilot.pause()
+            assert len(app.query(tui.AgentRow)) == 3  # no crash, no duplicate ids
+            ids = [r.id for r in app.query(tui.AgentRow)]
+            assert sorted(ids) == ["agent-0", "agent-1", "agent-2"]
+            app.exit()
+
+    _run(scenario())
+
+
 def test_worker_result_closes_the_app() -> None:
     async def scenario() -> None:
         world = _world()

@@ -183,8 +183,8 @@ if HAVE_TEXTUAL:
                 self.index = index
                 super().__init__()
 
-        def __init__(self, index: int) -> None:
-            super().__init__(id=f"agent-{index}")
+        def __init__(self, index: int, renderable: Any = "", *, selected: bool = False) -> None:
+            super().__init__(renderable, id=f"agent-{index}", classes="selected" if selected else "")
             self._index = index
 
         def on_click(self) -> None:
@@ -236,7 +236,6 @@ if HAVE_TEXTUAL:
             self.result: Any = None
             self._worker_exc: Optional[BaseException] = None
             self._agents: list[dict[str, Any]] = []
-            self._roster_sig: Any = None
             self._worker_running = False
             self._thread: Optional[threading.Thread] = None
 
@@ -317,17 +316,21 @@ if HAVE_TEXTUAL:
             self.query_one("#header", Static).update(_header(snap))
 
         def _render_roster(self) -> None:
+            # Reconcile rows in place. Never remove-then-remount the same ids in one
+            # pass: Textual's removal is deferred, so a remount would collide with the
+            # not-yet-removed row (DuplicateIds). The roster only grows in practice
+            # (ROOT, then workers), so mount the new rows and update the rest.
             roster = self.query_one("#roster", VerticalScroll)
-            sig = [(a.get("id"), a.get("label")) for a in self._agents]
-            if sig != self._roster_sig:
-                self._roster_sig = sig
-                roster.remove_children()
-                for i, _ in enumerate(self._agents):
-                    roster.mount(AgentRow(i))
+            existing = list(roster.query(AgentRow))
+            for i in range(len(existing), len(self._agents)):
+                ag = self._agents[i]
+                roster.mount(AgentRow(i, _agent_line(ag), selected=i == self.selected))
+            for row in existing[len(self._agents):]:  # agents shrank (rare): drop extras
+                row.remove()
             for i, ag in enumerate(self._agents):
                 try:
                     row = self.query_one(f"#agent-{i}", AgentRow)
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001 - a row mounted this tick isn't queryable yet
                     continue
                 row.update(_agent_line(ag))
                 row.set_class(i == self.selected, "selected")
