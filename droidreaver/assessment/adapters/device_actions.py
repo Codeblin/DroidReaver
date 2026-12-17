@@ -351,7 +351,7 @@ register(ToolSpec(
         "for a deep-link URI, on an authorized device. Give a component (a class in the target package, e.g. "
         ".ExportedActivity) and/or a data_uri (e.g. myapp://path). Changes app state, so it is queued for approval."
     ),
-    risk=Risk.CONSEQUENTIAL, handler=_start_activity,
+    risk=Risk.CONSEQUENTIAL, lab_auto=True, handler=_start_activity,
     params={"device": _DEVICE,
             "component": ParamSpec("str", required=False,
                                    description="Activity class in the target package (e.g. .ExportedActivity)"),
@@ -368,7 +368,7 @@ register(ToolSpec(
         "authorized device, by component (a class in the target package) and/or intent action. No extras are "
         "sent. Queued for operator approval."
     ),
-    risk=Risk.CONSEQUENTIAL, handler=_send_broadcast,
+    risk=Risk.CONSEQUENTIAL, lab_auto=True, handler=_send_broadcast,
     params={"device": _DEVICE,
             "component": ParamSpec("str", required=False,
                                    description="Receiver class in the target package (e.g. .BootReceiver)"),
@@ -385,7 +385,7 @@ register(ToolSpec(
         "(read-only `content query`; never insert, update, delete or call). Give a content:// URI. Reaching an "
         "exported provider is a device action, so it is queued for operator approval."
     ),
-    risk=Risk.CONSEQUENTIAL, handler=_query_provider,
+    risk=Risk.CONSEQUENTIAL, lab_auto=True, handler=_query_provider,
     params={"device": _DEVICE,
             "uri": ParamSpec("str", description="content:// URI of an exported provider of the target app")},
     requires=("adb",), timeout_s=90.0,
@@ -400,7 +400,7 @@ register(ToolSpec(
         "device. Only works when the installed app is debuggable (no root). op 'list' lists /data/data/<pkg> "
         "recursively; op 'read' cats a file under it (give a relative path, no '..'). Queued for approval."
     ),
-    risk=Risk.CONSEQUENTIAL, handler=_run_as,
+    risk=Risk.CONSEQUENTIAL, lab_auto=True, handler=_run_as,
     params={"device": _DEVICE,
             "op": ParamSpec("str", required=False, default="list", description="'list' (default) or 'read'"),
             "path": ParamSpec("str", required=False,
@@ -420,7 +420,7 @@ register(ToolSpec(
         "targeting API 31+, when it is debuggable). The operator must confirm the backup on the device screen. "
         "Queued for approval."
     ),
-    risk=Risk.CONSEQUENTIAL, handler=_backup, params={"device": _DEVICE},
+    risk=Risk.CONSEQUENTIAL, lab_auto=True, handler=_backup, params={"device": _DEVICE},
     requires=("adb",), timeout_s=BACKUP_TIMEOUT_S + 30.0,
     preview=lambda p: f"adb -s {p.get('device')} backup -f <session>/backup.ab -apk {p.get('package') or '<pkg>'}",
 ))

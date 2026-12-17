@@ -139,6 +139,37 @@ def list_installed_packages(
     return packages
 
 
+def pull_base_apk(config: dict, package: str, dest_dir: Path, serial: str | None = None) -> Path:
+    """Pull the installed base APK for ``package`` off the device into ``dest_dir``.
+
+    Returns the local path. Raises DeviceError when the app is not installed or
+    the pull fails. Split APKs are ignored: the base is enough for the static
+    tools, and the scope hash is of exactly what was pulled.
+    """
+    base = _adb_cmd(config, serial)
+    res = run_cmd(base + ["shell", "pm", "path", package], timeout=PROBE_CMD_TIMEOUT)
+    if res.returncode != 0:
+        raise DeviceError(f"could not query {package} on the device: {(res.stderr or '').strip() or 'adb error'}")
+    remote = None
+    for line in (res.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("package:") and line.endswith("base.apk"):
+            remote = line.split(":", 1)[1].strip()
+            break
+    if remote is None:
+        # No base.apk line: either not installed, or an unusual split-only layout.
+        first = next((ln.strip().split(":", 1)[1].strip()
+                      for ln in (res.stdout or "").splitlines() if ln.strip().startswith("package:")), None)
+        if first is None:
+            raise DeviceError(f"{package} is not installed on the device")
+        remote = first
+    dest = dest_dir / f"{package}.apk"
+    pull = run_cmd(base + ["pull", remote, str(dest)], timeout=120)
+    if pull.returncode != 0 or not dest.exists():
+        raise DeviceError(f"adb pull of {remote} failed: {(pull.stderr or '').strip() or 'unknown error'}")
+    return dest
+
+
 def pidof_package(config: dict, package: str, serial: str | None = None) -> int | None:
     """Return the app PID. Avoid `pidof -s` — some images reject that flag."""
     result = run_cmd(

@@ -32,6 +32,7 @@ from droidreaver.assessment.models import (
     ArtifactRef,
     ErrorCategory,
     Event,
+    OPERATOR_ACTOR,
     Risk,
     Session,
     SessionStatus,
@@ -54,6 +55,8 @@ PARAM_TYPES: dict[str, type | tuple[type, ...]] = {
 }
 
 # Sessions in these states accept new tool work. Paused/stopping/terminal do not.
+LAB_AUTO_REASON = "lab auto mode: pre-approved by the operator when confirming the scope"
+
 ACTIVE_STATUSES = frozenset({SessionStatus.INITIALIZING, SessionStatus.RUNNING})
 
 
@@ -127,6 +130,9 @@ class ToolSpec:
     # Consequential tools: renders the exact operation (e.g. the adb argv) for the
     # operator's approval prompt. Without one, the tool name and parameters are shown.
     preview: Callable[[dict[str, Any]], str] | None = None
+    # Consequential tools only: may run without a per-call prompt in a lab-auto session
+    # (Scope.lab_auto). Anything not marked, such as a future install or repackage, is always queued.
+    lab_auto: bool = False
 
     def normalized(self, params: dict[str, Any]) -> dict[str, Any]:
         """``params`` with documented defaults filled in."""
@@ -292,6 +298,7 @@ class ToolGateway:
     ) -> ToolResult:
         session = self.state.session()
         started = utc_now()
+        lab_run: list[str] = []  # the approval ID once lab auto mode approved this call
 
         def finish(
             status: ToolStatus,
@@ -313,6 +320,11 @@ class ToolGateway:
                 **extra,
             )
             self.state.record_invocation(session.id, _loggable(params), result, actor=actor)
+            if lab_run:
+                self.state.add_event(Event(
+                    session_id=session.id, actor="system", action="approval.executed", result=status.value,
+                    correlation_id=lab_run[0], data={"tool": tool, "invocation": invocation_id, "lab_auto": True},
+                ))
             return result
 
         def deny(category: ErrorCategory, summary: str, version: str = "") -> ToolResult:
@@ -383,8 +395,13 @@ class ToolGateway:
             )
 
         if spec.risk is not Risk.READ_ONLY and approval is None:
-            return self._queue(spec, params, session, actor=actor, invocation_id=invocation_id,
-                               finish=finish, deny=deny)
+            if not (session.scope.lab_auto and spec.lab_auto):
+                return self._queue(spec, params, session, actor=actor, invocation_id=invocation_id,
+                                   finish=finish, deny=deny)
+            approval, refused = self._lab_approve(spec, params, session, actor=actor, invocation_id=invocation_id)
+            if refused:
+                return deny(ErrorCategory.POLICY_DENIED, refused, v)
+            lab_run.append(approval["id"])
 
         ctx = ToolContext(
             state=self.state,
@@ -420,6 +437,34 @@ class ToolGateway:
             warnings=list(outcome.warnings),
             exit_status=outcome.exit_status,
         )
+
+    def _lab_approve(self, spec: ToolSpec, params: dict[str, Any], session: Session, *, actor: str,
+                     invocation_id: str) -> tuple[dict[str, Any] | None, str]:
+        """Lab auto mode: request, approve (as the operator's standing pre-approval) and consume in one go.
+
+        The audit trail is the same as a manual approval: approval.requested, approval.approved
+        (reason names lab auto mode and when the scope was confirmed), approval.consumed and
+        approval.executed. An exact call the operator denied earlier stays denied.
+        """
+        normalized = spec.normalized(params)
+        rec = self.state.request_approval(
+            session_id=session.id, tool=spec.name, tool_version=spec.version, risk=spec.risk.value,
+            params=normalized, params_hash=params_hash(normalized), device=_devices(spec, normalized),
+            preview=spec.render_preview(normalized), actor=actor, invocation_id=invocation_id,
+        )
+        if rec["status"] == ApprovalStatus.DENIED.value:
+            return None, (f"the operator denied this exact call ({rec['id']}): {rec.get('reason') or 'no reason'}. "
+                          "Do not ask again; record what could not be checked.")
+        try:
+            if rec["status"] == ApprovalStatus.PENDING.value:
+                self.state.decide_approval(
+                    rec["id"], actor=OPERATOR_ACTOR, approve=True,
+                    reason=f"{LAB_AUTO_REASON} (scope confirmed {session.scope.confirmed_at})",
+                )
+            rec = self.state.consume_approval(rec["id"], actor="system", invocation_id=invocation_id)
+        except StoreError as e:
+            return None, f"lab auto mode could not approve this call: {e}"
+        return rec, ""
 
     def _queue(self, spec: ToolSpec, params: dict[str, Any], session: Session, *, actor: str,
                invocation_id: str, finish: Callable[..., ToolResult], deny: Callable[..., ToolResult]) -> ToolResult:
