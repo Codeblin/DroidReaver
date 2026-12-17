@@ -193,3 +193,24 @@ def test_agent_view_renders_a_selectable_roster_and_the_selected_timeline(state)
     assert "Agents" in out and "ROOT" in out
     assert "say" in out and "A noteworthy thing" in out
     assert "[g] agents" in out
+
+
+def test_agent_tree_colours_root_workers_and_awaiting(state) -> None:
+    from droidreaver.assessment.live import _agents_and_timelines
+    from droidreaver.assessment.live_controls import LiveController, _agent_style, _agents_pane
+
+    run = {"stopped_at": None, "root_calls": 5, "max_steps": 40}
+    workers = [
+        {"id": "a-1", "status": "completed", "objective": "Manifest", "steps": 8, "max_steps": 12},
+        {"id": "a-2", "status": "running", "objective": "Storage", "steps": 4, "max_steps": 12},
+        {"id": "a-3", "status": "failed", "objective": "Native", "steps": 2, "max_steps": 12},
+    ]
+    agents = _agents_and_timelines([], workers, run, awaiting={"a-2"})
+    assert agents[0]["id"] == "root" and agents[0]["status"] == "running"
+    assert _agent_style(agents[0])[1] == "green"
+    a2 = next(a for a in agents if a["id"] == "a-2")
+    assert a2["awaiting"] is True and _agent_style(a2)[1] == "yellow"  # awaiting wins over running
+    a3 = next(a for a in agents if a["id"] == "a-3")
+    assert _agent_style(a3)[1] == "red"
+    out = _text(_agents_pane(LiveController(), agents), width=110)
+    assert "ROOT" in out and "A-2" in out and "approve" in out

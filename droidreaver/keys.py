@@ -21,7 +21,7 @@ def _name(ch: str) -> str | None:
     if ch in ("\r", "\n"):
         return "enter"
     if ch in ("\x7f", "\x08"):
-        return "esc"  # backspace goes back, like Esc
+        return "backspace"
     if ch == "\x1b":
         return "esc"
     if ch.isprintable() and len(ch) == 1:

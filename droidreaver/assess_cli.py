@@ -180,6 +180,203 @@ def assess(
     ctx.invoke(session_report, session_id=sid, fmt="md", output=output)
 
 
+@click.command("engage")
+@click.option("-target", "target", required=True,
+              help="Package already installed on the device, or a path to an APK file")
+@click.option("-device", "device", default=None, help="Authorized device/emulator serial")
+@click.option("-instruction", "instruction", default=None,
+              help="A free-text instruction for the agent (e.g. \"ignore intents\")")
+@click.option("-instructions", "instructions_file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              default=None, help="A markdown file of instructions / rules of engagement")
+@click.option("-basic", "depth_flag", flag_value="basic", help="Basic depth")
+@click.option("-extended", "depth_flag", flag_value="extended", help="Extended depth")
+@click.option("-deep", "depth_flag", flag_value="deep", help="Deep depth")
+@click.option("-authorized-by", "authorized_by", default=None,
+              help="Who authorized this test (default: saved by `agent setup`)")
+@click.option("-budget-usd", "budget_usd", default=None, help="USD budget (default: saved by `agent setup`)")
+@click.option("-max-tokens", "max_tokens", type=click.IntRange(min=1), default=None, help="Token budget instead of USD")
+@click.option("-workers", "max_workers", type=click.IntRange(0, 8), default=3, show_default=True)
+@click.option("-parallel", "max_parallel", type=click.IntRange(1, 4), default=2, show_default=True)
+@click.option("-max-steps", "max_steps", type=click.IntRange(1, 200), default=40, show_default=True)
+@click.option("-no-lab", "no_lab", is_flag=True, help="Keep per-action approvals even on a device")
+@click.option("-o", "--output", "output", type=click.Path(dir_okay=False, path_type=Path), default=None,
+              help="Report file (default: <package>-<session>-report.md)")
+@click.option("--plain", is_flag=True, help="No live view; show a spinner only")
+@click.option("-y", "--yes", "assume_yes", is_flag=True, help="Skip the single start prompt")
+@click.pass_context
+def engage(
+    ctx: click.Context,
+    target: str,
+    device: str | None,
+    instruction: str | None,
+    instructions_file: Path | None,
+    depth_flag: str | None,
+    authorized_by: str | None,
+    budget_usd: str | None,
+    max_tokens: int | None,
+    max_workers: int,
+    max_parallel: int,
+    max_steps: int,
+    no_lab: bool,
+    output: Path | None,
+    plain: bool,
+    assume_yes: bool,
+) -> None:
+    """Engage a target with the pentest agent — one command, one window.
+
+    \b
+    Examples:
+      droidreaver engage -target com.dev.ai -device emulator-5544 -instruction "ignore intents" -basic
+      droidreaver engage -target com.dev.ai -device emulator-5544 -instructions scope.md -extended
+      droidreaver engage -target app.apk -deep
+
+    -target is a package installed on the device (its APK is pulled off the
+    device) or a path to an APK file. With a device, the agent gets the device
+    tools and runs in lab auto mode (in-scope actions run without a per-action
+    prompt) unless -no-lab is given. Provider, model, budget and authorizer come
+    from `droidreaver agent setup`; engage errors if the model is not set.
+    """
+    import tempfile
+
+    from droidreaver.config import ensure_config, load_config
+
+    ensure_config()
+    cfg = load_config()
+    agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+    if not agent_cfg.get("provider") or not agent_cfg.get("model"):
+        raise click.UsageError(
+            "no model configured. Run `droidreaver agent setup` first (it saves the provider, model, "
+            "budget and authorizer engage uses).")
+
+    depth = depth_flag or "extended"
+
+    # Resolve the target: an existing file is an APK path; otherwise a package on the device.
+    apk_path: Path
+    package_name: str
+    target_path = Path(target)
+    if target_path.is_file():
+        apk_path = target_path
+        pkg, version = _read_manifest_basics(apk_path)
+        if not pkg:
+            raise click.UsageError("could not read the package from the APK; this APK may be malformed")
+        package_name = pkg
+    else:
+        from droidreaver.assessment.models import PACKAGE_RE
+
+        if not PACKAGE_RE.match(target):
+            raise click.UsageError(f"-target {target!r} is neither an existing APK file nor a valid package name")
+        if not device:
+            raise click.UsageError(f"-target {target} is a package: add -device <serial> so its APK can be pulled, "
+                                   "or pass an APK file path instead")
+        from droidreaver.device import DeviceError, pull_base_apk
+
+        console.print(f"[dim]Pulling {escape(target)} from {escape(device)}…[/]")
+        try:
+            apk_path = pull_base_apk(load_config(), target, Path(tempfile.mkdtemp(prefix="dr-engage-")), device)
+        except DeviceError as e:
+            raise click.UsageError(str(e)) from None
+        package_name = target
+        _, version = _read_manifest_basics(apk_path)
+
+    devices = (device,) if device else ()
+    lab_auto = bool(devices) and not no_lab
+
+    authorized_by = authorized_by or agent_cfg.get("authorized_by")
+    if not authorized_by:
+        if sys.stdin.isatty():
+            authorized_by = click.prompt("Authorized by (who authorized this test)")
+        else:
+            raise click.UsageError("no authorizer: pass -authorized-by, or save one with `droidreaver agent setup`")
+
+    if budget_usd is None and max_tokens is None:
+        budget_usd = agent_cfg.get("default_budget_usd")
+        if budget_usd is None:
+            raise click.UsageError("no budget: pass -budget-usd or -max-tokens, or save a default with "
+                                   "`droidreaver agent setup`")
+    if budget_usd is not None:
+        budget_usd = str(budget_usd)
+    _provider_ready(budget_usd)
+
+    instruction_text = ""
+    if instructions_file is not None:
+        instruction_text = instructions_file.read_text(encoding="utf-8", errors="replace")[:4000].strip()
+    elif instruction:
+        instruction_text = instruction.strip()
+
+    _engage_summary(target, apk_path, package_name, version, authorized_by, devices, lab_auto, depth,
+                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instruction_text)
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            console.print("[red]An engagement must be confirmed. Re-run interactively or pass -y.[/]")
+            sys.exit(2)
+        if not click.confirm("Start the engagement", default=False):
+            console.print("[yellow]Not started.[/]")
+            sys.exit(1)
+
+    sid = ctx.invoke(
+        session_init, apk=apk_path, package_name=package_name, authorized_by=authorized_by, note="",
+        devices=devices, lab_hosts=(), exclusions=(), depth=depth, budget_usd=budget_usd,
+        max_tokens=max_tokens, assume_yes=True, lab_auto=lab_auto, quiet=True,
+    )
+    if instruction_text:
+        _store_instruction(sid, instruction_text)
+    console.print(f"[dim]Session [cyan]{sid}[/]. Watch from another terminal with "
+                  f"[cyan]droidreaver session watch {sid}[/].[/]")
+
+    try:
+        ctx.invoke(session_run, session_id=sid, max_steps=max_steps, max_workers=max_workers,
+                   max_parallel=max_parallel, assume_yes=True, plain=plain, quiet=True)
+    except SystemExit as e:
+        if e.code not in (0, None):
+            console.print(f"Session [cyan]{sid}[/] did not finish. Resume it with "
+                          f"[cyan]droidreaver session run {sid}[/].")
+            raise
+
+    if output is None:
+        output = Path.cwd() / f"{_SAFE_NAME.sub('_', package_name)}-{sid}-report.md"
+    ctx.invoke(session_report, session_id=sid, fmt="md", output=output)
+
+
+def _store_instruction(sid: str, text: str, target_actor: str = "root") -> None:
+    from droidreaver.assessment.agent import OPERATOR_INSTRUCTION
+    from droidreaver.assessment.models import Event
+    from droidreaver.session_cli import _store
+
+    store, _cfg = _store()
+    with store.open(sid) as state:
+        state.add_event(Event(session_id=sid, actor="operator", action=OPERATOR_INSTRUCTION,
+                              result=target_actor, data={"text": text}))
+
+
+def _engage_summary(target, apk_path, package_name, version, authorized_by, devices, lab_auto, depth,
+                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instruction_text) -> None:
+    agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
+    provider = agent_cfg.get("provider", "?")
+    model = agent_cfg.get("model", "?")
+    budget = f"${budget_usd}" if budget_usd is not None else (f"{max_tokens:,} tokens" if max_tokens else "no limit")
+    rows = [
+        f"[bold]Target[/]         {escape(package_name)}" + (f"  v{escape(version)}" if version else ""),
+        f"[bold]Source[/]         {escape(str(apk_path))}",
+        f"[bold]Authorized by[/]  {escape(authorized_by)}",
+        f"[bold]Provider[/]       {escape(provider)} / {escape(model)}",
+        f"[bold]Depth[/]          {depth}",
+        f"[bold]Budget[/]         {budget}",
+        f"[bold]Agents[/]         root + up to {max_workers} worker(s), {min(max_parallel, max_workers)} at a time"
+        if max_workers else f"[bold]Agents[/]         root only",
+    ]
+    if devices:
+        rows.append(f"[bold]Device[/]         {', '.join(devices)}"
+                    + ("  [yellow](lab auto mode: in-scope actions run without asking, each logged)[/]"
+                       if lab_auto else "  (each device action waits for your approval)"))
+    else:
+        rows.append("[bold]Device[/]         none (static analysis only)")
+    if instruction_text:
+        rows.append(f"[bold]Instruction[/]    {escape(instruction_text if len(instruction_text) < 100 else instruction_text[:97] + '…')}")
+    rows.append("[bold]Sent[/]           tool results about this app"
+                + (" and the authorized device" if devices else "") + ", redacted for secrets, to the provider")
+    console.print(Panel("\n".join(rows), title="DroidReaver engagement", border_style="cyan"))
+
+
 @click.command("pentest")
 @click.argument("apk", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--package", "package_name", default=None,

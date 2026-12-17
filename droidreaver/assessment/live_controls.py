@@ -17,7 +17,9 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from droidreaver.assessment.models import APPROVAL_TTL_MINUTES, OPERATOR_ACTOR, SessionStatus
+from droidreaver.assessment.models import APPROVAL_TTL_MINUTES, Event, OPERATOR_ACTOR, SessionStatus
+
+OPERATOR_INSTRUCTION = "operator.instruction"
 from droidreaver.assessment.store import SessionState, StoreError, TransitionError
 
 DENY_REASON = "denied by the operator in the live view"
@@ -31,11 +33,16 @@ class LiveController:
         self.selected = 0
         self.confirm: tuple[str, str] | None = None  # (action, target id)
         self.message = ""
+        self.input_target: str | None = None  # actor id being directed, while typing
+        self.input_buffer = ""
 
     # -- keys --------------------------------------------------------------------
 
     def handle(self, key: str, state: SessionState, snap: dict[str, Any]) -> bool:
         """Act on one key. Returns True when the operator asked to quit the view."""
+        if self.input_target is not None:
+            self._handle_input(key, state)
+            return False
         if self.confirm is not None:
             action, target = self.confirm
             self.confirm = None
@@ -46,8 +53,15 @@ class LiveController:
             return False
         if key == "q" and self.allow_quit:
             return True
-        if key == "esc" or (key == "b" and self.mode != "agents"):
+        if key in ("esc", "backspace") or (key == "b" and self.mode != "agents"):
             self.mode, self.selected = "agents", 0
+            return False
+        if key == "i" and self.mode == "agents":
+            items = self._items(snap)
+            if items:
+                self.selected = min(self.selected, len(items) - 1)
+                self.input_target = items[self.selected]["id"]
+                self.input_buffer = ""
             return False
         if key == "p":
             self.message = self._pause(state)
@@ -75,6 +89,29 @@ class LiveController:
         return {"agents": snap.get("agents") or [], "approvals": snap.get("pending_approvals") or [],
                 "workers": snap.get("workers") or [],
                 "findings": snap.get("finding_list") or []}.get(self.mode, [])
+
+    def _handle_input(self, key: str, state: SessionState) -> None:
+        """Collect a line of operator instruction for the selected agent, then store it."""
+        target = self.input_target
+        if key == "enter":
+            text = self.input_buffer.strip()
+            self.input_target, self.input_buffer = None, ""
+            if not text:
+                self.message = "cancelled (empty)"
+                return
+            try:
+                state.add_event(Event(session_id=state.session().id, actor=OPERATOR_ACTOR,
+                                      action=OPERATOR_INSTRUCTION, result=target, data={"text": text}))
+                self.message = f"sent to {target}: it reaches {target} at its next step"
+            except StoreError as e:
+                self.message = f"could not send: {e}"
+        elif key == "esc":
+            self.input_target, self.input_buffer = None, ""
+            self.message = "cancelled"
+        elif key == "backspace":
+            self.input_buffer = self.input_buffer[:-1]
+        elif key and len(key) == 1 and key.isprintable():
+            self.input_buffer += key
 
     # -- actions (the same store calls as the CLI commands) ------------------------
 
@@ -121,6 +158,11 @@ class LiveController:
 
     def footer(self) -> Text:
         t = Text()
+        if self.input_target is not None:
+            t.append(f"Direct {self.input_target}: ", style="bold cyan")
+            t.append(self.input_buffer + "▎")
+            t.append("   [enter] send   [esc] cancel", style="dim")
+            return t
         if self.confirm is not None:
             action, target = self.confirm
             prompt = {
@@ -133,6 +175,8 @@ class LiveController:
         keys = "[g] agents  [a] approvals  [w] workers  [f] findings  [p] pause  [s] stop"
         if self.mode in ("agents", "approvals", "workers", "findings"):
             keys += "  [up/down] select"
+        if self.mode == "agents":
+            keys += "  [i] direct agent"
         if self.mode == "approvals":
             keys += "  [y] approve  [n] deny"
         if self.allow_quit:
@@ -216,23 +260,52 @@ def _kind_style(kind: str) -> str:
     return {"tool": "cyan", "tell": "white", "mark": "green", "ask": "magenta", "think": "yellow"}.get(kind, "")
 
 
-def _agents_pane(controller, items: list[dict[str, Any]]) -> Panel:
-    from rich.columns import Columns
+# How each agent state colours in the tree. "awaiting" (a pending approval) wins over the raw status.
+_DONE_STATES = ("completed", "done")
+_FAIL_STATES = ("failed", "cancelled", "budget-exhausted", "incomplete")
 
-    roster = Table(show_edge=False, show_header=False, box=None, pad_edge=False)
-    roster.add_column("", no_wrap=True)
-    roster.add_column("dot", no_wrap=True)
-    roster.add_column("agent", no_wrap=True, overflow="ellipsis", ratio=1)
-    roster.add_column("steps", no_wrap=True, justify="right")
+
+def _agent_style(ag: dict[str, Any]) -> tuple[str, str]:
+    """(dot, colour) for an agent: green running, yellow awaiting approval, red failed, dim queued, done neutral."""
+    if ag.get("awaiting"):
+        return "◆", "yellow"
+    st = ag.get("status", "")
+    if st == "running":
+        return "●", "green"
+    if st == "queued":
+        return "○", "dim"
+    if st in _FAIL_STATES:
+        return "✗", "red"
+    if st in _DONE_STATES:
+        return "✓", "white"
+    return "•", ""
+
+
+def _agent_tree(controller, items: list[dict[str, Any]]):
+    """A tree of agents: ROOT at the top, workers beneath it, coloured by state."""
+    from rich.tree import Tree
+
+    def label(i: int, ag: dict[str, Any]) -> Text:
+        dot, colour = _agent_style(ag)
+        t = controller._marker(i)
+        t.append(dot + " ", style=colour)
+        t.append(ag.get("label", "?"), style="bold" if i == controller.selected else colour)
+        steps = f" {ag.get('steps', 0)}" + (f"/{ag['max_steps']}" if ag.get("max_steps") else "")
+        t.append(steps, style="dim")
+        if ag.get("awaiting"):
+            t.append(" ⏸ approve", style="yellow")
+        return t
+
+    root = items[0] if items else {"label": "ROOT"}
+    tree = Tree(label(0, root), guide_style="dim")
+    for i, ag in enumerate(items[1:13], start=1):
+        tree.add(label(i, ag))
+    return tree
+
+
+def _agents_pane(controller, items: list[dict[str, Any]]) -> Panel:
     controller.selected = min(controller.selected, max(len(items) - 1, 0))
-    for i, ag in enumerate(items[:12]):
-        st = ag.get("status", "")
-        dot = "●" if st == "running" else ("○" if st == "queued" else "◆")
-        style = "green" if st == "running" else ("dim" if st == "queued" else "yellow")
-        steps = f"{ag.get('steps', 0)}" + (f"/{ag['max_steps']}" if ag.get("max_steps") else "")
-        roster.add_row(controller._marker(i), Text(dot, style=style),
-                       Text(ag.get("label", "?"), style="bold" if i == controller.selected else ""),
-                       Text(steps, style="dim"))
+    roster = _agent_tree(controller, items)
 
     sel = items[controller.selected] if items else {"label": "ROOT", "timeline": []}
     tl = Table(show_header=False, show_edge=False, box=None, pad_edge=False, expand=True)
