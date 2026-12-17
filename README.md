@@ -336,7 +336,8 @@ Read-only static analysis of an APK you are authorized to test, by a model you c
 
 | Command | Description |
 |---------|-------------|
-| `droidreaver agent setup` | Write the `[agent]` config (provider, model, prices; known Z.ai prices are filled in for you to check); names the API key environment variable |
+| `droidreaver agent setup` | Write the `[agent]` config: provider (`zai`, `anthropic`, `openai`, `openrouter`, `local`, `openai-compatible`), model and prices (known Z.ai and Anthropic prices are filled in for you to check; `local` is priced at 0 and needs no key); names the API key environment variable |
+| `droidreaver session model-check [ID]` | Show the provider's capabilities, refuse (without sending) when they would stop a run, then send one fixed prompt to check the key and pricing |
 | `droidreaver assess <apk> --package <id> --authorized-by <who> --budget-usd 0.50` | Create a session, run the agent and write a Markdown report in one go |
 | `droidreaver session show / run / budget / report / stop [ID]` | Step-by-step control; without an ID they use the latest session |
 | `droidreaver session run [ID] --workers 3 --parallel 2` | Let the agent delegate tasks to up to 3 workers, at most 2 running at the same time |
