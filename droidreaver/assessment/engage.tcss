@@ -48,8 +48,15 @@ AppHeader {
 .section-label {
     height: 1;
     padding: 0 2;
+    margin-top: 1;
     color: #6e7681;
     text-style: bold;
+}
+
+#sidebar > Rule {
+    height: 1;
+    margin: 0 1;
+    color: #1c2432;
 }
 
 #roster {
@@ -98,6 +105,34 @@ AgentRow.selected {
 
 /* -- conversation workspace -------------------------------------------------- */
 
+/* A header bar naming the agent whose stream is shown (the pane is scoped to the
+   selected agent, not a mixed feed). */
+#conv-header {
+    height: 3;
+    padding: 1 2 0 2;
+    background: #11161f;
+    border-bottom: solid #1c2432;
+}
+#conv-agent {
+    width: 1fr;
+    height: 1;
+}
+#conv-progress {
+    width: 24;
+    height: 1;
+    margin-top: 0;
+}
+#conv-progress > Bar {
+    width: 24;
+}
+#conv-progress > Bar > .bar--bar {
+    color: #2dd4bf;
+    background: #273040;
+}
+#conv-progress > Bar > .bar--complete {
+    color: #3fb950;
+}
+
 #conversation {
     height: 1fr;
     padding: 1 2;
@@ -108,45 +143,46 @@ AgentRow.selected {
     scrollbar-color-hover: #3a4454;
 }
 
-/* One message in the timeline. Source is shown by the left accent + tint, not a
-   heavy border, so the stream stays calm and scannable. */
+/* Each message is an elevated card with a rounded, source-tinted border and an
+   avatar chip + tag header, so the stream reads like a chat application. */
 ChatMessage {
     height: auto;
     width: 1fr;
     margin: 0 0 1 0;
-    padding: 0 2;
-    background: #0e131b;
-    border-left: thick #273040;
+    padding: 1 2;
+    background: #121926;
+    border: round #273040;
 }
-ChatMessage.user     { border-left: thick #58a6ff; background: #0f1826; }
-ChatMessage.root     { border-left: thick #2dd4bf; background: #0c1618; }
-ChatMessage.delegation { border-left: thick #8b7cff; background: #12101f; }
-ChatMessage.agent    { border-left: thick #3a4454; background: #0e131b; }
-ChatMessage.finding  { border-left: thick #3fb950; background: #0d1a11; }
-ChatMessage.approval { border-left: thick #d29922; background: #1a160b; }
-ChatMessage.error    { border-left: thick #f85149; background: #1a0f0f; }
+ChatMessage.user     { border: round #2b4b73; background: #0f1826; }
+ChatMessage.root     { border: round #1f4f49; background: #0e1a1c; }
+ChatMessage.delegation { border: round #3b3470; background: #141222; }
+ChatMessage.agent    { border: round #2b3545; background: #121926; }
+ChatMessage.finding  { border: round #1f5a33; background: #0e1d13; }
+ChatMessage.approval { border: round #6b5212; background: #1c1709; }
+ChatMessage.error    { border: round #7a2b28; background: #1d1111; }
 
 /* Tool executions collapse to a one-line summary and expand on click. */
 ToolEvent {
     height: auto;
     width: 1fr;
     margin: 0 0 1 0;
-    background: #0e131b;
-    border-left: thick #2dd4bf;
+    background: #0f1a1c;
+    border: round #1f4f49;
     padding: 0;
 }
 ToolEvent > CollapsibleTitle {
     color: #2dd4bf;
     text-style: bold;
     padding: 0 1;
-    background: #0e131b;
+    background: #0f1a1c;
 }
 ToolEvent > CollapsibleTitle:hover {
-    background: #13202a;
+    background: #13262a;
 }
 ToolEvent > Contents {
     padding: 0 2 1 2;
-    background: #0b0f16;
+    background: #0b1416;
+    color: #c9d1d9;
 }
 
 #conv-empty {

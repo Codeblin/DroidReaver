@@ -50,17 +50,25 @@ def test_app_mounts_and_shows_agents_and_prompt() -> None:
             # The composer must keep room for the input's content rows, or typed
             # text is painted outside the visible area (regression: invisible input).
             assert app.query_one("#composer").size.height >= 4
-            # The unified timeline shows messages from more than one source.
-            assert len(app.query(tui.ChatMessage)) >= 2
+            # The conversation is scoped to the selected agent (ROOT by default),
+            # which shows its own reasoning message.
+            assert len(app.query(tui.ChatMessage)) >= 1
             app.exit()
 
     _run(scenario())
 
 
-def test_tool_events_render_as_collapsible_widgets() -> None:
+def test_conversation_is_scoped_to_the_selected_agent() -> None:
     async def scenario() -> None:
         app = tui.EngageApp(_world(), close_when_worker_done=False)
         async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            # ROOT selected: its reasoning shows, but not A-01's tool run.
+            assert len(app.query(tui.ToolEvent)) == 0
+            root_msgs = len(app.query(tui.ChatMessage))
+            assert root_msgs >= 1
+            # Switch to A-01: the pane is rebuilt with A-01's tool run + messages.
+            app.selected = 1
             await pilot.pause()
             await pilot.pause()
             assert len(app.query(tui.ToolEvent)) >= 1  # the apk.manifest run

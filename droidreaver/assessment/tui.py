@@ -37,7 +37,7 @@ try:  # textual is an optional extra (droidreaver[ui])
     from textual.containers import Horizontal, Vertical, VerticalScroll
     from textual.message import Message
     from textual.reactive import reactive
-    from textual.widgets import Button, Collapsible, Footer, Static, TextArea
+    from textual.widgets import Button, Collapsible, Footer, ProgressBar, Rule, Static, TextArea
 
     HAVE_TEXTUAL = True
 except Exception:  # noqa: BLE001 - any import problem means the extra is not usable
@@ -333,12 +333,50 @@ def _target_renderable(snap: dict[str, Any]):
     return Group(name, sub, dev, status)
 
 
+def _conv_header_renderable(ag: dict[str, Any]):
+    """The bar above the conversation naming the agent whose stream is shown."""
+    from rich.table import Table
+    from rich.text import Text
+
+    if not ag:
+        return Text("")
+    word, colour = _status_pill(ag)
+    is_root = ag.get("id") in ("root", "ROOT")
+    badge = Text(f" {ag.get('label', '?')} ", style=f"bold #06120f on {TEAL if is_root else PURPLE}")
+
+    left = Text()
+    left.append(badge)
+    left.append("  ")
+    left.append(_crop(ag.get("role") or "Agent", 48), style=TEXT)
+    if is_root:
+        left.append("   orchestrator", style=TEAL)
+
+    right = Text.assemble(_chip(colour), (" " + word, f"bold {colour}"))
+    steps, mx = ag.get("steps", 0), ag.get("max_steps")
+    if mx:
+        right.append(f"    {steps}/{mx} steps", style=DIM)
+
+    grid = Table.grid(expand=True)
+    grid.add_column(ratio=1)
+    grid.add_column(justify="right")
+    grid.add_row(left, right)
+    return grid
+
+
 # -- unified conversation: merge every agent's timeline into one ordered stream ---------
 
 # kind -> (css class, source-label style accent)
 _MSG_ACCENT = {
     "user": BLUE, "root": TEAL, "delegation": PURPLE, "agent": MUTED,
     "finding": GREEN, "approval": YELLOW, "error": RED, "tool": TEAL,
+}
+
+
+# css kind -> short human tag shown in a message's header
+_KIND_TAG = {
+    "user": "instruction", "root": "reasoning", "delegation": "delegation",
+    "agent": "message", "finding": "finding", "approval": "approval request",
+    "error": "error", "tool": "tool call",
 }
 
 
@@ -353,6 +391,19 @@ def _conversation_entries(snap: dict[str, Any]) -> list[dict[str, Any]]:
                             "kind": e.get("kind"), "text": e.get("text") or ""})
     entries.sort(key=lambda x: (x["seq"], str(x["actor"])))
     return entries
+
+
+def _agent_conversation_entries(snap: dict[str, Any], agent_id: Any) -> list[dict[str, Any]]:
+    """Just the selected agent's own timeline, ordered by the global sequence."""
+    return [e for e in _conversation_entries(snap) if e["actor"] == agent_id]
+
+
+def _badge_text(css_kind: str, label: str) -> str:
+    if css_kind == "user":
+        return "YOU"
+    if css_kind in ("root", "delegation"):
+        return "ROOT"
+    return label
 
 
 def _classify(entry: dict[str, Any]) -> tuple[str, str, str]:
@@ -407,19 +458,27 @@ if HAVE_TEXTUAL:
         def on_click(self) -> None:
             self.post_message(self.Clicked(self._index))
 
-    def _message_renderable(source: str, body: str, accent: str):
+    def _message_renderable(css_kind: str, badge: str, body: str, accent: str):
         from rich.console import Group
+        from rich.table import Table
         from rich.text import Text
 
-        head = Text(source, style=f"bold {accent}")
+        # Header line: a filled avatar chip + a muted kind tag, like a chat app.
+        chip = Text(f" {badge} ", style=f"bold #06120f on {accent}")
+        tag = Text(f"  {_KIND_TAG.get(css_kind, css_kind)}", style=accent)
+        head = Table.grid()
+        head.add_column()
+        head.add_column()
+        head.add_row(chip, tag)
         return Group(head, Text(body, style=TEXT))
 
     class ChatMessage(Static):
-        """A single timeline message; its source is shown by a left accent + tint."""
+        """A single timeline message rendered as a card (avatar chip + tag + body)."""
 
         def __init__(self, key: str, css_kind: str, source: str, body: str) -> None:
             accent = _MSG_ACCENT.get(css_kind, MUTED)
-            super().__init__(_message_renderable(source, body, accent),
+            badge = _badge_text(css_kind, source)
+            super().__init__(_message_renderable(css_kind, badge, body, accent),
                              id=f"msg-{key}", classes=css_kind)
 
     class ToolEvent(Collapsible):
@@ -522,6 +581,8 @@ if HAVE_TEXTUAL:
             self._worker_running = False
             self._thread: Optional[threading.Thread] = None
             self._seen_msgs: set[str] = set()
+            self._conv_agent: Any = None  # whose stream the conversation currently shows
+            self._last_snap: dict[str, Any] = {}
 
         # -- composition ----------------------------------------------------------
 
@@ -531,9 +592,15 @@ if HAVE_TEXTUAL:
                 with Vertical(id="sidebar"):
                     yield Static("AGENTS", classes="section-label")
                     yield VerticalScroll(id="roster")
+                    yield Rule(line_style="heavy")
+                    yield Static("ENGAGEMENT", classes="section-label")
                     yield Static(id="metrics")
                     yield Static(id="target")
                 with Vertical(id="workspace"):
+                    with Horizontal(id="conv-header"):
+                        yield Static(id="conv-agent")
+                        yield ProgressBar(id="conv-progress", total=100, show_eta=False,
+                                          show_percentage=False)
                     yield VerticalScroll(id="conversation")
                     with Vertical(id="composer"):
                         yield Static(id="composer-label")
@@ -543,9 +610,6 @@ if HAVE_TEXTUAL:
             yield Footer()
 
         def on_mount(self) -> None:
-            self.query_one("#conversation", VerticalScroll).mount(
-                Static("No activity yet - instructions, reasoning, tools, findings and "
-                       "approvals will appear here as the run proceeds.", id="conv-empty"))
             if self._worker is not None:
                 self._worker_running = True
                 self._thread = threading.Thread(target=self._run_worker, name="engage-run", daemon=True)
@@ -589,6 +653,7 @@ if HAVE_TEXTUAL:
                 snap = self.source.snapshot()
             except Exception:  # noqa: BLE001 - a busy mid-write read; try next tick
                 return
+            self._last_snap = snap
             self._agents = snap.get("agents") or []
             if self.selected >= len(self._agents):
                 self.selected = max(len(self._agents) - 1, 0)
@@ -623,8 +688,36 @@ if HAVE_TEXTUAL:
                 row.set_class(i == self.selected, "selected")
 
         def _render_conversation(self, snap: dict[str, Any]) -> None:
+            if not self._agents:
+                return
+            agent = self._agents[self.selected]
+            aid = agent.get("id")
             conv = self.query_one("#conversation", VerticalScroll)
-            entries = _conversation_entries(snap)
+
+            # Showing a different agent: wipe the pane and start its stream fresh.
+            if aid != self._conv_agent:
+                self._conv_agent = aid
+                self._seen_msgs.clear()
+                conv.remove_children()
+
+            # Conversation header: which agent's stream this is.
+            self.query_one("#conv-agent", Static).update(_conv_header_renderable(agent))
+            try:
+                bar = self.query_one("#conv-progress", ProgressBar)
+                mx = agent.get("max_steps")
+                if mx:
+                    bar.display = True
+                    bar.update(total=mx, progress=min(agent.get("steps", 0), mx))
+                else:
+                    bar.display = False
+            except Exception:  # noqa: BLE001
+                pass
+
+            entries = _agent_conversation_entries(snap, aid)
+            if not entries:
+                if not conv.query("#conv-empty"):
+                    conv.mount(Static("No activity from this agent yet.", id="conv-empty"))
+                return
             new = [e for e in entries if f"{e['actor']}-{e['seq']}" not in self._seen_msgs]
             if not new:
                 return
@@ -636,7 +729,7 @@ if HAVE_TEXTUAL:
                 self._seen_msgs.add(key)
                 css_kind, source, body = _classify(e)
                 if css_kind == "tool":
-                    conv.mount(ToolEvent(key, f"tool  {body}", body))
+                    conv.mount(ToolEvent(key, f"tool call  {body}", body))
                 else:
                     conv.mount(ChatMessage(key, css_kind, source, body))
             conv.scroll_end(animate=False)
@@ -655,6 +748,8 @@ if HAVE_TEXTUAL:
             try:
                 self._render_roster()
                 self._update_composer_label()
+                if self._last_snap:
+                    self._render_conversation(self._last_snap)
                 row = self.query_one(f"#agent-{self.selected}", AgentRow)
                 row.scroll_visible(animate=False)
             except Exception:  # noqa: BLE001 - before first mount
