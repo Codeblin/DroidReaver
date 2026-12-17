@@ -99,8 +99,8 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
 | M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) merged (#26, #27); slice 5 (approval-gated non-root dynamic testing, §22) merged (#28); slice 6 (finding synthesis, §23) merged (#29–#32), thesis proven in live DVMA runs (static and on an emulator). Root-only methods (`root-storage`, Frida) remain open |
-| M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 2 (#34, which also carried slice 1: live view, `session watch`, keyboard controls) merged; slice 4 (one-command PDF, §25) merged (#37); slice 5 (simple `pentest` command, lab auto mode and the agent view, §27) built, not yet merged. The Windows manual pass (`pr/m7-untested.md`) and a live `pentest` run close it |
-| M8 — External interfaces and evaluation | In progress. Plan in `plans/m8-slicing.md`. Slice 1 (evaluation harness, §26) on `feat/m8-slice1-eval` |
+| M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 2 (#34, which also carried slice 1: live view, `session watch`, keyboard controls) merged; slice 4 (one-command PDF, §25) merged (#37); slice 5 (simple `pentest` command, lab auto mode and the agent view, §29) built, not yet merged. The Windows manual pass (`pr/m7-untested.md`) and a live `pentest` run close it |
+| M8 — External interfaces and evaluation | In progress. Plan in `plans/m8-slicing.md`. Slice 1 (evaluation harness, §26) merged (#39); slices 2-3 (read-only MCP server and policy consistency, §27) merged (#40); slice 4 (providers, §28) on `feat/m8-slice4-providers`. Slice 5 (measured DVMA runs) left |
 
 ## 7. M1 first slice — what landed
 
@@ -695,7 +695,7 @@ Tests (`tests/test_pdf_report.py`, 10; including the sandbox-crash retry): brows
 - Page headers/footers come from the HTML print stylesheet; the browser's own header/footer is turned off (`--no-pdf-header-footer`, plus the older spelling).
 - The browser binary is trusted as installed; DroidReaver does not verify it.
 
-## 26. M8 slice 1 — evaluation harness (on `feat/m8-slice1-eval`, not merged)
+## 26. M8 slice 1 — evaluation harness (merged, #39)
 
 M8 tunes reliability "based on benchmark results" (roadmap), so the yardstick comes first. Plan: `plans/m8-slicing.md`. No new dependency, no schema change.
 
@@ -715,7 +715,51 @@ Tests: `tests/test_evaluate.py` (14): matching, recall/precision/negatives/unmat
 - Precision is only measured over findings a tester reviewed; unreviewed findings are counted, not judged.
 - No live scoring yet: slice 5 runs Basic/Extended/Deep and models on DVMA and records the measured numbers.
 
-## 27. M7 slice 5 — simple pentest mode, lab auto mode and the agent view (on `feat/m7-simple-pentest`, not merged)
+## 27. M8 slices 2-3 — read-only MCP server and policy consistency (merged, #40)
+
+Maintainer decision (2026-12-16): standard library, no `mcp` SDK (it would add pydantic, anyio and httpx).
+
+| Piece | Where |
+|---|---|
+| `McpServer`: newline-delimited JSON-RPC 2.0 over stdio, logs on stderr. Dual-era: the 2026-07-28 stateless protocol (`server/discover`, per-request `_meta` protocol version, `UnsupportedProtocolVersion` -32022, `resultType`, `ttlMs`/`cacheScope`) and the legacy `initialize` handshake (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) that most clients still speak. No batching, no server-initiated requests | `droidreaver/assessment/mcp_server.py` |
+| Tools: the session's read-only tools from `default_tools(scope)` that are installed, sorted, with the agent's JSON schemas and `readOnlyHint`. Calls go through `ToolGateway.invoke` as actor `mcp`; the reply is the agent's payload shape, redacted and capped. Consequential tools are refused before the gateway (nothing queued); unknown tools are a JSON-RPC -32602 | `mcp_server.py` |
+| Resources: `droidreaver://session`, `findings`, `observations`, `coverage`, `report` (internal Markdown) and `droidreaver://artifact/{id}` for artifact kinds `artifact.read` allows (hash-verified); never the APK or transcripts. Unknown URIs are -32602 | `mcp_server.py` |
+| `droidreaver mcp serve [ID]`: stdout carries only the protocol; status goes to stderr | `droidreaver/mcp_cli.py`, `droidreaver/cli.py` |
+| Threat model: an "MCP Clients" section (what is exposed, what leaves the machine, redaction limits) | `THREAT_MODEL.md` |
+
+Gate part "policy consistency across interfaces": `tests/test_policy_consistency.py` runs the same calls through `session tool`, the gateway as the agent calls it, a real mock-agent run, and MCP. A missing parameter, an artifact from outside the session, a device outside scope, a wrong parameter type and an inactive session are refused with the same status and error category everywhere; unknown tools run nowhere; consequential actions are queued by the CLI and the agent and never by MCP. `tests/test_mcp.py` (13) covers both eras, version errors, tool listing with and without a device, gateway calls as `mcp`, redaction of a planted key, refusals without queuing, a paused session, resources, stdio framing and the CLI. Full suite on Linux: 1420 passed, 27 skipped, 77.8 % coverage.
+
+### Known limitations
+
+- Not yet tried with a real MCP client (Claude Code, Claude Desktop); tested with JSON-RPC messages only.
+- Tools only run while the session is initializing or running, as for `session tool`; on a finished session the client can read resources but not run tools. Whether MCP should be allowed to run read-only tools on a finished session is a policy choice for later.
+- What the client's model does with the data is outside DroidReaver's control (see THREAT_MODEL).
+- No Streamable HTTP transport; stdio only.
+
+## 28. M8 slice 4 — more providers (on `feat/m8-slice4-providers`, not merged)
+
+No new dependency: both clients use `requests`, which DroidReaver already has. Keys stay environment-only (`DROIDREAVER_<PROVIDER>_API_KEY`).
+
+| Piece | Where |
+|---|---|
+| Presets `openrouter` (`https://openrouter.ai/api/v1`), `openai` (`https://api.openai.com/v1`, sends `max_completion_tokens` because OpenAI's reasoning models reject `max_tokens`) and `local` (Ollama `http://localhost:11434/v1` by default, LM Studio via `base_url`; no key required, an optional `DROIDREAVER_LOCAL_API_KEY` is sent if set) on the existing OpenAI-compatible client | `droidreaver/providers/factory.py`, `openai_compat.py` |
+| URL rule: every endpoint is `https://`, except that `local` also accepts plain `http://` whose host is exactly `localhost`, `127.0.0.1` or `::1`. HTTP error classification moved to shared helpers used by both clients | `openai_compat.py` (`check_base_url`, `classify_http_error`) |
+| Native `anthropic` client on the Messages API (`/v1/messages`, `x-api-key`, `anthropic-version: 2026-10-21`). System messages become `system`; tool calls become `tool_use` blocks and tool replies `tool_result` blocks, the results of one turn in one user message; same-role turns merge. Usage: the API's `input_tokens` excludes cache reads and writes, so the contract's `input_tokens` adds them and `cached_input_tokens` is the cache reads. `stop_reason` is passed through (`refusal` arrives as a finish reason with no tool calls), `model_context_window_exceeded` is a context-length error, 529 is a retryable server error | `droidreaver/providers/anthropic.py` |
+| Decision: thinking blocks are neither kept nor replayed, and no `thinking`, `temperature` or server-side `fallbacks` are sent. The agent elides old tool results to bound context, which is a history edit; newer Claude models bind thinking blocks to the exact history and may reject them after an edit, while leaving every thinking block out is accepted. `temperature` is rejected by API version 2026-10-21. A server-side fallback could answer with a different model at different prices, which the USD ledger (pricing per configured model) would not account for | `anthropic.py` |
+| `capability_issues()`: errors (no tool calls; provider output limit below the agent's 4,096 tokens per call) and warnings (no pricing; small context window; pricing on a local model). `session model-check` prints the capabilities and issues and exits 2 without sending on an error; `assess` refuses before creating a session | `factory.py`, `session_cli.py`, `assess_cli.py` |
+| `agent setup`: the new providers, default model `claude-opus-5-5` for `anthropic`, Anthropic prices to check (Opus 5.5, Sonnet 5.5, Fable 5.2; dated 2026-11-03), `local` priced at 0 with a keyless note, `--base-url` checked with the same URL rule, and the cmd form (`set VAR=...`) of the key hint | `assess_cli.py` |
+
+Tests: `tests/test_provider_presets.py` (34) covers the Anthropic request and response mapping, merging of tool results, usage with cache reads, refusal and context-window stop reasons, HTTP error classes (401/403/429/529, credit balance, prompt too long), key scrubbing, every preset's URL and key variable, `max_completion_tokens`, the keyless local client, the loopback rule (including `localhost.evil.example` and a userinfo trick), capability issues, `model-check` refusing without sending, and `agent setup` for `local` and `anthropic`. A real `requests` call to a fake OpenAI-compatible server on 127.0.0.1 worked keyless. Full suite on Linux: 1454 passed, 27 skipped, 78.0 % coverage, also under Click 8.1.8.
+
+### Known limitations
+
+- No live call to Anthropic, OpenAI, OpenRouter, Ollama or LM Studio was made; every wire format is tested against recorded shapes only.
+- Preset capabilities are conservative ceilings (32k output for the hosted presets, 8k for local), not per-model values; whether a local model supports tool calls depends on the model loaded.
+- Responses are not streamed. Very long single calls could hit the 120 s timeout; the agent asks for 4,096 output tokens per call.
+- Anthropic prompt caching is not requested (no `cache_control`), so cache-write pricing is not modelled.
+- OpenRouter's own cost field and provider routing preferences are not used.
+
+## 29. M7 slice 5 — simple pentest mode, lab auto mode and the agent view (on `feat/m7-simple-pentest`, not merged)
 
 Closes the "it feels manual, you need a degree to use it" gap (maintainer, 2026-12-16): one command, a prompt not a form, no per-action approvals on a lab device, and an agent-centric view. Manual `session ...` commands are unchanged; no new dependency; one new scope field (`lab_auto`), no table change.
 
@@ -735,3 +779,4 @@ Tests: `tests/test_lab_auto.py` (6: scope needs a device, a marked action runs w
 - "Thinks" (model reasoning) is not shown because provider replies do not store reasoning separately; the agent view shows what the agent says, does and asks. Adding reasoning depends on the provider work on its own branch.
 - The agent view is new UI that has only been checked by rendering to a string at fixed widths in tests and a local smoke render; it has not been watched live in a terminal. Layout at narrow widths may need tuning after the Windows pass.
 - Lab auto mode is a real relaxation of per-action approval: it is meant for a lab device or emulator the operator controls, which is why it needs `--device` and is off without one. It never covers installs or anything not explicitly marked.
+

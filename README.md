@@ -336,7 +336,8 @@ Read-only static analysis of an APK you are authorized to test, by a model you c
 
 | Command | Description |
 |---------|-------------|
-| `droidreaver agent setup` | Write the `[agent]` config (provider, model, prices; known Z.ai prices are filled in for you to check); names the API key environment variable |
+| `droidreaver agent setup` | Write the `[agent]` config: provider (`zai`, `anthropic`, `openai`, `openrouter`, `local`, `openai-compatible`), model and prices (known Z.ai and Anthropic prices are filled in for you to check; `local` is priced at 0 and needs no key); names the API key environment variable |
+| `droidreaver session model-check [ID]` | Show the provider's capabilities, refuse (without sending) when they would stop a run, then send one fixed prompt to check the key and pricing |
 | `droidreaver assess <apk> --package <id> --authorized-by <who> --budget-usd 0.50` | Create a session, run the agent and write a Markdown report in one go |
 | `droidreaver session show / run / budget / report / stop [ID]` | Step-by-step control; without an ID they use the latest session |
 | `droidreaver session run [ID] --workers 3 --parallel 2` | Let the agent delegate tasks to up to 3 workers, at most 2 running at the same time |
@@ -345,6 +346,7 @@ Read-only static analysis of an APK you are authorized to test, by a model you c
 | `droidreaver session report [ID] --format pdf -o report.pdf [--audience client]` | Client-grade PDF, printed by an Edge, Chrome or Chromium you already have (headless, offline); `--browser PATH` picks one. DroidReaver never installs a browser |
 | `droidreaver eval score [ID] --truth evals/dvma.toml [--format json -o run.json]` | Score a session against a lab app's known issues: recall, reviewed precision, false positives, unsupported claims, coverage, cost, scope violations (offline, no model calls) |
 | `droidreaver eval compare run1.json run2.json ...` | Compare scored runs (depths, models, repeats) with mean/min/max |
+| `droidreaver mcp serve [ID]` | Read-only MCP server over stdio for one session, e.g. `claude mcp add droidreaver -- droidreaver mcp serve s-...`: the client can run the session's read-only tools and read findings, coverage and the report, through the same gateway and audit log; results are redacted, and actions that change a device are not offered |
 | `droidreaver session findings [ID] [--state confirmed] [--history f-...]` | List the agent's findings and their state, or every revision of one finding |
 | `droidreaver session resolve q-... --resolution "..."` | Answer an open question; the agent sees the answer on its next run |
 | `droidreaver session review f-... --accept --severity high --rationale "..." --reason "..."` | Review a finding: `--accept` or `--reject` the agent's conclusion, set a severity (critical, high, medium, low, info) and optionally a CVSS 3.1 or 4.0 vector with `--cvss` |
