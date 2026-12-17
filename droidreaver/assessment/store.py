@@ -73,7 +73,7 @@ SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
 ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
 DB_NAME = "state.db"
 ARTIFACTS_DIR = "artifacts"
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 OBSERVATION_ID_RE = re.compile(r"^o-\d{8}T\d{6}-[0-9a-f]{6}$")
 FINDING_ID_RE = re.compile(r"^f-\d{8}T\d{6}-[0-9a-f]{6}$")
 QUESTION_ID_RE = re.compile(r"^q-\d{8}T\d{6}-[0-9a-f]{6}$")
@@ -264,6 +264,8 @@ CREATE TABLE IF NOT EXISTS finding_revisions (
     cvss TEXT,
     suggested_severity TEXT,
     suggested_severity_rationale TEXT NOT NULL DEFAULT '',
+    impact TEXT NOT NULL DEFAULT '',
+    remediation TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (finding_id, rev)
 );
 CREATE TRIGGER IF NOT EXISTS finding_revisions_no_update BEFORE UPDATE ON finding_revisions
@@ -370,14 +372,21 @@ _V8_REVISION_COLUMNS = (
     ("cvss", "TEXT"),
     ("suggested_severity", "TEXT"),
     ("suggested_severity_rationale", "TEXT NOT NULL DEFAULT ''"),
+    # v11: the tester's impact and remediation text for the client report (M7).
+    ("impact", "TEXT NOT NULL DEFAULT ''"),
+    ("remediation", "TEXT NOT NULL DEFAULT ''"),
 )
 _REVISION_COLUMNS = (
     "finding_id", "rev", "actor", "state", "title", "claim", "component", "confidence", "validation",
     "observations_json", "supporting_json", "refuting_json", "duplicate_of", "reason", "created_at",
     "review", "severity", "severity_rationale", "cvss", "suggested_severity", "suggested_severity_rationale",
+    "impact", "remediation",
 )
 MAX_REVIEW_TEXT = 2000
 _SUGGESTION_KEYS = ("suggested_severity", "suggested_severity_rationale")
+# Tester-written report text on a finding (M7). Kept across agent revisions, like severity.
+_WRITEUP_KEYS = ("impact", "remediation")
+MAX_WRITEUP_TEXT = 4000
 
 
 def _suggestion(severity: str | None, rationale: str | None) -> dict[str, Any] | None:
@@ -767,6 +776,11 @@ class SessionState:
     def _invocation_from_row(row: sqlite3.Row) -> dict[str, Any]:
         return {**json.loads(row["result_json"]), "actor": row["actor"]}
 
+    def invocation_params(self) -> dict[str, dict[str, Any]]:
+        """The parameters each invocation was called with, by invocation ID (for evaluation)."""
+        rows = self._conn.execute("SELECT id, params_json FROM tool_invocations")
+        return {r["id"]: json.loads(r["params_json"]) for r in rows}
+
     def invocations(self) -> list[dict[str, Any]]:
         rows = self._conn.execute("SELECT result_json, actor FROM tool_invocations ORDER BY started_at, rowid")
         return [self._invocation_from_row(r) for r in rows]
@@ -986,7 +1000,7 @@ class SessionState:
              json.dumps(rev["refuting"]), rev.get("duplicate_of"), rev["reason"], rev["created_at"],
              rev.get("review", Review.UNREVIEWED.value), rev.get("severity"),
              rev.get("severity_rationale", ""), rev.get("cvss"), rev.get("suggested_severity"),
-             rev.get("suggested_severity_rationale", "")),
+             rev.get("suggested_severity_rationale", ""), rev.get("impact", ""), rev.get("remediation", "")),
         )
 
     def propose_finding(
@@ -1097,7 +1111,7 @@ class SessionState:
                 "reason": reason, "created_at": utc_now(),
                 # The operator's severity stays; a review covered the old snapshot, so it lapses.
                 "review": Review.UNREVIEWED.value,
-                **{k: current[k] for k in ("severity", "severity_rationale", "cvss")},
+                **{k: current[k] for k in ("severity", "severity_rationale", "cvss", *_WRITEUP_KEYS)},
                 **(suggestion or {k: current[k] for k in _SUGGESTION_KEYS}),
             }
             if new_state is FindingState.DUPLICATE and not duplicate_of and old_state is FindingState.DUPLICATE:
@@ -1139,8 +1153,10 @@ class SessionState:
         clear_cvss: bool = False,
         use_suggested: bool = False,
         clear_suggestion: bool = False,
+        impact: str | None = None,
+        remediation: str | None = None,
     ) -> int:
-        """Append an operator revision: review verdict, severity and CVSS vector (D13, D14).
+        """Append an operator revision: review verdict, severity, CVSS vector (D13, D14), impact, remediation.
 
         Only the operator may call this; the agent's tools never reach it. State,
         claim and evidence are copied unchanged. Returns the revision number.
@@ -1173,6 +1189,13 @@ class SessionState:
             raise StoreError("give --severity or use the agent's suggestion, not both")
         if rationale and not (new_severity or use_suggested):
             raise StoreError("a severity rationale goes with a severity")
+        writeup = {}
+        for key, value in (("impact", impact), ("remediation", remediation)):
+            if value is not None:
+                text = value.strip()
+                if len(text) > MAX_WRITEUP_TEXT:
+                    raise StoreError(f"the {key} text is limited to {MAX_WRITEUP_TEXT} characters")
+                writeup[key] = text
         if cvss is not None and clear_cvss:
             raise StoreError("give a CVSS vector or clear it, not both")
         vector = cvss.strip() if cvss is not None else None
@@ -1203,9 +1226,10 @@ class SessionState:
                 rev["cvss"] = vector
             elif clear_cvss:
                 rev["cvss"] = None
+            rev.update(writeup)
             if rev["cvss"] and not rev["severity"]:
                 raise StoreError("set a qualitative severity before (or with) a CVSS vector")
-            keys = ("review", "severity", "severity_rationale", "cvss", *_SUGGESTION_KEYS)
+            keys = ("review", "severity", "severity_rationale", "cvss", *_SUGGESTION_KEYS, *_WRITEUP_KEYS)
             if all(rev[k] == current[k] for k in keys):
                 raise StoreError("the review changes nothing")
             self._insert_revision(c, rev)
@@ -1216,6 +1240,7 @@ class SessionState:
                       data={"rev": rev["rev"], "state": current["state"], "reason": reason[:200],
                             **{k: rev[k] for k in ("review", "severity", "cvss", "suggested_severity")},
                             "used_suggestion": use_suggested,
+                            "writeup_changed": sorted(k for k in writeup if writeup[k] != current[k]),
                             "previous": {k: current[k] for k in
                                          ("review", "severity", "cvss", "suggested_severity")}}),
             )

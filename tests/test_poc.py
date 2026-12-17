@@ -326,7 +326,7 @@ def test_v8_databases_upgrade_to_v9(state) -> None:
     for _ in range(2):
         with SessionState(state.dir) as reopened:
             version = reopened._conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
-            assert version == str(SCHEMA_VERSION) == "10"
+            assert version == str(SCHEMA_VERSION) == "11"
             assert reopened.pocs() == [] and reopened.attachments() == []
             assert reopened.finding(fid)["state"] == "confirmed"
 
@@ -341,7 +341,7 @@ def test_enum_values() -> None:
 def test_report_without_pocs_keeps_static_limitation(state) -> None:
     _finding(state)
     report = build_report(state)
-    assert report["format_version"] == "10"
+    assert report["format_version"] == "11"
     assert report["counts"]["pocs"] == 0 and report["counts"]["attachments"] == 0
     assert any(lim.startswith("Static analysis of the APK only") for lim in report["limitations"])
     assert report["findings"][0]["poc_status"] == "none"

@@ -98,9 +98,9 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M3 — Single supervised agent | Merged (#12); gate met (see §9) |
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
-| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) merged (#26); slice 5 (approval-gated non-root dynamic testing, §22) on `feat/m6-slice5-dynamic-testing`; slices 6–7 not started |
-| M7 — Reporting and terminal UX | Not started |
-| M8 — External interfaces and evaluation | Not started |
+| M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) merged (#26, #27); slice 5 (approval-gated non-root dynamic testing, §22) merged (#28); slice 6 (finding synthesis, §23) merged (#29–#32), thesis proven in live DVMA runs (static and on an emulator). Root-only methods (`root-storage`, Frida) remain open |
+| M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 2 (#34, which also carried slice 1: live view, `session watch`, keyboard controls) merged; slice 4 (one-command PDF, §25) merged (#37). Code complete; the Windows manual pass (`pr/m7-untested.md`) closes it |
+| M8 — External interfaces and evaluation | In progress. Plan in `plans/m8-slicing.md`. Slice 1 (evaluation harness, §26) merged (#39); slices 2-3 (read-only MCP server and policy consistency, §27) merged (#40); slice 4 (providers, §28) on `feat/m8-slice4-providers`. Slice 5 (measured DVMA runs) left |
 
 ## 7. M1 first slice — what landed
 
@@ -616,7 +616,7 @@ The map is advisory steering only; it never changes scope, the capability probe,
 
 Tests: three new tests in `tests/test_device_actions.py` (a gap in a validatable area is hinted; no hint for an area the method cannot validate; no hint without a device). Full suite on Linux: 1326 passed, 27 skipped, 76.3 % coverage.
 
-### Increment 4: the empty-handed finish gate (on `feat/m6-slice6-empty-handed-gate`, not merged)
+### Increment 4: the empty-handed finish gate (merged, #32)
 
 The exact failing outcome was 0 observations and 0 findings after ~250 successful tool calls. The coverage gate (increment 1) forces a status per area, but a run could still record every area as `covered`/`gap` and finish having concluded nothing from real evidence. This increment closes that: the root may not `finish` while it has gathered evidence but recorded nothing from it.
 
@@ -628,9 +628,134 @@ The exact failing outcome was 0 observations and 0 findings after ~250 successfu
 
 No new dependency, no schema change; it reuses `max_finish_nudges` (the CLI sets 3). Tests: two new in `tests/test_agent.py` (finish refused when evidence was gathered but nothing recorded, then accepted once an observation exists; the gate opens after the nudge limit). Full suite on Linux: 1328 passed, 27 skipped, 76.4 % coverage.
 
+### Live results on DVMA (2026-12-15): the synthesis thesis is proven
+
+Both parts of `pr/m6-slice6-synthesis-experiment.md` were run by the maintainer on Windows with GLM-4.6 and the four increments merged. Same app (DVMA) as the run in §22 that produced 0 observations and 0 findings.
+
+- **Part 1, static, Deep depth (no device).** **18 findings**, and every expected coverage area has a recorded status (full coverage). Before slice 6 the comparable run ended with 0 findings and 6 of 12 areas unrecorded.
+- **Part 2, live, Deep depth on an API-37 emulator (non-root).** **26 findings and 52 observations**, all **12 of 12** coverage areas covered. The agent used the approved device actions as evidence instead of only reading code:
+  - the exported `VulnerableProvider` was **confirmed dynamically**: the live `device.query_provider` call returned the `alice`, `bob` and `admin` rows;
+  - the **plaintext private files** were confirmed through `device.run_as`.
+- **The approval gate held.** The operator approved 2 device actions, which ran; 2 `device.run_as` reads were still **pending** at the end of the run and did not run.
+- **Runs stopped on limits, not failures.** Both live runs paused on the step or budget limit; no tool or loop error ended them.
+
+So the loop changes alone (coverage gate, gather cadence, dynamic steering, empty-handed gate) turned GLM-4.6 from "gathers but never concludes" into a run that synthesises cited findings, including dynamically confirmed ones. The stronger-model comparison (plan piece E, Part 3) was not needed to locate the gap and was not run.
+
+**State the results leave behind.** The 26 findings are agent output: **none has been reviewed by the operator yet, and no tester severity is set**, so they carry only the agent's suggested severity and are not confirmed vulnerabilities in the report sense (§18). The 2 pending run-as approvals can be approved and the session resumed, or denied.
+
 ### Known limitations and what is next
 
-- **Not yet measured against the failing run.** The four increments (coverage gate, gather-cadence, dynamic steering, empty-handed gate) shape the loop so a run cannot end silent or empty-handed, but whether they make GLM-4.6 actually produce *correct* findings for the exported components and provider rows is unproven. The next step is the stronger-model experiment (plan piece E): rerun the same DVMA session to tell whether the remaining gap is the model or the loop. Steps: `pr/m6-slice6-synthesis-experiment.md`.
-- The empty-handed gate forces the agent to record *something* or explicitly say the app is clean; it cannot judge whether what it records is right. That is the model's job, which is why the experiment matters before more loop work.
-- The cadence nudge counts read-only calls run-wide, not per coverage area (tool calls are not tagged with an area). A true **per-area** cap (plan piece B) still needs area-tagged tool calls, which is not a small change; it is deferred until the experiment shows whether it is worth the plumbing.
+- **Correctness is reviewed by the operator, not by the loop.** The gates make a run consolidate; they cannot judge whether each finding is right. The live findings above are unreviewed (no tester severity), so their precision is not yet measured.
+- The empty-handed gate forces the agent to record *something* or explicitly say the app is clean; it cannot judge whether what it records is right.
+- The cadence nudge counts read-only calls run-wide, not per coverage area (tool calls are not tagged with an area). A true **per-area** cap (plan piece B) is deferred; the live results above show it is not needed to close the synthesis gap.
 - Gap reporting (piece D) already exists in the report's coverage section.
+- Root-only validation methods (`root-storage`, Frida) remain open for a later M6 slice.
+- Next: M7 (reporting and terminal UX).
+
+## 24. M7 slice 3 — client-grade report, DOCX and HTML (merged, #33)
+
+The maintainer asked for the client report as PDF or DOCX. DOCX is built with the standard library (zipfile + WordprocessingML), so no dependency; HTML shares the same layout and prints to PDF from a browser. A one-command `--format pdf` (slice 4) is still open: the plan's option 4 (drive an installed Edge/Chrome headless) keeps the core dependency-free.
+
+| Piece | Where |
+|---|---|
+| One document model in the blueprint 10 order (cover, executive summary, scope/assumptions/limitations, methodology, application context, finding summary, detailed findings, PoC evidence, coverage and outstanding work, appendices), rendered by `render_html` and `render_docx`, so both formats say the same thing | `droidreaver/assessment/client_report.py` |
+| `for_audience`: `client` refuses while findings are unreviewed or the session is running/stopping (human review before delivery), omits observations (unless asked), agent summary, worker notes, revision history and model cost, redacts every text with the provider redaction patterns, drops local paths and marks each evidence reference restricted. Counts are never edited | `client_report.py` |
+| Tester-written `impact` and `remediation` on finding revisions (schema 11), set with `session review --impact/--remediation`, kept across agent revisions like severity, never in the agent's briefing | `store.py`, `session_cli.py` |
+| Severity × status matrix in the counts; report format 11 | `report.py` |
+| Report evidence re-checks the hash of every tool output it cites (once per artifact per report); a tampered or missing output makes the observation/finding/coverage evidence invalid and adds a limitation. Before, only directly cited artifacts and attachments were hash-checked | `report.py` (`_Evidence`) |
+| `session report --format md|json|html|docx --audience internal|client --classification ... --include-observations`; the rendered file is stored as a session artifact and the event records format, audience and redaction counts | `session_cli.py` |
+
+Gate tests: `tests/test_report_gate.py` (counts match records; every evidence reference resolves or is flagged; paused, stopped, cancelled, empty and budget-exhausted sessions render in all four formats) and `tests/test_client_report.py` (audiences, redaction, restricted evidence, structure order, matrix, HTML self-contained and escaped, DOCX well-formed and byte-for-byte deterministic, CLI). Full suite on Linux: 1358 passed, 27 skipped, 77.3 % coverage. A sample client DOCX was converted with LibreOffice and the HTML printed with Chromium to check the layout.
+
+### Known limitations
+
+- Not opened in Microsoft Word yet; checked with LibreOffice only. Word is stricter about some package details.
+- No table of contents (Word can insert one; a field-based TOC would need Word to update it on open).
+- Redaction is pattern-based (same patterns as provider redaction): it favours recall, and a secret in an unusual format can still pass. Review the client file before delivery.
+- Description, coverage notes and open questions are agent-drafted text shown after review; the report labels them so, it does not rewrite them.
+- PDF came with slice 4 (§25).
+
+## 25. M7 slice 4 — one-command PDF (merged, #37; Windows test fix #38)
+
+Option 4 of the M7 slice plan: print the slice 3 HTML with a browser the operator already has, so the core stays dependency-free.
+
+| Piece | Where |
+|---|---|
+| `find_browser`: `--browser PATH`, then `DROIDREAVER_BROWSER`, then `msedge` / `chrome` / `google-chrome` / `chromium` on PATH, then the usual install folders (Program Files and LocalAppData on Windows, /Applications on macOS). A named browser that does not exist is an error, not a silent fallback. Never installs anything | `droidreaver/assessment/pdf.py` |
+| `html_to_pdf`: writes the HTML to a private temp folder and runs the browser through `proc.run_argv` (argv list, 120 s timeout, process tree killed) with `--headless`, a throwaway `--user-data-dir`, extensions/sync/component updates/background networking off and `--print-to-pdf`; `--no-sandbox` only when running as root on Linux. The output must start with `%PDF-`, otherwise the browser's own last lines are reported | `pdf.py` |
+| `session report --format pdf -o FILE [--browser PATH]`, any audience; the PDF is stored as a report artifact and the `report.rendered` event names the browser. Without a browser the command exits 2 and points to `--browser`, `--format docx` or `html` | `droidreaver/session_cli.py` |
+| Threat model: what the PDF path runs and that nothing leaves the host | `THREAT_MODEL.md` |
+
+Tests (`tests/test_pdf_report.py`, 10; including the sandbox-crash retry): browser discovery order and refusal; argv is headless/offline with a throwaway profile; a browser that writes nothing or a non-PDF is an error; a hanging browser is killed; the CLI needs `--output` and a browser; a fake browser path stores the artifact and event; a real Chromium prints the client report (skipped where none is installed). A sample client PDF was printed with Chromium on Linux and checked visually.
+
+### Known limitations
+
+- Not run with Edge or Chrome on Windows yet; only Chromium on Linux. The Windows install-folder lookup is untested.
+- On Linux hosts that forbid Chromium's sandbox (seen on the GitHub Ubuntu runner: exit -6), the print is retried once with `--no-sandbox`; the CLI says so and the event records `browser_sandbox: false`. The page is DroidReaver's own escaped HTML with no scripts or external references, loaded from a local file with networking off.
+- Page headers/footers come from the HTML print stylesheet; the browser's own header/footer is turned off (`--no-pdf-header-footer`, plus the older spelling).
+- The browser binary is trusted as installed; DroidReaver does not verify it.
+
+## 26. M8 slice 1 — evaluation harness (merged, #39)
+
+M8 tunes reliability "based on benchmark results" (roadmap), so the yardstick comes first. Plan: `plans/m8-slicing.md`. No new dependency, no schema change.
+
+| Piece | Where |
+|---|---|
+| Ground-truth TOML per lab app: `[app] package`, `[[issue]]` (id, title, area, `keywords`, optional `components`) and `[[negative]]` (things that must not be reported). A finding matches when its title, claim or component contains a keyword and, if components are given, one of them. Keyword matching is deliberate: readable, correctable, and every match is listed | `droidreaver/assessment/evaluate.py` (`load_truth`), `evals/dvma.toml` (draft) |
+| `score(state, truth)`: read-only and offline. Per issue: confirmed / found / observed only / missed. Recall and confirmed recall; reviewed precision (accepted vs rejected); known negatives reported; credited findings not in the truth file (listed for a human to decide); duplicates; unsupported claims (evidence no longer resolves); coverage; cost, tokens, model calls, wall time; tool reliability; human interventions; scope (out-of-scope refusals, and executed calls on a device outside scope, a blocking failure). Agent-rejected, duplicate and reviewer-rejected findings are not credited | `evaluate.py` |
+| `droidreaver eval score [ID] --truth FILE [--format md|json] [-o]` (exit 3 on a scope violation) and `eval compare A.json B.json ...` (per-run table, mean/min/max per depth and model, per-issue matrix). Comparing scores from different truth files is refused | `droidreaver/eval_cli.py`, `droidreaver/cli.py` |
+| `SessionState.invocation_params()` (read-only) for the scope check | `droidreaver/assessment/store.py` |
+
+Tests: `tests/test_evaluate.py` (14): matching, recall/precision/negatives/unmatched/duplicates, scoring writes nothing, observed-only, executed out-of-scope device call fails the run, wrong-app truth refused, malformed truth files, the shipped DVMA truth loads, compare spread and mixed-truth refusal, CLI, and a mock agent run scored end to end. Full suite on Linux: 1399 passed, 27 skipped, 77.5 % coverage.
+
+### Known limitations
+
+- `evals/dvma.toml` is a draft from the manifest and the live runs, not an official answer key; recall means little until the maintainer confirms it and adds known negatives.
+- Keyword matching can over- or under-match; the report lists every match and every unmatched finding so a human can correct the truth file or the finding.
+- Precision is only measured over findings a tester reviewed; unreviewed findings are counted, not judged.
+- No live scoring yet: slice 5 runs Basic/Extended/Deep and models on DVMA and records the measured numbers.
+
+## 27. M8 slices 2-3 — read-only MCP server and policy consistency (merged, #40)
+
+Maintainer decision (2026-12-16): standard library, no `mcp` SDK (it would add pydantic, anyio and httpx).
+
+| Piece | Where |
+|---|---|
+| `McpServer`: newline-delimited JSON-RPC 2.0 over stdio, logs on stderr. Dual-era: the 2026-07-28 stateless protocol (`server/discover`, per-request `_meta` protocol version, `UnsupportedProtocolVersion` -32022, `resultType`, `ttlMs`/`cacheScope`) and the legacy `initialize` handshake (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05) that most clients still speak. No batching, no server-initiated requests | `droidreaver/assessment/mcp_server.py` |
+| Tools: the session's read-only tools from `default_tools(scope)` that are installed, sorted, with the agent's JSON schemas and `readOnlyHint`. Calls go through `ToolGateway.invoke` as actor `mcp`; the reply is the agent's payload shape, redacted and capped. Consequential tools are refused before the gateway (nothing queued); unknown tools are a JSON-RPC -32602 | `mcp_server.py` |
+| Resources: `droidreaver://session`, `findings`, `observations`, `coverage`, `report` (internal Markdown) and `droidreaver://artifact/{id}` for artifact kinds `artifact.read` allows (hash-verified); never the APK or transcripts. Unknown URIs are -32602 | `mcp_server.py` |
+| `droidreaver mcp serve [ID]`: stdout carries only the protocol; status goes to stderr | `droidreaver/mcp_cli.py`, `droidreaver/cli.py` |
+| Threat model: an "MCP Clients" section (what is exposed, what leaves the machine, redaction limits) | `THREAT_MODEL.md` |
+
+Gate part "policy consistency across interfaces": `tests/test_policy_consistency.py` runs the same calls through `session tool`, the gateway as the agent calls it, a real mock-agent run, and MCP. A missing parameter, an artifact from outside the session, a device outside scope, a wrong parameter type and an inactive session are refused with the same status and error category everywhere; unknown tools run nowhere; consequential actions are queued by the CLI and the agent and never by MCP. `tests/test_mcp.py` (13) covers both eras, version errors, tool listing with and without a device, gateway calls as `mcp`, redaction of a planted key, refusals without queuing, a paused session, resources, stdio framing and the CLI. Full suite on Linux: 1420 passed, 27 skipped, 77.8 % coverage.
+
+### Known limitations
+
+- Not yet tried with a real MCP client (Claude Code, Claude Desktop); tested with JSON-RPC messages only.
+- Tools only run while the session is initializing or running, as for `session tool`; on a finished session the client can read resources but not run tools. Whether MCP should be allowed to run read-only tools on a finished session is a policy choice for later.
+- What the client's model does with the data is outside DroidReaver's control (see THREAT_MODEL).
+- No Streamable HTTP transport; stdio only.
+
+## 28. M8 slice 4 — more providers (on `feat/m8-slice4-providers`, not merged)
+
+No new dependency: both clients use `requests`, which DroidReaver already has. Keys stay environment-only (`DROIDREAVER_<PROVIDER>_API_KEY`).
+
+| Piece | Where |
+|---|---|
+| Presets `openrouter` (`https://openrouter.ai/api/v1`), `openai` (`https://api.openai.com/v1`, sends `max_completion_tokens` because OpenAI's reasoning models reject `max_tokens`) and `local` (Ollama `http://localhost:11434/v1` by default, LM Studio via `base_url`; no key required, an optional `DROIDREAVER_LOCAL_API_KEY` is sent if set) on the existing OpenAI-compatible client | `droidreaver/providers/factory.py`, `openai_compat.py` |
+| URL rule: every endpoint is `https://`, except that `local` also accepts plain `http://` whose host is exactly `localhost`, `127.0.0.1` or `::1`. HTTP error classification moved to shared helpers used by both clients | `openai_compat.py` (`check_base_url`, `classify_http_error`) |
+| Native `anthropic` client on the Messages API (`/v1/messages`, `x-api-key`, `anthropic-version: 2026-10-21`). System messages become `system`; tool calls become `tool_use` blocks and tool replies `tool_result` blocks, the results of one turn in one user message; same-role turns merge. Usage: the API's `input_tokens` excludes cache reads and writes, so the contract's `input_tokens` adds them and `cached_input_tokens` is the cache reads. `stop_reason` is passed through (`refusal` arrives as a finish reason with no tool calls), `model_context_window_exceeded` is a context-length error, 529 is a retryable server error | `droidreaver/providers/anthropic.py` |
+| Decision: thinking blocks are neither kept nor replayed, and no `thinking`, `temperature` or server-side `fallbacks` are sent. The agent elides old tool results to bound context, which is a history edit; newer Claude models bind thinking blocks to the exact history and may reject them after an edit, while leaving every thinking block out is accepted. `temperature` is rejected by API version 2026-10-21. A server-side fallback could answer with a different model at different prices, which the USD ledger (pricing per configured model) would not account for | `anthropic.py` |
+| `capability_issues()`: errors (no tool calls; provider output limit below the agent's 4,096 tokens per call) and warnings (no pricing; small context window; pricing on a local model). `session model-check` prints the capabilities and issues and exits 2 without sending on an error; `assess` refuses before creating a session | `factory.py`, `session_cli.py`, `assess_cli.py` |
+| `agent setup`: the new providers, default model `claude-opus-5-5` for `anthropic`, Anthropic prices to check (Opus 5.5, Sonnet 5.5, Fable 5.2; dated 2026-11-03), `local` priced at 0 with a keyless note, `--base-url` checked with the same URL rule, and the cmd form (`set VAR=...`) of the key hint | `assess_cli.py` |
+
+Tests: `tests/test_provider_presets.py` (34) covers the Anthropic request and response mapping, merging of tool results, usage with cache reads, refusal and context-window stop reasons, HTTP error classes (401/403/429/529, credit balance, prompt too long), key scrubbing, every preset's URL and key variable, `max_completion_tokens`, the keyless local client, the loopback rule (including `localhost.evil.example` and a userinfo trick), capability issues, `model-check` refusing without sending, and `agent setup` for `local` and `anthropic`. A real `requests` call to a fake OpenAI-compatible server on 127.0.0.1 worked keyless. Full suite on Linux: 1454 passed, 27 skipped, 78.0 % coverage, also under Click 8.1.8.
+
+### Known limitations
+
+- No live call to Anthropic, OpenAI, OpenRouter, Ollama or LM Studio was made; every wire format is tested against recorded shapes only.
+- Preset capabilities are conservative ceilings (32k output for the hosted presets, 8k for local), not per-model values; whether a local model supports tool calls depends on the model loaded.
+- Responses are not streamed. Very long single calls could hit the 120 s timeout; the agent asks for 4,096 output tokens per call.
+- Anthropic prompt caching is not requested (no `cache_control`), so cache-write pricing is not modelled.
+- OpenRouter's own cost field and provider routing preferences are not used.
+
