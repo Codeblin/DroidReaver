@@ -1,0 +1,376 @@
+"""Live view of a session (M7 slice 1, blueprint 09).
+
+``snapshot`` reads a session into plain data; ``render`` turns that data into a
+rich renderable. The view is an observer only: it reads the session database
+(WAL mode, so it never blocks the runner), never takes the runner lock and never
+changes a record. ``LiveObserver`` refreshes a ``rich.live.Live`` from its own
+thread and its own database connection, so the agent's thread is untouched.
+
+Titles, tasks and notes shown here were written by the model or come from the
+APK; they are rendered as plain text, never as markup.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from rich.console import Group
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from droidreaver.assessment.budget import Ledger
+from droidreaver.assessment.depth import profile_for
+from droidreaver.assessment.models import ApprovalStatus, SessionStatus, WorkerStatus
+from droidreaver.assessment.store import SessionState
+
+RECENT_EVENTS = 12
+TEXT_CAP = 90
+
+# Events worth a line in the activity feed. Model calls, artifact bookkeeping and
+# budget reservations are counted or summarized elsewhere, not listed.
+_FEED_ACTIONS = frozenset({
+    "agent.started", "agent.stopped", "agent.error", "agent.recovered", "agent.tool_refused",
+    "agent.consolidation_nudge", "agent.consolidation_cadence", "devices.probed",
+    "tool.invoked", "tool.denied",
+    "observation.recorded", "finding.proposed", "finding.revised", "finding.reviewed",
+    "coverage.recorded", "question.opened", "question.resolved", "skill.loaded",
+    "approval.requested", "approval.approved", "approval.denied", "approval.executed",
+    "worker.created", "worker.started", "worker.ended", "worker.refused", "worker.spawn_refused",
+    "budget.exhausted", "session.status",
+})
+
+_SEVERITY_ORDER = ("critical", "high", "medium", "low", "info")
+
+
+def _parse_ts(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts)
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _cap(text: Any, n: int = TEXT_CAP) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def _feed_line(e) -> str:
+    d = e.data or {}
+    a = e.action
+    if a == "tool.invoked":
+        return f"{d.get('tool', '?')} -> {e.result}"
+    if a == "tool.denied":
+        return f"{d.get('tool', '?')} denied ({d.get('error_category') or 'policy'})"
+    if a == "coverage.recorded":
+        return f"coverage {d.get('area', '?')}: {e.result}"
+    if a == "observation.recorded":
+        return f"observation: {_cap(d.get('title'))}"
+    if a == "finding.proposed":
+        sev = d.get("suggested_severity")
+        return f"finding ({e.result}{', suggests ' + sev if sev else ''}): {_cap(d.get('title'))}"
+    if a == "finding.revised":
+        return f"finding {e.correlation_id} {d.get('from', '?')} -> {e.result}"
+    if a == "finding.reviewed":
+        return f"finding {e.correlation_id} reviewed: {e.result}"
+    if a == "approval.requested":
+        return f"approval requested: {d.get('tool', '?')} ({e.correlation_id})"
+    if a.startswith("approval."):
+        return f"approval {e.correlation_id} {a.split('.', 1)[1]}: {e.result}"
+    if a == "worker.created":
+        return f"worker {e.correlation_id} created"
+    if a == "worker.started":
+        return f"worker {e.correlation_id} started"
+    if a == "worker.ended":
+        return f"worker {e.correlation_id} ended: {e.result} ({d.get('stop_reason', '')})"
+    if a == "agent.consolidation_nudge":
+        return "finish refused: unrecorded areas " + ", ".join(d.get("areas") or [])
+    if a == "agent.consolidation_cadence":
+        return f"steered to consolidate after {d.get('streak', '?')} read-only calls"
+    if a == "agent.tool_refused":
+        return f"tool {d.get('tool', '?')} refused: {_cap(d.get('reason'), 60)}"
+    if a == "agent.started":
+        return "agent run started"
+    if a == "agent.stopped":
+        return f"agent run stopped: {e.result}"
+    if a == "session.status":
+        return f"session {d.get('from', '?')} -> {e.result}"
+    if a == "skill.loaded":
+        return f"skill loaded: {d.get('skill', '?')}"
+    if a == "question.opened":
+        return f"question: {_cap(d.get('text') or e.correlation_id)}"
+    return f"{a}: {e.result}"
+
+
+def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = RECENT_EVENTS) -> dict[str, Any]:
+    """Everything the live view shows, read from the session's records."""
+    now = now or datetime.now(timezone.utc)
+    with state.snapshot():
+        s = state.session()
+        events = state.events()
+        usage = Ledger(state).summary()
+        workers = state.workers()
+        findings = state.findings()
+        observations = state.observations()
+        coverage = state.coverage()
+        pending = state.approvals(status=ApprovalStatus.PENDING.value)
+        invocations = state.invocations() if workers else []
+
+    run: dict[str, Any] | None = None
+    for e in events:
+        if e.action == "agent.started":
+            run = {"started_at": e.ts, "stopped_at": None, "reason": None, "provider": e.data.get("provider"),
+                   "model": e.data.get("model"), "max_steps": (e.data.get("limits") or {}).get("max_steps"),
+                   "root_calls": 0, "model_calls": 0, "start_seq": e.seq}
+        elif run is not None and e.action == "model.call":
+            run["model_calls"] += 1
+            if e.actor == "root":
+                run["root_calls"] += 1
+        elif run is not None and e.action == "agent.stopped":
+            run.update(stopped_at=e.ts, reason=e.result)
+    active = bool(run and run["stopped_at"] is None and s.status is SessionStatus.RUNNING)
+    elapsed = None
+    if run:
+        start = _parse_ts(run["started_at"])
+        end = _parse_ts(run["stopped_at"]) if run["stopped_at"] else now
+        if start and end:
+            elapsed = max(int((end - start).total_seconds()), 0)
+
+    by_state: dict[str, int] = {}
+    by_severity: dict[str, int] = {}
+    by_suggested: dict[str, int] = {}
+    unreviewed = 0
+    for f in findings:
+        by_state[f["state"]] = by_state.get(f["state"], 0) + 1
+        if f.get("severity"):
+            by_severity[f["severity"]] = by_severity.get(f["severity"], 0) + 1
+        elif f.get("suggested_severity"):
+            by_suggested[f["suggested_severity"]] = by_suggested.get(f["suggested_severity"], 0) + 1
+        if f.get("review") == "unreviewed":
+            unreviewed += 1
+
+    expected = list(profile_for(s.depth).areas)
+    feed = [e for e in events if e.action in _FEED_ACTIONS and (run is None or (e.seq or 0) >= run["start_seq"])]
+    limits = usage["limits"]
+    return {
+        "session": {"id": s.id, "package": s.scope.package_name, "depth": s.depth.value, "status": s.status.value,
+                    "devices": list(s.scope.permitted_devices)},
+        "run": None if run is None else {k: v for k, v in run.items() if k != "start_seq"},
+        "active": active,
+        "elapsed_s": elapsed,
+        "budget": {
+            "spent_usd": usage["settled_cost_usd"], "reserved_usd": usage["reserved_cost_usd"],
+            "limit_usd": limits.get("max_cost_usd"), "spent_tokens": usage["settled_tokens"],
+            "limit_tokens": limits.get("max_tokens"),
+        },
+        "workers": [{"id": w["id"], "status": w["status"], "objective": _cap(w["objective"], 60),
+                     "task": _cap(w["objective"], 400), "areas": list(w.get("areas") or []),
+                     "steps": w["steps"], "max_steps": w["max_steps"], "stop_reason": w.get("stop_reason") or "",
+                     "summary": _cap(w.get("summary"), 400),
+                     "recent_tools": [f"{r['tool']} -> {r['status']}" for r in invocations
+                                      if r.get("actor") == w["id"]][-5:]} for w in workers],
+        "finding_list": [{"id": f["id"], "state": f["state"], "severity": f.get("severity"),
+                          "suggested_severity": f.get("suggested_severity"), "review": f.get("review"),
+                          "title": _cap(f.get("title"), 120)} for f in findings][-50:],
+        "findings": {"total": len(findings), "by_state": by_state, "unreviewed": unreviewed,
+                     "by_severity": {k: by_severity[k] for k in _SEVERITY_ORDER if k in by_severity},
+                     "by_suggested_severity": {k: by_suggested[k] for k in _SEVERITY_ORDER if k in by_suggested}},
+        "observations": len(observations),
+        "coverage": {"expected": len(expected),
+                     "recorded": sum(1 for a in expected if a in coverage),
+                     "by_status": _count(coverage[a]["status"] for a in expected if a in coverage),
+                     "unrecorded": [a for a in expected if a not in coverage]},
+        "pending_approvals": [{"id": a["id"], "tool": a.get("tool", "?"), "device": a.get("device") or "",
+                               "preview": _cap(a.get("preview"), 300)} for a in pending],
+        "recent": [{"ts": e.ts, "actor": e.actor, "text": _feed_line(e)} for e in feed[-recent:]],
+    }
+
+
+def _count(values) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for v in values:
+        out[v] = out.get(v, 0) + 1
+    return out
+
+
+def _clock(seconds: int | None) -> str:
+    if seconds is None:
+        return "--:--:--"
+    h, rem = divmod(seconds, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{sec:02d}"
+
+
+def _usd(value: Any) -> float | None:
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _budget_text(b: dict[str, Any]) -> str:
+    spent, limit, reserved = _usd(b["spent_usd"]), _usd(b["limit_usd"]), _usd(b["reserved_usd"])
+    parts = []
+    if limit is not None or spent:
+        parts.append(f"${spent or 0:.2f}" + (f" / ${limit:.2f}" if limit is not None else ""))
+    if b["limit_tokens"] is not None or not parts:
+        parts.append(f"{b['spent_tokens']:,} tok" + (f" / {b['limit_tokens']:,}" if b["limit_tokens"] else ""))
+    if reserved:
+        parts.append(f"(${reserved:.2f} reserved)")
+    return "  ".join(parts)
+
+
+def render(snap: dict[str, Any], *, pane: Any = None, footer: Any = None):
+    """A rich renderable for one snapshot. Untrusted strings are never parsed as markup."""
+    s, run = snap["session"], snap["run"]
+    head = Text()
+    head.append("DROIDREAVER", style="bold cyan")
+    head.append(f" | {s['depth'].capitalize()}")
+    if run:
+        head.append(f" | {run['provider']}/{run['model']}")
+    head.append(f" | {_clock(snap['elapsed_s'])}")
+    status_style = "green" if snap["active"] else "yellow"
+    head.append(f" | {s['status']}" + (" (running)" if snap["active"] else ""), style=status_style)
+
+    line2 = Text(f"Target: {s['package']}  Session: {s['id']}")
+    if s["devices"]:
+        line2.append(f"  Devices: {', '.join(s['devices'])}")
+    line3 = Text(f"Budget: {_budget_text(snap['budget'])}")
+    if run:
+        steps = f"{run['root_calls']}" + (f"/{run['max_steps']}" if run["max_steps"] else "")
+        line3.append(f"   Steps: {steps}   Model calls: {run['model_calls']}")
+        if run["reason"]:
+            line3.append(f"   Stopped: {run['reason']}", style="yellow")
+
+    f, c = snap["findings"], snap["coverage"]
+    counts = Text()
+    counts.append(f"Findings: {f['total']}", style="bold")
+    if f["by_state"]:
+        counts.append(" (" + ", ".join(f"{v} {k}" for k, v in sorted(f["by_state"].items())) + ")")
+    if f["total"]:
+        counts.append(f", {f['unreviewed']} unreviewed")
+    counts.append(f"   Observations: {snap['observations']}")
+    counts.append(f"   Coverage: {c['recorded']}/{c['expected']}")
+    if c["by_status"]:
+        counts.append(" (" + ", ".join(f"{v} {k}" for k, v in sorted(c["by_status"].items())) + ")")
+    sev = Text()
+    if f["by_severity"]:
+        sev.append("Severity (tester): " + ", ".join(f"{k} {v}" for k, v in f["by_severity"].items()) + "   ")
+    if f["by_suggested_severity"]:
+        sev.append("Suggested (agent, unverified): "
+                   + ", ".join(f"{k} {v}" for k, v in f["by_suggested_severity"].items()), style="dim")
+
+    parts: list[Any] = [head, line2, line3, counts]
+    if sev.plain:
+        parts.append(sev)
+    if snap["pending_approvals"]:
+        parts.append(Text(f"Pending approvals: {len(snap['pending_approvals'])} ("
+                          + ", ".join(f"{a['id']} {a['tool']}" for a in snap["pending_approvals"][:4])
+                          + (", …" if len(snap["pending_approvals"]) > 4 else "")
+                          + ")  review with: droidreaver session approvals", style="magenta"))
+
+    if snap["workers"]:
+        wt = Table(show_edge=False, header_style="bold cyan", pad_edge=False, expand=True)
+        for col in ("Worker", "Status", "Steps", "Task"):
+            wt.add_column(col, overflow="ellipsis", no_wrap=True, ratio=1 if col == "Task" else None)
+        for w in snap["workers"]:
+            style = "green" if w["status"] == WorkerStatus.RUNNING.value else (
+                "dim" if w["status"] == WorkerStatus.QUEUED.value else "")
+            wt.add_row(Text(w["id"]), Text(w["status"], style=style), Text(f"{w['steps']}/{w['max_steps']}"),
+                       Text(w["objective"]))
+        parts.append(wt)
+
+    feed = Table(show_header=False, show_edge=False, pad_edge=False, box=None, expand=True)
+    feed.add_column("time", style="dim", no_wrap=True)
+    feed.add_column("actor", style="cyan", no_wrap=True)
+    feed.add_column("event", overflow="ellipsis", no_wrap=True, ratio=1)
+    for r in snap["recent"]:
+        ts = _parse_ts(r["ts"])
+        feed.add_row(ts.astimezone().strftime("%H:%M:%S") if ts else "", Text(r["actor"]), Text(r["text"]))
+    if not snap["recent"]:
+        feed.add_row("", "", Text("no activity yet", style="dim"))
+    parts.append(Panel(feed, title="Recent activity", border_style="dim"))
+    if c["unrecorded"] and snap["active"]:
+        parts.append(Text("Not yet recorded: " + ", ".join(c["unrecorded"]), style="dim"))
+    if pane is not None:
+        parts.append(pane)
+    if footer is not None:
+        parts.append(footer)
+    return Panel(Group(*parts), border_style="cyan" if snap["active"] else "yellow")
+
+
+class LiveObserver:
+    """Refresh a ``rich.live.Live`` from a session, on its own thread and connection.
+
+    With a ``controller`` and a ``keys`` reader, the same thread also reads keys and
+    hands them to the controller, which acts through this thread's connection.
+    """
+
+    def __init__(self, session_dir: Path, live, *, interval: float = 1.0, controller=None, keys=None) -> None:
+        self.session_dir = Path(session_dir)
+        self.live = live
+        self.interval = interval
+        self.controller = controller
+        self.keys = keys
+        self.last: dict[str, Any] | None = None
+        self.quit = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, name="droidreaver-live", daemon=True)
+
+    def __enter__(self) -> LiveObserver:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self._stop.set()
+        self._thread.join(timeout=max(self.interval * 3, 2.0))
+
+    def _frame(self, state: SessionState) -> None:
+        try:
+            self.last = snapshot(state)
+            if self.controller is None:
+                self.live.update(render(self.last))
+            else:
+                self.live.update(render(self.last, pane=self.controller.pane(self.last),
+                                        footer=self.controller.footer()))
+        except Exception:  # noqa: BLE001 - a busy or mid-migration read; try again next tick
+            pass
+
+    def _wait(self, state: SessionState) -> None:
+        """Wait one interval; with keys, poll them and redraw after each one handled."""
+        if self.controller is None or self.keys is None or not getattr(self.keys, "enabled", False):
+            self._stop.wait(self.interval)
+            return
+        end = time.monotonic() + self.interval
+        while not self._stop.is_set() and time.monotonic() < end:
+            key = self.keys.read(0.05)
+            if key is None:
+                continue
+            try:
+                if self.controller.handle(key, state, self.last or {}):
+                    self.quit = True
+            except Exception as e:  # noqa: BLE001 - a refused action must not break the view
+                self.controller.message = f"error: {e}"
+            self._frame(state)
+
+    def _loop(self) -> None:
+        try:
+            state = SessionState(self.session_dir)
+        except Exception:  # noqa: BLE001 - the view must never break the run
+            return
+        try:
+            while True:
+                stopping = self._stop.is_set()
+                self._frame(state)
+                if stopping:
+                    break
+                self._wait(state)  # a stop request still gets one final frame
+        finally:
+            state.close()

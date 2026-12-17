@@ -18,6 +18,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from droidreaver import __version__
 from droidreaver.assessment.budget import (
@@ -335,6 +336,64 @@ def session_show(session_id: str | None, n_events: int) -> None:
         console.print(ev)
 
 
+@session_group.command("watch")
+@click.argument("session_id", required=False)
+@click.option("--interval", type=click.FloatRange(0.2, 30.0), default=1.0, show_default=True,
+              help="Seconds between refreshes")
+@click.option("--once", is_flag=True, help="Print the current view once and exit")
+def session_watch(session_id: str | None, interval: float, once: bool) -> None:
+    """Watch a session's agent run live (read-only).
+
+    Shows budget, steps, workers, findings, coverage, pending approvals and
+    recent activity, refreshed from the session's records. It only reads: it
+    never takes the runner lock or changes the session, so it is safe to run
+    in a second terminal next to `session run` or `assess`. Ctrl+C or q stops
+    watching; the run continues.
+
+    Keys: p pauses the run, s stops it (asks first), a lists pending approvals
+    (y approves, n denies, each asks first), w shows workers (task, areas,
+    recent tools, summary), f lists findings. Controls use the same records as
+    `session pause/stop/approve/deny`: the agent sees a pause or stop before its
+    next step, and an approved action runs once when the session is resumed.
+    """
+    import time
+
+    from droidreaver.assessment.live import LiveObserver, render, snapshot
+
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        snap = snapshot(state)
+        session_dir = state.dir
+    if once or not snap["active"] or not console.is_terminal:
+        console.print(render(snap))
+        if not snap["active"] and not once:
+            console.print("[dim]No agent run is in progress on this session; this is its current state.[/]")
+        return
+
+    from rich.live import Live
+
+    from droidreaver.assessment.live_controls import LiveController
+    from droidreaver.keys import KeyReader
+
+    try:
+        with KeyReader() as keys, Live(render(snap), console=console, refresh_per_second=4) as live, \
+                LiveObserver(session_dir, live, interval=interval, controller=LiveController(allow_quit=True),
+                             keys=keys) as observer:
+            while not observer.quit and (observer.last is None or observer.last["active"]):
+                time.sleep(0.2)
+    except KeyboardInterrupt:
+        console.print("[yellow]Stopped watching.[/] The run continues; "
+                      f"[cyan]droidreaver session pause {session_id}[/] or [cyan]session stop[/] controls it.")
+        return
+    if observer.quit:
+        console.print("Stopped watching. The run continues unless you paused or stopped it.")
+        return
+    run = (observer.last or {}).get("run") or {}
+    console.print(f"Run ended: {run.get('reason') or 'stopped'}. "
+                  f"Report: [cyan]droidreaver session report {session_id}[/]")
+
+
 @session_group.command("tools")
 def session_tools() -> None:
     """List tools available to sessions (and later, to agents)."""
@@ -550,12 +609,14 @@ def session_budget(
 def session_model_check(session_id: str | None) -> None:
     """Send one tiny, fixed prompt to the configured model, accounted to this session.
 
-    Verifies provider configuration, API key and pricing. Only the fixed
-    prompt is sent: no target data.
+    Verifies provider configuration, API key and pricing, and first reports
+    capability mismatches that would stop a run (nothing is sent if there are
+    any). Only the fixed prompt is sent: no target data.
     """
+    from droidreaver.assessment.agent import AgentLimits
     from droidreaver.assessment.llm import AccountedModel, SessionInactive
     from droidreaver.providers import Message, ModelRequest, ProviderError, Role
-    from droidreaver.providers.factory import build_provider, load_agent_settings
+    from droidreaver.providers.factory import build_provider, capability_issues, load_agent_settings
 
     store, cfg = _store()
     session_id = _resolve(store, session_id)
@@ -565,8 +626,17 @@ def session_model_check(session_id: str | None) -> None:
     except ProviderError as e:
         console.print(f"[red]{escape(str(e))}[/]")
         sys.exit(2)
-    if settings.pricing is None:
-        console.print(f"[yellow]No pricing configured for {settings.model}; cost will not be tracked.[/]")
+    caps = provider.capabilities()
+    console.print(f"[dim]{settings.provider}/{escape(settings.model)}: tool calls "
+                  f"{'yes' if caps.tool_calls else 'no'}, max output {caps.max_output_tokens} tokens, context "
+                  f"{caps.context_window if caps.context_window else 'not published'}[/]")
+    issues = capability_issues(settings, caps, max_output_tokens=AgentLimits().max_output_tokens)
+    style = {"error": "red", "warning": "yellow", "info": "dim"}
+    for level, msg in issues:
+        console.print(f"[{style[level]}]{level}: {escape(msg)}[/]")
+    if any(level == "error" for level, _ in issues):
+        console.print("[red]Not sent:[/] fix the mismatch above first; an agent run would be refused.")
+        sys.exit(2)
 
     request = ModelRequest(
         messages=(Message(Role.USER, "Reply with the single word OK."),),
@@ -607,8 +677,9 @@ def _agent_tools(state) -> list[str]:
 @click.option("--parallel", "max_parallel", type=click.IntRange(1, 4), default=1, show_default=True,
               help="Workers that may run at the same time (with --workers); 1 runs them one after another")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Start without the confirmation prompt")
+@click.option("--plain", is_flag=True, help="No live view; show a spinner only (the default when not a terminal)")
 def session_run(session_id: str | None, max_steps: int, max_workers: int, assume_yes: bool,
-                max_parallel: int) -> None:
+                max_parallel: int, plain: bool = False) -> None:
     """Run the supervised analysis agent on a session (read-only tools).
 
     The agent gets the static APK tools, plus read-only device tools when the
@@ -623,6 +694,11 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
     a share of the remaining budget, the same read-only tools and no delegation.
     With --parallel N, up to N workers run at the same time. `session pause` or
     `session stop` from another terminal, or Ctrl+C, also stops running workers.
+
+    In a terminal the run shows a live view (budget, steps, workers, findings,
+    coverage, recent activity) with keys: p pause, s stop, a approvals, w
+    workers, f findings (see `session watch --help`). `session watch` shows the
+    same view from another terminal. Use --plain for a spinner only.
     """
     import signal
 
@@ -705,8 +781,20 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             agent = SupervisedAgent(state, model, cancel=cancel, limits=AgentLimits(
                 max_steps=max_steps, max_workers=max_workers, max_parallel_workers=max_parallel,
                 max_finish_nudges=3, max_gather_streak=12))
-            with console.status("[cyan]Agent working…[/]"):
-                result = agent.run()
+            if plain or not console.is_terminal:
+                with console.status("[cyan]Agent working…[/]"):
+                    result = agent.run()
+            else:
+                from rich.live import Live
+
+                from droidreaver.assessment.live import LiveObserver
+                from droidreaver.assessment.live_controls import LiveController
+                from droidreaver.keys import KeyReader
+
+                with KeyReader() as keys, Live(Text("Starting the agent…", style="cyan"), console=console,
+                                               refresh_per_second=4, transient=False) as live, \
+                        LiveObserver(state.dir, live, controller=LiveController(), keys=keys):
+                    result = agent.run()
         except RunnerBusy as e:
             console.print(f"[red]{escape(str(e))}[/]")
             sys.exit(1)
@@ -911,11 +999,13 @@ def session_findings(session_id: str | None, state_filter: str | None, history_i
 @click.option("--use-suggested-severity", is_flag=True,
               help="Make the agent's suggested severity yours (--rationale optional)")
 @click.option("--clear-suggestion", is_flag=True, help="Remove the agent's suggested severity")
+@click.option("--impact", default=None, help="Your impact statement for the report (an empty string clears it)")
+@click.option("--remediation", default=None, help="Your remediation advice for the report (an empty string clears it)")
 @click.option("--reason", "-r", required=True, help="Why (recorded in the finding's history)")
 @click.option("--session", "session_id", default=None, help="Session ID (default: the latest session)")
 def session_review(finding_id: str, accept: bool, reject: bool, severity: str | None, rationale: str | None,
                    cvss: str | None, clear_cvss: bool, use_suggested_severity: bool, clear_suggestion: bool,
-                   reason: str, session_id: str | None) -> None:
+                   impact: str | None, remediation: str | None, reason: str, session_id: str | None) -> None:
     """Review a finding (f-...): accept or reject the agent's conclusion, set severity and a CVSS vector.
 
     Every change is a new revision in the finding's append-only history, with
@@ -925,12 +1015,15 @@ def session_review(finding_id: str, accept: bool, reject: bool, severity: str | 
     DroidReaver checks the CVSS syntax and stores the vector as written; it
     does not compute a score. If the agent later revises the finding, the
     review lapses and the finding is unreviewed again.
+    --impact and --remediation are your text for the report; they are never
+    shown to the agent and stay when the agent revises the finding.
     """
     if accept and reject:
         raise click.UsageError("use --accept or --reject, not both")
-    if not (accept or reject or severity or cvss or clear_cvss or use_suggested_severity or clear_suggestion):
+    if not (accept or reject or severity or cvss or clear_cvss or use_suggested_severity or clear_suggestion
+            or impact is not None or remediation is not None):
         raise click.UsageError("nothing to record: give --accept, --reject, --severity, --use-suggested-severity, "
-                               "--clear-suggestion, --cvss or --clear-cvss")
+                               "--clear-suggestion, --cvss, --clear-cvss, --impact or --remediation")
     verdict = Review.ACCEPTED.value if accept else Review.REJECTED.value if reject else None
     store, _ = _store()
     session_id = _resolve(store, session_id)
@@ -939,7 +1032,8 @@ def session_review(finding_id: str, accept: bool, reject: bool, severity: str | 
             rev = state.review_finding(finding_id, actor=OPERATOR_ACTOR, reason=reason, verdict=verdict,
                                        severity=severity, severity_rationale=rationale, cvss=cvss,
                                        clear_cvss=clear_cvss, use_suggested=use_suggested_severity,
-                                       clear_suggestion=clear_suggestion)
+                                       clear_suggestion=clear_suggestion, impact=impact,
+                                       remediation=remediation)
         except StoreError as e:
             console.print(f"[red]{escape(str(e))}[/]")
             sys.exit(1)
@@ -1272,34 +1366,102 @@ def session_poc_show(poc_id: str, session_id: str | None) -> None:
 
 @session_group.command("report")
 @click.argument("session_id", required=False)
-@click.option("--format", "fmt", type=click.Choice(["md", "json"]), default="md", show_default=True)
+@click.option("--format", "fmt", type=click.Choice(["md", "json", "html", "docx", "pdf"]), default="md",
+              show_default=True, help="docx, html and pdf are the client-grade layout; docx and pdf need --output")
+@click.option("--browser", default=None, metavar="PATH",
+              help="With --format pdf: the Edge, Chrome or Chromium to print with (default: DROIDREAVER_BROWSER, "
+                   "then an installed one)")
+@click.option("--audience", type=click.Choice(["internal", "client"]), default="internal", show_default=True,
+              help="client: refuses while findings are unreviewed, leaves out working notes, redacts secrets "
+                   "and marks evidence restricted")
+@click.option("--classification", default="Confidential", show_default=True,
+              help="Classification shown on the cover and footer")
+@click.option("--include-observations", is_flag=True,
+              help="With --audience client: also list the unverified observations in an appendix")
 @click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the report to this file")
-def session_report(session_id: str | None, fmt: str, output: Path | None) -> None:
+def session_report(session_id: str | None, fmt: str, audience: str, classification: str,
+                   include_observations: bool, output: Path | None, browser: str | None = None) -> None:
     """Render a report from the session's records (no model involved).
 
     The report is stored in the session as an artifact and printed, or written
-    to --output.
+    to --output. For a client deliverable use --format docx or pdf (or html,
+    then the browser's Print to PDF) with --audience client.
+
+    --format pdf prints the HTML layout with an Edge, Chrome or Chromium that is
+    already installed, headless and offline, with a throwaway profile.
+    DroidReaver never installs a browser.
     """
+    from droidreaver.assessment.client_report import ReportGateError, for_audience, render_docx, render_html
     from droidreaver.assessment.models import Event
     from droidreaver.assessment.report import build_report, render_markdown
 
+    if fmt in ("docx", "pdf") and output is None:
+        raise click.UsageError(f"--format {fmt} writes a binary file: give --output report.{fmt}")
+    if browser and fmt != "pdf":
+        raise click.UsageError("--browser goes with --format pdf")
+    browser_path = None
+    if fmt == "pdf":
+        from droidreaver.assessment.pdf import PdfError, find_browser
+
+        try:
+            browser_path = find_browser(browser)
+        except PdfError as e:
+            console.print(f"[red]{escape(str(e))}[/]")
+            sys.exit(2)
+        if browser_path is None:
+            console.print("[red]No Edge, Chrome or Chromium found to print the PDF with.[/] Point to one with "
+                          "[cyan]--browser PATH[/] or [cyan]DROIDREAVER_BROWSER[/], or use [cyan]--format docx[/] "
+                          "or [cyan]--format html[/] and the browser's Print to PDF. DroidReaver does not install "
+                          "browsers.")
+            sys.exit(2)
+    if include_observations and audience != "client":
+        raise click.UsageError("--include-observations goes with --audience client (internal reports always "
+                               "include observations)")
     store, _ = _store()
     session_id = _resolve(store, session_id)
     with _open(store, session_id) as state:
-        report = build_report(state)
-        text = render_markdown(report) if fmt == "md" else json.dumps(report, indent=2, sort_keys=True) + "\n"
+        try:
+            report = for_audience(build_report(state), audience, include_observations=include_observations,
+                                  classification=classification)
+        except ReportGateError as e:
+            console.print(f"[red]Client report refused:[/] {escape(str(e))}")
+            sys.exit(1)
+        if fmt == "md":
+            data = render_markdown(report).encode("utf-8")
+        elif fmt == "json":
+            data = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        elif fmt == "html":
+            data = render_html(report).encode("utf-8")
+        elif fmt == "pdf":
+            from droidreaver.assessment.pdf import PdfError, html_to_pdf
+
+            try:
+                printed = html_to_pdf(render_html(report), browser_path)
+                data = printed.data
+                if not printed.sandboxed:
+                    console.print(f"[yellow]{browser_path.name} could not start its sandbox here; the PDF was "
+                                  "printed without it (local file, no scripts, networking off).[/]")
+            except PdfError as e:
+                console.print(f"[red]PDF not written:[/] {escape(str(e))}")
+                sys.exit(1)
+        else:
+            data = render_docx(report)
         ref = state.store_bytes(
-            text.encode("utf-8"),
-            filename=f"report.{fmt}",
+            data,
+            filename=f"report-{audience}.{fmt}" if audience != "internal" else f"report.{fmt}",
             kind="report",
             origin="operator",
             session_id=report["session"]["id"],
         )
         state.add_event(Event(session_id=report["session"]["id"], actor="operator", action="report.rendered",
-                              result="ok", correlation_id=ref.id, data={"format": fmt, "counts": report["counts"]}))
+                              result="ok", correlation_id=ref.id,
+                              data={"format": fmt, "audience": audience, "counts": report["counts"],
+                                    "redactions": report["redactions"],
+                                    **({"browser": browser_path.name, "browser_sandbox": printed.sandboxed}
+                                       if browser_path else {})}))
     if output:
-        output.write_text(text, encoding="utf-8")
+        output.write_bytes(data)
         console.print(f"Report written to {output} [dim](artifact {ref.id})[/]")
     else:
-        click.echo(text, nl=False)
+        click.echo(data.decode("utf-8"), nl=False)
