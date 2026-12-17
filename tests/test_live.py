@@ -197,6 +197,33 @@ def test_agent_view_renders_a_selectable_roster_and_the_selected_timeline(state)
     assert "[g] agents" in out
 
 
+def test_observer_skips_redundant_redraws_to_avoid_flicker(state) -> None:
+    from droidreaver.assessment.live import LiveObserver
+    from droidreaver.assessment.live_controls import LiveController
+    from droidreaver.assessment.models import Event, SessionStatus
+
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    state.add_event(Event(session_id=state.session().id, actor="root", action="agent.started", result="ok",
+                          data={"limits": {"max_steps": 40}}))
+
+    class _FakeLive:
+        def __init__(self) -> None:
+            self.console = Console(file=io.StringIO(), width=120, height=40, force_terminal=True)
+            self.updates = 0
+
+        def update(self, *_a, **_k) -> None:
+            self.updates += 1
+
+    live = _FakeLive()
+    obs = LiveObserver(state.dir, live, controller=LiveController(), dashboard=True)
+    obs._frame(state)
+    obs._frame(state)  # nothing changed: must not redraw again
+    assert live.updates == 1
+    obs.controller.selected = 1  # a control changed: redraw once
+    obs._frame(state)
+    assert live.updates == 2
+
+
 def test_full_screen_dashboard_shows_header_sidebar_and_conversation(state) -> None:
     from droidreaver.assessment.live_controls import LiveController, render_dashboard
     from droidreaver.assessment.models import Event, SessionStatus

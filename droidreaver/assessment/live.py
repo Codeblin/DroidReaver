@@ -405,6 +405,7 @@ class LiveObserver:
         self.keys = keys
         self.dashboard = dashboard  # full-screen lazydocker-style layout (alternate screen)
         self.last: dict[str, Any] | None = None
+        self._last_sig: Any = None  # skip redundant redraws (they cause flicker)
         self.quit = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="droidreaver-live", daemon=True)
@@ -417,9 +418,21 @@ class LiveObserver:
         self._stop.set()
         self._thread.join(timeout=max(self.interval * 3, 2.0))
 
+    def _controller_sig(self) -> Any:
+        c = self.controller
+        if c is None:
+            return None
+        return (c.mode, c.selected, c.input_target, c.input_buffer, c.message, c.confirm)
+
     def _frame(self, state: SessionState) -> None:
         try:
             self.last = snapshot(state)
+            # Redraw only when the snapshot or a control changed; redundant
+            # updates on an idle tick are what make the screen flicker.
+            sig = (self.last, self._controller_sig())
+            if sig == self._last_sig:
+                return
+            self._last_sig = sig
             if self.dashboard and self.controller is not None:
                 from droidreaver.assessment.live_controls import render_dashboard
 

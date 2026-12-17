@@ -99,6 +99,15 @@ class DemoWorld:
                 "agents": agents,
             }
 
+    def signature(self) -> Any:
+        """A cheap value that changes whenever the view would change (for flicker-free redraws)."""
+        with self.lock:
+            return (self.status.value, self.finished, len(self.workers), len(self.findings),
+                    len([a for a in self.approvals if a.status == "pending"]), self.observations,
+                    self.coverage_recorded, int(time.monotonic() - self.started),
+                    tuple((a.steps, len(a.timeline), a.status, a.awaiting)
+                          for a in [self.root, *self.workers]))
+
     def _agent_dict(self, a: _Agent) -> dict[str, Any]:
         return {"id": a.id, "label": a.label, "role": a.role, "status": a.status, "steps": a.steps,
                 "max_steps": a.max_steps, "awaiting": a.awaiting, "timeline": list(a.timeline)}
@@ -288,25 +297,35 @@ def run_demo(console: Any, *, plain: bool = False) -> None:
         return
 
     controller = LiveController(allow_quit=True)
-    controller.message = "Demo: no model, no device. [q] quits."
+    controller.message = "Demo: no model, no device. Use the keys below; [q] quits."
     thread.start()
+
+    def ctl_sig() -> Any:
+        return (controller.mode, controller.selected, controller.input_target, controller.input_buffer,
+                controller.message, controller.confirm)
+
+    def draw() -> None:
+        size = live.console.size
+        live.update(render_dashboard(world.snapshot(), controller, height=size.height, width=size.width),
+                    refresh=True)
+
     try:
-        with KeyReader() as keys, Live(console=console, refresh_per_second=8, screen=True) as live:
-            size = live.console.size
-            live.update(render_dashboard(world.snapshot(), controller, height=size.height, width=size.width))
+        # auto_refresh off + redraw only on change: no timer-driven flicker.
+        with KeyReader() as keys, Live(console=console, auto_refresh=False, screen=True) as live:
+            draw()
+            last_sig = (world.signature(), ctl_sig())
             while True:
-                key = keys.read(0.12) if getattr(keys, "enabled", False) else None
+                key = keys.read(0.1) if getattr(keys, "enabled", False) else None
                 if key is not None:
                     try:
                         if controller.handle(key, world, world.snapshot()):
                             break
                     except _DemoError as e:
                         controller.message = f"error: {e}"
-                size = live.console.size
-                live.update(render_dashboard(world.snapshot(), controller, height=size.height, width=size.width))
-                if world.finished and controller.input_target is None:
-                    # keep showing the final frame; let the user read it and quit with q
-                    pass
+                sig = (world.signature(), ctl_sig())
+                if sig != last_sig:
+                    last_sig = sig
+                    draw()
                 if not getattr(keys, "enabled", False) and world.finished:
                     break
     finally:

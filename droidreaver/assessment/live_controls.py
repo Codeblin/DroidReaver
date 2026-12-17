@@ -156,11 +156,20 @@ class LiveController:
 
     # -- drawing -------------------------------------------------------------------
 
-    def footer(self) -> Text:
+    def footer(self, selected_label: str | None = None) -> Text:
+        """Two lines: a persistent chat-style input bar, then the key legend.
+
+        The input bar is always visible so it is clear you can type to the
+        selected agent at any time (press [i] to focus it). ``selected_label``
+        is the agent the input is addressed to (the dashboard passes it in).
+        """
         t = Text()
         if self.input_target is not None:
-            t.append(f"Direct {self.input_target}: ", style="bold cyan")
-            t.append(self.input_buffer + "▎")
+            t.append("▶ Direct ", style="bold cyan")
+            t.append(self.input_target, style="bold cyan")
+            t.append(": ", style="bold cyan")
+            t.append(self.input_buffer, style="white")
+            t.append("▎", style="bold cyan")
             t.append("   [enter] send   [esc] cancel", style="dim")
             return t
         if self.confirm is not None:
@@ -172,15 +181,17 @@ class LiveController:
             }[action]
             t.append(prompt + "  [y] yes  any other key: no", style="bold yellow")
             return t
-        keys = "[g] agents  [a] approvals  [w] workers  [f] findings  [p] pause  [s] stop"
-        if self.mode in ("agents", "approvals", "workers", "findings"):
-            keys += "  [up/down] select"
-        if self.mode == "agents":
-            keys += "  [i] direct agent"
+        # Line 1: the always-visible input bar addressed to the selected agent.
+        t.append("▶ ", style="bold cyan")
+        t.append(f"Message {selected_label or 'the selected agent'}", style="cyan")
+        t.append("  —  press [i] to type, then Enter to send", style="dim")
+        # Line 2: the key legend.
+        keys = "[↑/↓] select  [i] direct agent  [g] agents  [a] approvals  [w] workers  [f] findings  [p] pause  [s] stop"
         if self.mode == "approvals":
             keys += "  [y] approve  [n] deny"
         if self.allow_quit:
             keys += "  [q] quit watching"
+        t.append("\n")
         t.append(keys, style="dim")
         if self.message:
             t.append("\n" + self.message, style="cyan")
@@ -386,9 +397,10 @@ def _sidebar(controller, snap: dict[str, Any]):
     for i, ag in enumerate(agents[:16]):
         from droidreaver.assessment.live_controls import _agent_style
         dot, colour = _agent_style(ag)
-        marker = Text("▸ " if i == sel else "  ", style="bold cyan")
+        chosen = i == sel
+        marker = Text("▸ " if chosen else "  ", style="bold cyan")
         name = Text()
-        name.append(ag.get("label", "?"), style="bold" if i == sel else colour or "white")
+        name.append(ag.get("label", "?"), style="bold" if chosen else colour or "white")
         role = ag.get("role") or ""
         if role:
             name.append(f"  {role}", style="dim")
@@ -397,10 +409,13 @@ def _sidebar(controller, snap: dict[str, Any]):
         if ag.get("awaiting"):
             tail = Text(" ⏸", style="yellow")
         row = Text.assemble(name, tail)
-        table.add_row(marker, Text(dot, style=colour), row)
+        # The selected row gets a solid highlight so the selection is unmistakable.
+        table.add_row(marker, Text(dot, style=colour), row,
+                      style="bold white on grey30" if chosen else None)
     if not agents:
         table.add_row("", "", Text("no agents yet", style="dim"))
-    agents_panel = Panel(table, title="Agents", border_style="cyan" if controller.mode == "agents" else "dim",
+    title = "Agents  ([↑/↓] select)" if controller.mode == "agents" else "Agents"
+    agents_panel = Panel(table, title=title, border_style="cyan" if controller.mode == "agents" else "dim",
                          padding=(0, 1))
 
     f = snap["findings"]
@@ -479,15 +494,18 @@ def render_dashboard(snap: dict[str, Any], controller, *, height: int | None = N
     """
     from rich.layout import Layout
 
-    body_h = (height - 5) if height else None  # minus header (3) and footer (2)
+    body_h = (height - 7) if height else None  # minus header (4) and footer (3)
     sidebar, _ = _sidebar(controller, snap)
     main = _main_pane(controller, snap, body_h)
+
+    agents = snap.get("agents") or []
+    sel_label = agents[min(controller.selected, len(agents) - 1)]["label"] if agents else "ROOT"
 
     layout = Layout()
     layout.split_column(
         Layout(_header(snap), name="header", size=4),
         Layout(name="body"),
-        Layout(controller.footer(), name="footer", size=2),
+        Layout(controller.footer(sel_label), name="footer", size=3),
     )
     sidebar_w = 34
     if width and width < 90:

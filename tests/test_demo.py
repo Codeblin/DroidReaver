@@ -56,6 +56,17 @@ def test_demo_navigation_selects_a_worker_conversation() -> None:
     assert "apk.manifest" in out  # A-01's timeline shows in the main pane
 
 
+def test_demo_input_bar_is_always_visible_and_names_the_selected_agent() -> None:
+    w = _world_midrun()
+    ctl = LiveController(allow_quit=True)
+    ctl.handle("down", w, w.snapshot())  # select A-01
+    out = _text(render_dashboard(w.snapshot(), ctl, height=40, width=140))
+    # The input bar is visible without pressing anything, and names the selected agent.
+    assert "Message A-01" in out and "press [i] to type" in out
+    # The sidebar makes selection obvious.
+    assert "[↑/↓] select" in out
+
+
 def test_demo_direct_agent_lands_on_the_selected_agent() -> None:
     w = _world_midrun()
     ctl = LiveController(allow_quit=True)
