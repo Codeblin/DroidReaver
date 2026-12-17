@@ -807,10 +807,16 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             agent = SupervisedAgent(state, model, cancel=cancel, limits=AgentLimits(
                 max_steps=max_steps, max_workers=max_workers, max_parallel_workers=max_parallel,
                 max_finish_nudges=3, max_gather_streak=12))
+            from droidreaver.assessment import tui
+
             if plain or not console.is_terminal:
                 with console.status("[cyan]Agent working…[/]"):
                     result = agent.run()
+            elif tui.available():
+                # The full-screen Textual view; the agent runs on a worker thread.
+                result = tui.run_session(state.dir, worker=agent.run, cancel=cancel)
             else:
+                # Fallback when the `ui` extra is not installed: the rich live view.
                 from rich.live import Live
 
                 from droidreaver.assessment.live import LiveObserver

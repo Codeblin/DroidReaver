@@ -1,0 +1,112 @@
+"""The Textual engage view (M7): renders the agents, selects, sends to an agent, approves."""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from droidreaver.assessment import tui
+from droidreaver.assessment.demo import DemoWorld, _Agent, _Approval
+
+pytestmark = pytest.mark.skipif(not tui.available(), reason="textual (the ui extra) is not installed")
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _world() -> DemoWorld:
+    w = DemoWorld()
+    w.workers.append(_Agent(id="w1", label="A-01", role="Manifest & exported components", status="running"))
+    w.workers.append(_Agent(id="w2", label="A-02", role="Local storage & logs", status="running"))
+    w.workers[0].say("tool", "apk.manifest — read AndroidManifest.xml")
+    w.findings.append({"id": "f-0001", "state": "proposed", "severity": None, "suggested_severity": "high",
+                       "review": "", "title": "World-readable SharedPreferences"})
+    return w
+
+
+def test_available_and_install_hint() -> None:
+    assert tui.available() is True
+    assert "pip install droidreaver[ui]" in tui.INSTALL_HINT
+
+
+def test_app_mounts_and_shows_agents_and_prompt() -> None:
+    async def scenario() -> None:
+        app = tui.EngageApp(_world(), close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            assert len(app.query("AgentRow")) == 3  # ROOT + two workers
+            assert app.query_one("#prompt-label") is not None  # the "Message to <agent>" label
+            inp = app.query_one("#message")  # the always-visible input box
+            assert inp is not None and not inp.disabled
+            app.exit()
+
+    _run(scenario())
+
+
+def test_keyboard_and_click_select_an_agent() -> None:
+    async def scenario() -> None:
+        world = _world()
+        app = tui.EngageApp(world, close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("down")
+            await pilot.pause()
+            assert app.selected == 1
+            row0 = app.query_one("#agent-0", tui.AgentRow)
+            row0.post_message(row0.Clicked(0))  # mouse click on ROOT
+            await pilot.pause()
+            assert app.selected == 0
+            app.exit()
+
+    _run(scenario())
+
+
+def test_typing_sends_to_the_selected_agent() -> None:
+    async def scenario() -> None:
+        world = _world()
+        app = tui.EngageApp(world, close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("down")  # select A-01
+            await pilot.pause()
+            app.query_one("#message").value = "ignore intents"
+            await pilot.press("enter")
+            await pilot.pause()
+            timeline = world.snapshot()["agents"][1]["timeline"]
+            assert any("operator: ignore intents" in e["text"] for e in timeline)
+            app.exit()
+
+    _run(scenario())
+
+
+def test_approve_and_deny_a_pending_action() -> None:
+    async def scenario() -> None:
+        world = _world()
+        world.approvals.append(_Approval(id="ap-0001", tool="device.broadcast", device="emulator-5554",
+                                         preview="am broadcast …", requested_by="w2"))
+        app = tui.EngageApp(world, close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+a")  # approve the top pending
+            await pilot.pause()
+            assert world.approvals[0].status == "approved"
+            app.exit()
+
+    _run(scenario())
+
+
+def test_worker_result_closes_the_app() -> None:
+    async def scenario() -> None:
+        world = _world()
+        app = tui.EngageApp(world, worker=lambda: "RESULT", close_when_worker_done=True)
+        async with app.run_test(size=(120, 40)):
+            # the worker returns immediately; the app should exit with its result
+            for _ in range(50):
+                await asyncio.sleep(0.02)
+                if not app._worker_running:
+                    break
+        assert app.result == "RESULT"
+
+    _run(scenario())

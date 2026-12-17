@@ -265,14 +265,14 @@ def engage(
     from droidreaver.config import ensure_config, load_config
 
     if demo:
-        from droidreaver.assessment.demo import run_demo
-
-        run_demo(console, plain=plain)
+        _run_demo(plain)
         return
 
     if not target:
         raise click.UsageError("-target is required (a package on the device or an APK path). "
                                "Or try --demo to drive the dashboard with no model or device.")
+
+    _require_ui(plain)
 
     ensure_config()
     cfg = load_config()
@@ -428,6 +428,37 @@ def _engage_locked_report(ctx: click.Context, sid: str, package_name: str, outpu
         "[dim]The PDF is encrypted; this password is shown once and is not stored. "
         "Keep it safe to open the report.[/]",
         title="Password-locked report", border_style="green"))
+
+
+def _require_ui(plain: bool) -> None:
+    """Engage's live view needs Textual; error clearly if it is missing (unless --plain)."""
+    if plain:
+        return
+    from droidreaver.assessment import tui
+
+    if not tui.available():
+        raise click.UsageError(tui.INSTALL_HINT)
+
+
+def _run_demo(plain: bool) -> None:
+    """Drive the engage dashboard with scripted fake agents — no model, no device, no cost."""
+    import threading
+
+    from droidreaver.assessment import tui
+
+    if plain or not tui.available():
+        from droidreaver.assessment.demo import run_demo as _rich_demo
+
+        if not plain and not tui.available():
+            console.print(f"[yellow]{escape(tui.INSTALL_HINT)}[/] Showing the basic demo instead.")
+        _rich_demo(console, plain=plain)
+        return
+
+    from droidreaver.assessment.demo import DemoWorld, _script
+
+    world = DemoWorld()
+    stop = threading.Event()
+    tui.run_demo(world, script=lambda: _script(world, stop), stop_event=stop)
 
 
 def _store_instruction(sid: str, text: str, target_actor: str = "root") -> None:

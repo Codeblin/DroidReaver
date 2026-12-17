@@ -126,6 +126,40 @@ class DemoWorld:
     def session(self) -> Any:
         return _SessionView(self)
 
+    # -- source interface the Textual app drives (mirrors RealSource) --------------
+
+    def active(self) -> bool:
+        with self.lock:
+            return self.status is SessionStatus.RUNNING and not self.finished
+
+    def send_instruction(self, target_id: str, text: str) -> str:
+        with self.lock:
+            agent = self._find(target_id)
+            if agent is None:
+                return f"no agent {target_id}"
+            agent.say("tell", f"operator: {text}")
+            agent.say("think", "noted — adjusting the plan")
+            return f"sent to {agent.label}"
+
+    def approve(self, approval_id: str) -> str:
+        self.decide_approval(approval_id, actor="operator", approve=True)
+        return f"approved {approval_id}"
+
+    def deny(self, approval_id: str) -> str:
+        self.decide_approval(approval_id, actor="operator", approve=False)
+        return f"denied {approval_id}"
+
+    def pause(self) -> str:
+        self.set_status(SessionStatus.PAUSED, reason="paused by operator (demo)")
+        return "paused (demo)"
+
+    def stop(self) -> str:
+        self.set_status(SessionStatus.STOPPING, reason="stopped by operator (demo)")
+        return "stopped (demo)"
+
+    def close(self) -> None:
+        pass
+
     def add_event(self, event: Any) -> int:
         # Only operator.instruction matters in the demo: show it land on the agent.
         with self.lock:

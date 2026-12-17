@@ -121,7 +121,11 @@ def test_watch_once_prints_the_view(env, tmp_path: Path, monkeypatch) -> None:
 
 def test_run_in_a_terminal_uses_the_live_view(env, monkeypatch) -> None:
     from droidreaver import session_cli
+    from droidreaver.assessment import tui
 
+    # Without the ui extra, the terminal path falls back to the rich live view,
+    # which takes over an alternate screen; the plain path never does.
+    monkeypatch.setattr(tui, "available", lambda: False)
     store, apk, script = env
     r = _cli("session", "init", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "500000",
              "--yes")
@@ -134,9 +138,36 @@ def test_run_in_a_terminal_uses_the_live_view(env, monkeypatch) -> None:
     r = _cli("session", "run", sid_, "--yes")
     assert r.exit_code == 0, r.output
     out = buf.getvalue()
-    # The terminal path takes over an alternate screen (the full-screen dashboard);
-    # the plain path never does. The run still ends with the post-run summary below.
     assert "\x1b[?1049h" in out and "Run ended: finished" in out
+
+
+def test_run_uses_the_textual_view_when_the_ui_extra_is_available(env, monkeypatch) -> None:
+    # When textual is installed, the terminal path drives the Textual engage view;
+    # we stub it so the test does not launch a real app, and check the wiring.
+    from droidreaver import session_cli
+    from droidreaver.assessment import tui
+
+    store, apk, script = env
+    r = _cli("session", "init", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "500000",
+             "--yes")
+    assert r.exit_code == 0, r.output
+    [sid_] = store.list_ids()
+    _finish_script(script)
+
+    calls = {"n": 0}
+
+    def fake_run_session(session_dir, *, worker, cancel=None):
+        calls["n"] += 1
+        return worker()  # run the agent inline and return its result
+
+    monkeypatch.setattr(tui, "available", lambda: True)
+    monkeypatch.setattr(tui, "run_session", fake_run_session)
+    buf = io.StringIO()
+    monkeypatch.setattr(session_cli, "console", Console(file=buf, force_terminal=True, width=140,
+                                                        color_system=None))
+    r = _cli("session", "run", sid_, "--yes")
+    assert r.exit_code == 0, r.output
+    assert calls["n"] == 1 and "Run ended: finished" in buf.getvalue()
 
 
 @pytest.mark.parametrize("flag", ["--plain"])
