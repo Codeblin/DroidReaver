@@ -48,7 +48,7 @@ DroidReaver uses network access for:
 
 `GITHUB_TOKEN`, when set, is sent only as an Authorization header to the GitHub API/download requests made by DroidReaver's GitHub helpers. It is not written to the lockfile or config by DroidReaver.
 
-Model provider API keys are read only from the environment: `DROIDREAVER_ZAI_API_KEY` for the `zai` provider and `DROIDREAVER_OPENAI_COMPAT_API_KEY` for `openai-compatible`. DroidReaver refuses to load an `[agent]` config section that contains a credential-like key (`api_key`, `key`, `token`, `secret`, ...), sends the key only in the Authorization header to the configured `https://` endpoint, and does not write it to config, events or transcripts.
+Model provider API keys are read only from the environment, one variable per provider: `DROIDREAVER_ZAI_API_KEY` (`zai`), `DROIDREAVER_ANTHROPIC_API_KEY` (`anthropic`), `DROIDREAVER_OPENAI_API_KEY` (`openai`), `DROIDREAVER_OPENROUTER_API_KEY` (`openrouter`), `DROIDREAVER_OPENAI_COMPAT_API_KEY` (`openai-compatible`) and, optionally, `DROIDREAVER_LOCAL_API_KEY` (`local`, which needs none). DroidReaver refuses to load an `[agent]` config section that contains a credential-like key (`api_key`, `key`, `token`, `secret`, ...), sends the key only in a request header (`Authorization: Bearer`, or `x-api-key` for `anthropic`) to the configured endpoint, and does not write it to config, events or transcripts. Endpoints must be `https://`; the only exception is the `local` provider, which also accepts plain `http://` for a server on this machine (`localhost`, `127.0.0.1`, `::1`) and nothing else.
 
 There is no telemetry or analytics phone-home behavior. Release checks and package metadata lookups happen only to resolve versions, status, installs, and updates. Use commands like `droidreaver status --offline` when you need to avoid version-check network calls.
 
@@ -75,7 +75,11 @@ Do not store client secrets, target app data, screenshots, or packet captures in
 The provider and endpoint come from the `[agent]` section of `droidreaver.toml`:
 
 - `zai`: Z.ai's OpenAI-compatible API (`https://api.z.ai/api/paas/v4` unless `base_url` overrides it).
+- `anthropic`: Anthropic's Messages API (`https://api.anthropic.com/v1`), called natively, not through an OpenAI-compatible layer. Thinking blocks in replies are not stored or sent back.
+- `openai`: OpenAI's Chat Completions API (`https://api.openai.com/v1`).
+- `openrouter`: OpenRouter (`https://openrouter.ai/api/v1`), which forwards each request to the vendor that serves the model you name. Both OpenRouter's terms and that vendor's apply, and OpenRouter may route to different vendors over time unless you restrict it in your OpenRouter account.
 - `openai-compatible`: whatever `base_url` you configure. Only `https://` URLs are accepted.
+- `local`: an OpenAI-compatible server you run, Ollama (`http://localhost:11434/v1`) by default or LM Studio with `base_url = "http://localhost:1234/v1"`. With a loopback URL nothing leaves the machine, but the traffic is plain http, so any local process that can read loopback traffic or the server's own logs sees it. A `local` `base_url` on another machine must be `https://`, and then the data leaves this machine like any other provider's.
 - `mock`: offline. Nothing leaves the machine.
 
 The provider's own retention and training terms apply to everything it receives. DroidReaver cannot enforce or verify them.

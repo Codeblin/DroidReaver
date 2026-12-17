@@ -609,12 +609,14 @@ def session_budget(
 def session_model_check(session_id: str | None) -> None:
     """Send one tiny, fixed prompt to the configured model, accounted to this session.
 
-    Verifies provider configuration, API key and pricing. Only the fixed
-    prompt is sent: no target data.
+    Verifies provider configuration, API key and pricing, and first reports
+    capability mismatches that would stop a run (nothing is sent if there are
+    any). Only the fixed prompt is sent: no target data.
     """
+    from droidreaver.assessment.agent import AgentLimits
     from droidreaver.assessment.llm import AccountedModel, SessionInactive
     from droidreaver.providers import Message, ModelRequest, ProviderError, Role
-    from droidreaver.providers.factory import build_provider, load_agent_settings
+    from droidreaver.providers.factory import build_provider, capability_issues, load_agent_settings
 
     store, cfg = _store()
     session_id = _resolve(store, session_id)
@@ -624,8 +626,17 @@ def session_model_check(session_id: str | None) -> None:
     except ProviderError as e:
         console.print(f"[red]{escape(str(e))}[/]")
         sys.exit(2)
-    if settings.pricing is None:
-        console.print(f"[yellow]No pricing configured for {settings.model}; cost will not be tracked.[/]")
+    caps = provider.capabilities()
+    console.print(f"[dim]{settings.provider}/{escape(settings.model)}: tool calls "
+                  f"{'yes' if caps.tool_calls else 'no'}, max output {caps.max_output_tokens} tokens, context "
+                  f"{caps.context_window if caps.context_window else 'not published'}[/]")
+    issues = capability_issues(settings, caps, max_output_tokens=AgentLimits().max_output_tokens)
+    style = {"error": "red", "warning": "yellow", "info": "dim"}
+    for level, msg in issues:
+        console.print(f"[{style[level]}]{level}: {escape(msg)}[/]")
+    if any(level == "error" for level, _ in issues):
+        console.print("[red]Not sent:[/] fix the mismatch above first; an agent run would be refused.")
+        sys.exit(2)
 
     request = ModelRequest(
         messages=(Message(Role.USER, "Reply with the single word OK."),),
