@@ -114,6 +114,19 @@ def test_builtin_skills_load_and_are_consistent() -> None:
     assert set(profile_for(Depth.DEEP).areas) <= addressed
 
 
+def test_builtin_skills_only_reference_registered_tools() -> None:
+    # A skill is reference material and never grants a tool, but it should not point
+    # the agent at a tool that does not exist. Every tool a builtin skill lists must
+    # be a registered gateway tool.
+    from droidreaver.assessment.gateway import _load_builtin_adapters, list_specs
+
+    _load_builtin_adapters()
+    registered = {spec.name for spec in list_specs()}
+    for sk in builtin_library().list():
+        unknown = [t for t in sk.tools if t not in registered]
+        assert not unknown, f"skill {sk.id} references unregistered tools: {unknown}"
+
+
 @pytest.mark.parametrize(
     "over, message",
     [
