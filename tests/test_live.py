@@ -154,3 +154,63 @@ def test_run_plain_keeps_the_spinner_output(env, monkeypatch, flag) -> None:
     assert r.exit_code == 0, r.output
     out = buf.getvalue()
     assert "Recent activity" not in out and "Run ended: finished" in out
+
+
+# -- agent view (agent-centric timeline, 2026-12-16) --------------------------------
+
+
+def test_agents_snapshot_always_has_root_with_its_timeline(state) -> None:
+    from droidreaver.assessment.models import Event, SessionStatus
+
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    state.add_event(Event(session_id=state.session().id, actor="root", action="agent.started", result="ok",
+                          data={"provider": "zai", "model": "glm-4.6", "limits": {"max_steps": 40}}))
+    state.add_event(Event(session_id=state.session().id, actor="root", action="tool.invoked", result="ok",
+                          data={"tool": "apk.manifest"}))
+    state.add_event(Event(session_id=state.session().id, actor="root", action="observation.recorded", result="ok",
+                          data={"title": "Cleartext traffic allowed"}))
+    snap = snapshot(state)
+    agents = snap["agents"]
+    assert agents and agents[0]["id"] == "root" and agents[0]["label"] == "ROOT"
+    kinds = [(t["kind"], t["text"]) for t in agents[0]["timeline"]]
+    assert ("tool", "apk.manifest -> ok") in kinds
+    assert any(k == "tell" and "Cleartext" in txt for k, txt in kinds)
+
+
+def test_agent_view_renders_a_selectable_roster_and_the_selected_timeline(state) -> None:
+    from droidreaver.assessment.live_controls import LiveController
+    from droidreaver.assessment.models import Event, SessionStatus
+
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    state.add_event(Event(session_id=state.session().id, actor="root", action="agent.started", result="ok",
+                          data={"limits": {"max_steps": 40}}))
+    state.add_event(Event(session_id=state.session().id, actor="root", action="observation.recorded", result="ok",
+                          data={"title": "A noteworthy thing"}))
+    snap = snapshot(state)
+    c = LiveController()
+    assert c.mode == "agents"  # the agent view is the default
+    out = _text(render(snap, pane=c.pane(snap), footer=c.footer()), width=110)
+    assert "Agents" in out and "ROOT" in out
+    assert "say" in out and "A noteworthy thing" in out
+    assert "[g] agents" in out
+
+
+def test_agent_tree_colours_root_workers_and_awaiting(state) -> None:
+    from droidreaver.assessment.live import _agents_and_timelines
+    from droidreaver.assessment.live_controls import LiveController, _agent_style, _agents_pane
+
+    run = {"stopped_at": None, "root_calls": 5, "max_steps": 40}
+    workers = [
+        {"id": "a-1", "status": "completed", "objective": "Manifest", "steps": 8, "max_steps": 12},
+        {"id": "a-2", "status": "running", "objective": "Storage", "steps": 4, "max_steps": 12},
+        {"id": "a-3", "status": "failed", "objective": "Native", "steps": 2, "max_steps": 12},
+    ]
+    agents = _agents_and_timelines([], workers, run, awaiting={"a-2"})
+    assert agents[0]["id"] == "root" and agents[0]["status"] == "running"
+    assert _agent_style(agents[0])[1] == "green"
+    a2 = next(a for a in agents if a["id"] == "a-2")
+    assert a2["awaiting"] is True and _agent_style(a2)[1] == "yellow"  # awaiting wins over running
+    a3 = next(a for a in agents if a["id"] == "a-3")
+    assert _agent_style(a3)[1] == "red"
+    out = _text(_agents_pane(LiveController(), agents), width=110)
+    assert "ROOT" in out and "A-2" in out and "approve" in out

@@ -109,6 +109,85 @@ def _feed_line(e) -> str:
     return f"{a}: {e.result}"
 
 
+AGENT_TIMELINE = 14  # timeline entries kept per agent
+
+
+def _timeline_line(e) -> dict[str, Any] | None:
+    """One readable step in an agent's own timeline, or None to skip the event.
+
+    ``kind`` groups what the agent did: ``tool`` (it ran a tool), ``tell`` (its
+    own words: an observation, a finding claim, a question), ``mark`` (it
+    recorded coverage or a review) and ``ask`` (it queued an approval). Natural-
+    language reasoning ("thinks") is not stored yet; it arrives with the
+    provider work. All text is the model's or the APK's, rendered as plain text.
+    """
+    d = e.data or {}
+    a = e.action
+    if a == "tool.invoked":
+        return {"kind": "tool", "text": f"{d.get('tool', '?')} -> {e.result}"}
+    if a == "tool.denied":
+        return {"kind": "tool", "text": f"{d.get('tool', '?')} denied ({d.get('error_category') or 'policy'})"}
+    if a == "observation.recorded":
+        return {"kind": "tell", "text": f"notes: {_cap(d.get('title'), 120)}"}
+    if a == "finding.proposed":
+        sev = d.get("suggested_severity")
+        return {"kind": "tell",
+                "text": f"finding ({e.result}{', suggests ' + sev if sev else ''}): {_cap(d.get('title'), 120)}"}
+    if a == "finding.revised":
+        return {"kind": "tell", "text": f"finding {e.correlation_id}: {d.get('from', '?')} -> {e.result}"}
+    if a == "question.opened":
+        return {"kind": "tell", "text": f"asks: {_cap(d.get('text') or e.correlation_id, 120)}"}
+    if a == "coverage.recorded":
+        return {"kind": "mark", "text": f"coverage {d.get('area', '?')}: {e.result}"}
+    if a == "skill.loaded":
+        return {"kind": "mark", "text": f"loaded skill {d.get('skill', '?')}"}
+    if a == "approval.requested":
+        return {"kind": "ask", "text": f"requests approval: {d.get('tool', '?')} ({e.correlation_id})"}
+    if a == "approval.executed":
+        lab = " (lab auto)" if d.get("lab_auto") else ""
+        return {"kind": "ask", "text": f"action ran{lab}: {d.get('tool', '?')} -> {e.result}"}
+    if a == "agent.consolidation_nudge":
+        return {"kind": "mark", "text": "steered to consolidate before finishing"}
+    if a == "agent.consolidation_cadence":
+        return {"kind": "mark", "text": "steered to consolidate after a run of reads"}
+    return None
+
+
+_TIMELINE_ACTIONS = frozenset({
+    "tool.invoked", "tool.denied", "observation.recorded", "finding.proposed", "finding.revised",
+    "question.opened", "coverage.recorded", "skill.loaded", "approval.requested", "approval.executed",
+    "agent.consolidation_nudge", "agent.consolidation_cadence",
+})
+
+
+def _agents_and_timelines(events, workers, run, awaiting=()):
+    """The agent roster (root first, then workers) and each agent's recent timeline."""
+    timelines: dict[str, list[dict[str, Any]]] = {}
+    for e in events:
+        if e.action not in _TIMELINE_ACTIONS:
+            continue
+        line = _timeline_line(e)
+        if line is None:
+            continue
+        line["ts"] = e.ts
+        timelines.setdefault(e.actor, []).append(line)
+
+    agents = [{
+        "id": "root", "label": "ROOT", "role": "Coordinator", "status": "running" if run and run.get(
+            "stopped_at") is None else "done",
+        "steps": (run or {}).get("root_calls", 0), "max_steps": (run or {}).get("max_steps"),
+        "timeline": timelines.get("root", [])[-AGENT_TIMELINE:],
+    }]
+    for w in workers:
+        agents.append({
+            "id": w["id"], "label": w["id"].upper(), "role": _cap(w["objective"], 50),
+            "status": w["status"], "steps": w["steps"], "max_steps": w["max_steps"],
+            "awaiting": w["id"] in awaiting,
+            "timeline": timelines.get(w["id"], [])[-AGENT_TIMELINE:],
+        })
+    return agents
+
+
 def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = RECENT_EVENTS) -> dict[str, Any]:
     """Everything the live view shows, read from the session's records."""
     now = now or datetime.now(timezone.utc)
@@ -158,6 +237,9 @@ def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = 
 
     expected = list(profile_for(s.depth).areas)
     feed = [e for e in events if e.action in _FEED_ACTIONS and (run is None or (e.seq or 0) >= run["start_seq"])]
+    run_events = [e for e in events if run is None or (e.seq or 0) >= run["start_seq"]]
+    awaiting = {a.get('requested_by') for a in pending}
+    agents = _agents_and_timelines(run_events, workers, run, awaiting)
     limits = usage["limits"]
     return {
         "session": {"id": s.id, "package": s.scope.package_name, "depth": s.depth.value, "status": s.status.value,
@@ -190,6 +272,7 @@ def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = 
         "pending_approvals": [{"id": a["id"], "tool": a.get("tool", "?"), "device": a.get("device") or "",
                                "preview": _cap(a.get("preview"), 300)} for a in pending],
         "recent": [{"ts": e.ts, "actor": e.actor, "text": _feed_line(e)} for e in feed[-recent:]],
+        "agents": agents,
     }
 
 

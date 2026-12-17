@@ -322,6 +322,10 @@ class Scope:
     network: NetworkPolicy = NetworkPolicy.NONE
     exclusions: tuple[str, ...] = ()
     confirmed_at: str = ""
+    # Lab auto mode (maintainer decision 2026-12-16, revises D12 for opted-in sessions): the operator
+    # pre-approves, when confirming the scope, every lab-auto device action against the devices listed
+    # here. Each call is still recorded as an approval request, an operator decision and a consumption.
+    lab_auto: bool = False
 
     def validate(self) -> None:
         """Raise ScopeError when the scope cannot be trusted as written."""
@@ -344,6 +348,8 @@ class Scope:
         for serial in self.permitted_devices:
             if not serial.strip():
                 raise ScopeError("permitted device serials must be non-empty")
+        if self.lab_auto and not self.permitted_devices:
+            raise ScopeError("lab auto mode needs at least one permitted device")
 
     def permits_device(self, serial: str) -> bool:
         return serial in self.permitted_devices
@@ -368,6 +374,7 @@ class Scope:
             network=NetworkPolicy(data.get("network", NetworkPolicy.NONE.value)),
             exclusions=tuple(data.get("exclusions", ())),
             confirmed_at=data.get("confirmed_at", ""),
+            lab_auto=bool(data.get("lab_auto", False)),
         )
 
 

@@ -240,3 +240,50 @@ def test_agent_setup_fills_in_known_prices(cfg_path) -> None:
     assert p.input_per_mtok == 1 and p.cached_input_per_mtok is None
     r = _cli("agent", "setup", "--provider", "zai", "--model", "glm-unknown", "--yes")
     assert r.exit_code == 0 and load_agent_settings(load_config()).pricing is None
+
+
+# -- engage ---------------------------------------------------------------------------
+
+
+def test_engage_with_an_apk_path_runs_and_reports(env, tmp_path: Path, monkeypatch) -> None:
+    store, apk, script = env
+    _finish_script(script)
+    monkeypatch.chdir(tmp_path)
+    r = _cli("engage", "-target", str(apk), "-basic", "-max-tokens", "500000",
+             "-authorized-by", "lab", "-workers", "0", "-y")
+    assert r.exit_code == 0, r.output
+    [sid] = store.list_ids()
+    report = tmp_path / f"{PKG}-{sid}-report.md"
+    assert report.is_file()
+    with store.open(sid) as st:
+        assert st.session().scope.package_name == PKG
+        assert st.session().depth.value == "basic"
+
+
+def test_engage_stores_an_operator_instruction_for_the_root(env, tmp_path: Path, monkeypatch) -> None:
+    from droidreaver.assessment.agent import _operator_instructions
+
+    store, apk, script = env
+    _finish_script(script)
+    monkeypatch.chdir(tmp_path)
+    r = _cli("engage", "-target", str(apk), "-extended", "-max-tokens", "500000",
+             "-authorized-by", "lab", "-workers", "0", "-instruction", "ignore intents", "-y")
+    assert r.exit_code == 0, r.output
+    [sid] = store.list_ids()
+    with store.open(sid) as st:
+        assert _operator_instructions(st, "root") == ["ignore intents"]
+
+
+def test_engage_errors_clearly_when_no_model_is_configured(cfg_path, tmp_path: Path, monkeypatch) -> None:
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(fixture_apk())
+    r = _cli("engage", "-target", str(apk), "-basic", "-y")
+    assert r.exit_code != 0
+    assert "agent setup" in r.output
+
+
+def test_engage_needs_a_device_for_a_package_target(env, tmp_path: Path, monkeypatch) -> None:
+    store, apk, script = env
+    r = _cli("engage", "-target", "com.dev.ai", "-basic", "-max-tokens", "500000", "-authorized-by", "lab", "-y")
+    assert r.exit_code != 0
+    assert "device" in r.output.lower()
