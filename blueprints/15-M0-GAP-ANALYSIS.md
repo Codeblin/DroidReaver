@@ -100,7 +100,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
 | M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) merged (#26, #27); slice 5 (approval-gated non-root dynamic testing, §22) merged (#28); slice 6 (finding synthesis, §23) merged (#29–#32), thesis proven in live DVMA runs (static and on an emulator). Root-only methods (`root-storage`, Frida) remain open |
 | M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 2 (#34, which also carried slice 1: live view, `session watch`, keyboard controls) merged; slice 4 (one-command PDF, §25) merged (#37); slice 5 (simple `pentest` command, lab auto mode and the agent view, §29) merged (#43); the `engage` command, agent tree and per-agent direction merged (#44); the `engage` end summary and password-locked PDF (§30) built, not yet merged. The Windows manual pass (`pr/m7-untested.md`) and a live `engage` run close it |
-| M8 — External interfaces and evaluation | In progress. Plan in `plans/m8-slicing.md`. Slice 1 (evaluation harness, §26) merged (#39); slices 2-3 (read-only MCP server and policy consistency, §27) merged (#40); slice 4 (providers, §28) on `feat/m8-slice4-providers`. Slice 5 (measured DVMA runs) left |
+| M8 — External interfaces and evaluation | Done. Plan in `plans/m8-slicing.md`. Slice 1 (evaluation harness, §26) merged (#39); slices 2-3 (read-only MCP server and policy consistency, §27) merged (#40); slice 4 (providers, §28) merged (#41); slice 5 (measured DVMA runs, §30) on `feat/m8-slice5-measured-runs`. Not yet tried with a real MCP client or a non-GLM model |
 
 ## 7. M1 first slice — what landed
 
@@ -736,7 +736,7 @@ Gate part "policy consistency across interfaces": `tests/test_policy_consistency
 - What the client's model does with the data is outside DroidReaver's control (see THREAT_MODEL).
 - No Streamable HTTP transport; stdio only.
 
-## 28. M8 slice 4 — more providers (on `feat/m8-slice4-providers`, not merged)
+## 28. M8 slice 4 — more providers (merged, #41)
 
 No new dependency: both clients use `requests`, which DroidReaver already has. Keys stay environment-only (`DROIDREAVER_<PROVIDER>_API_KEY`).
 
@@ -802,3 +802,39 @@ Tests: `tests/test_pdf_lock.py` (4: a random password, encrypt locks the PDF and
 - The locked PDF uses AES-256 when `cryptography` is installed (it is in the `report` extra) and pypdf's built-in cipher otherwise; the password is random and shown once, so a lost password means re-running `session report`.
 - The ROOT end summary is deterministic from records, not written by the model; it is a verdict, not prose.
 - "Thinks" (model reasoning) is still not shown; it depends on the provider work.
+
+## 30. M8 slice 5 — measured runs on DVMA (on `feat/m8-slice5-measured-runs`, not merged)
+
+Run by the maintainer on Windows on 2026-12-17: Z.ai GLM-4.6, static only (no device), `--max-steps 60 --budget-usd 0.50`, Basic, Extended and Deep twice each, each session scored with `eval score` against the draft `evals/dvma.toml` (16 issues). Raw scores and reports are kept in the project files (`evalruns/`), not in the repository.
+
+| Run | Known issues found (of 16) | Confirmed by the agent | Findings (duplicates) | Model calls | Tokens | Cost | Wall time | Stopped because |
+|---|---|---|---|---|---|---|---|---|
+| Basic 1 | 9 | 0 | 4 (0) | 5 | 43k | $0.020 | 48 s | finished |
+| Basic 2 | 0 | 0 | 0 (0) | 4 | 32k | $0.012 | 25 s | finished |
+| Extended 1 | 14 | 13 | 19 (6) | 31 | 844k | $0.215 | 323 s | finished |
+| Extended 2 | 15 | 14 | 24 (11) | 26 | 704k | $0.199 | 284 s | finished |
+| Deep 1 | 14 | 14 | 19 (11) | 25 | 740k | $0.240 | 280 s | finished |
+| Deep 2 | 13 | 13 | 21 (23) | 44 | 1,431k | $0.443 | 404 s | budget |
+
+All six runs: no scope violation, tool reliability 1.0 (Deep 2 had 2 out-of-scope calls refused), no unsupported claims, every expected coverage area recorded (Extended: 8 covered and 1 partial of 9). No finding was reviewed, so reviewed precision is not measured; the draft truth file has no known negatives, so false positives are not measured either.
+
+### What the numbers say
+
+- **Extended is the recommended depth.** It found 14–15 of 16 known issues for about $0.20 and under 6 minutes. Deep found no more on this app (13–14), cost more and varied more: one Deep run doubled its calls and hit the $0.50 cap, much of it writing duplicate findings (23).
+- **Basic is unreliable at writing findings.** Both Basic runs saw the same manifest facts (14–15 issues touched by observations), but one proposed 4 findings and the other none, so it scores 9 and 0. Basic only reads the manifest, so it can never confirm; that is by design, but a run that ends with observations and no findings is a weakness to fix in the agent prompt or the empty-handed gate.
+- **The same three issues are left as observations most often:** the deep-link dispatcher, task hijacking and the exported state-control activity. These need reading the component code; the agent notes them and moves on.
+- **Duplicates grow with depth** (0 at Basic, 6–11 at Extended, 11–23 at Deep). They do not hurt recall but cost tokens and make review slower.
+- **The draft answer key was incomplete.** Three issues appeared, with cited code evidence, in all four Extended and Deep runs but were not in the draft: PrivilegedService discloses a secret and grants admin, LauncherActivity acts on caller-supplied command extras, and an OTP sent in an unprotected broadcast. They are added to `evals/dvma.toml` (now 19 issues); the table above was scored against the 16-issue draft.
+
+### Defaults changed from these numbers
+
+- `session run` and `assess` default to **40 steps** (was 25). Extended needed 26–31 calls, so 25 would have stopped every Extended run early. The simple pentest mode (§29) already used 40.
+- The default depth stays **Extended**. $0.50 is enough for an Extended or Deep run on an app of DVMA's size with GLM-4.6 (Extended used 40–43 % of it); Deep can reach it.
+
+### Known limitations
+
+- One app, one model family, two repeats per depth: enough to see the depth trade-off, not enough for tight variance figures.
+- No other model was measured. A comparison with GLM-4.7, GLM-4.5-Air or a non-GLM model (Anthropic, local) is still open, as is any live call through the slice 4 providers.
+- Static only; the dynamic results on an emulator are in §23.
+- Precision needs reviewed findings, and false positives need known negatives in the truth file; neither exists yet.
+
