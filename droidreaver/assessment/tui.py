@@ -6,7 +6,7 @@ it gives a real, always-visible input box (type to the selected agent at any
 time, no modal key), and real mouse support (click an agent to select it).
 
 Layout: a status header, a left sidebar of named agents (ROOT then A-01, A-02,
-… — click or ↑/↓ to select, coloured by status), a main pane with the selected
+click or Up/Down to select, coloured by status), a main pane with the selected
 agent's live conversation, a findings/approvals panel, a pinned input box, and a
 footer of keybindings.
 
@@ -116,18 +116,45 @@ def _conversation_renderable(agent: dict[str, Any]):
     from rich.text import Text
 
     body = Table(show_header=False, show_edge=False, box=None, pad_edge=False, expand=True)
-    body.add_column("tag", no_wrap=True, width=4)
+    body.add_column("tag", no_wrap=True, width=6)
     body.add_column("text", overflow="fold", ratio=1)
-    tags = {"tool": ("run", "cyan"), "tell": ("say", "white"), "mark": ("•", "green"),
-            "ask": ("ask", "magenta"), "think": ("···", "yellow")}
+    # ASCII tags only: terminal fonts vary and glyphs render as boxes on some.
+    tags = {"tool": ("run", "cyan"), "tell": ("say", "white"), "mark": ("note", "green"),
+            "ask": ("ask", "magenta"), "think": ("...", "yellow")}
     timeline = agent.get("timeline", []) if agent else []
     for entry in timeline:
         tag, colour = tags.get(entry["kind"], ("", ""))
         body.add_row(Text(tag, style=colour), Text(entry["text"]))
     if not timeline:
-        body.add_row("", Text("no activity yet — the agent's messages, tools, findings and asks appear here",
+        body.add_row("", Text("no activity yet - the agent's messages, tools, findings and asks appear here",
                               style="dim"))
     return body
+
+
+def _header_renderable(snap: dict[str, Any]):
+    """ASCII-only status header (no emoji/box glyphs that some terminal fonts cannot draw)."""
+    from rich.console import Group
+    from rich.text import Text
+
+    from droidreaver.assessment.live import _budget_text, _clock
+
+    s, run = snap["session"], (snap.get("run") or {})
+    line1 = Text()
+    line1.append(" DroidReaver ", style="bold white on dark_cyan")
+    line1.append("  " + s["package"], style="bold")
+    line1.append(f"   {s['depth'].capitalize()}")
+    if run.get("model"):
+        line1.append(f"   {run.get('provider')}/{run['model']}", style="dim")
+    line1.append(f"   time {_clock(snap['elapsed_s'])}")
+    line1.append(f"   {_budget_text(snap['budget'])}")
+    line1.append(f"   status: {s['status']}", style="green" if snap["active"] else "yellow")
+    f, c = snap["findings"], snap["coverage"]
+    line2 = Text(style="dim")
+    line2.append(f" findings {f['total']}   observations {snap['observations']}"
+                 f"   coverage {c['recorded']}/{c['expected']}")
+    if run.get("max_steps"):
+        line2.append(f"   steps {run.get('root_calls', 0)}/{run['max_steps']}")
+    return Group(line1, line2)
 
 
 def _findings_renderable(snap: dict[str, Any]):
@@ -146,28 +173,44 @@ def _findings_renderable(snap: dict[str, Any]):
     pend = snap.get("pending_approvals") or []
     if pend:
         parts.append(Text(""))
-        parts.append(Text(f"{len(pend)} approval(s) waiting — [a] approve  [d] deny", style="bold yellow"))
+        parts.append(Text(f"{len(pend)} approval(s) waiting - [ctrl+a] approve  [ctrl+d] deny", style="bold yellow"))
         for a in pend[:4]:
             parts.append(Text(f"  {a['id']}  {a['tool']}  {a.get('device') or '-'}", style="yellow"))
     return Group(*parts)
 
 
+# ASCII status marker + colour for an agent (no glyphs; works in every terminal font).
+_TUI_STATUS = {
+    "running": ("*", "green"), "queued": (".", "dim"),
+    "completed": ("+", "green"), "done": ("+", "green"),
+    "failed": ("x", "red"), "cancelled": ("x", "red"),
+    "budget-exhausted": ("x", "red"), "incomplete": ("x", "red"),
+}
+
+
+def _tui_status(ag: dict[str, Any]) -> tuple[str, str, str]:
+    """(marker, colour, word) for an agent; 'awaiting approval' wins over the raw status."""
+    if ag.get("awaiting"):
+        return "!", "yellow", "waiting"
+    st = ag.get("status", "") or ""
+    marker, colour = _TUI_STATUS.get(st, ("-", ""))
+    return marker, colour, st
+
+
 def _agent_line(ag: dict[str, Any]):
     from rich.text import Text
 
-    from droidreaver.assessment.live_controls import _agent_style
-
-    dot, colour = _agent_style(ag)
+    marker, colour, word = _tui_status(ag)
     t = Text()
-    t.append(f"{dot} ", style=colour)
+    t.append(f"{marker} ", style=colour or "white")
     t.append(ag.get("label", "?"), style="bold")
     role = ag.get("role") or ""
     if role:
         t.append(f"  {role}", style="dim")
     steps = f"{ag.get('steps', 0)}" + (f"/{ag['max_steps']}" if ag.get("max_steps") else "")
     t.append(f"   {steps}", style="dim")
-    if ag.get("awaiting"):
-        t.append("  ⏸", style="yellow")
+    if word:
+        t.append(f"  [{word}]", style=colour or "dim")
     return t
 
 
@@ -213,8 +256,10 @@ if HAVE_TEXTUAL:
         """
 
         BINDINGS = [
-            Binding("up", "select_prev", "Prev agent", priority=True),
-            Binding("down", "select_next", "Next agent", priority=True),
+            # up/down are hidden from the footer (their keys render as arrow glyphs some
+            # fonts can't draw); the sidebar title says "click or Up/Down" instead.
+            Binding("up", "select_prev", "Prev agent", priority=True, show=False),
+            Binding("down", "select_next", "Next agent", priority=True, show=False),
             Binding("ctrl+p", "pause", "Pause", priority=True),
             Binding("ctrl+s", "stop", "Stop", priority=True),
             Binding("ctrl+a", "approve", "Approve", priority=True),
@@ -243,7 +288,7 @@ if HAVE_TEXTUAL:
             yield Static(id="header")
             with Horizontal(id="body"):
                 with Vertical(id="sidebar"):
-                    yield Static("Agents  (click or ↑/↓)", id="sidebar-title")
+                    yield Static("Agents  (click or Up/Down)", id="sidebar-title")
                     yield VerticalScroll(id="roster")
                 with Vertical(id="right"):
                     yield Static("Conversation", id="conv-title")
@@ -252,11 +297,11 @@ if HAVE_TEXTUAL:
                     yield Static(id="findings")
             with Vertical(id="prompt"):
                 yield Static("Message the selected agent (type and press Enter):", id="prompt-label")
-                yield Input(placeholder="Type a message to the selected agent…", id="message")
+                yield Input(placeholder="Type a message to the selected agent, then press Enter", id="message")
             yield Footer()
 
         def on_mount(self) -> None:
-            self.title = "DroidReaver — engage"
+            self.title = "DroidReaver - engage"
             if self._worker is not None:
                 self._worker_running = True
                 self._thread = threading.Thread(target=self._run_worker, name="engage-run", daemon=True)
@@ -311,9 +356,7 @@ if HAVE_TEXTUAL:
             self._render_prompt_label()
 
         def _render_header(self, snap: dict[str, Any]) -> None:
-            from droidreaver.assessment.live_controls import _header
-
-            self.query_one("#header", Static).update(_header(snap))
+            self.query_one("#header", Static).update(_header_renderable(snap))
 
         def _render_roster(self) -> None:
             # Reconcile rows in place. Never remove-then-remount the same ids in one
@@ -340,7 +383,7 @@ if HAVE_TEXTUAL:
             label = agent.get("label", "")
             role = agent.get("role", "")
             status = agent.get("status", "")
-            title = f"Conversation — {label}" + (f"  ·  {role}" if role else "") + (f"   [{status}]" if status else "")
+            title = f"Conversation - {label}" + (f"  ({role})" if role else "") + (f"   [{status}]" if status else "")
             self.query_one("#conv-title", Static).update(title)
             self.query_one("#conv-body", Static).update(_conversation_renderable(agent))
             try:
@@ -353,7 +396,7 @@ if HAVE_TEXTUAL:
 
         def _render_prompt_label(self) -> None:
             label = self._agents[self.selected]["label"] if self._agents else "the selected agent"
-            self.query_one("#prompt-label", Static).update(f"▶ Message to {label} (type and press Enter):")
+            self.query_one("#prompt-label", Static).update(f"> Message to {label} (type and press Enter):")
 
         # -- interactions ---------------------------------------------------------
 
@@ -438,7 +481,7 @@ if HAVE_TEXTUAL:
                     self._cancel.cancel("operator quit (live view)")
                 except Exception:  # noqa: BLE001
                     pass
-                self.notify("stopping the run…", timeout=4)
+                self.notify("stopping the run...", timeout=4)
             else:
                 self.exit(self.result)
 
