@@ -154,3 +154,42 @@ def test_run_plain_keeps_the_spinner_output(env, monkeypatch, flag) -> None:
     assert r.exit_code == 0, r.output
     out = buf.getvalue()
     assert "Recent activity" not in out and "Run ended: finished" in out
+
+
+# -- agent view (agent-centric timeline, 2026-12-16) --------------------------------
+
+
+def test_agents_snapshot_always_has_root_with_its_timeline(state) -> None:
+    from droidreaver.assessment.models import Event, SessionStatus
+
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    state.add_event(Event(session_id=state.session().id, actor="root", action="agent.started", result="ok",
+                          data={"provider": "zai", "model": "glm-4.6", "limits": {"max_steps": 40}}))
+    state.add_event(Event(session_id=state.session().id, actor="root", action="tool.invoked", result="ok",
+                          data={"tool": "apk.manifest"}))
+    state.add_event(Event(session_id=state.session().id, actor="root", action="observation.recorded", result="ok",
+                          data={"title": "Cleartext traffic allowed"}))
+    snap = snapshot(state)
+    agents = snap["agents"]
+    assert agents and agents[0]["id"] == "root" and agents[0]["label"] == "ROOT"
+    kinds = [(t["kind"], t["text"]) for t in agents[0]["timeline"]]
+    assert ("tool", "apk.manifest -> ok") in kinds
+    assert any(k == "tell" and "Cleartext" in txt for k, txt in kinds)
+
+
+def test_agent_view_renders_a_selectable_roster_and_the_selected_timeline(state) -> None:
+    from droidreaver.assessment.live_controls import LiveController
+    from droidreaver.assessment.models import Event, SessionStatus
+
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    state.add_event(Event(session_id=state.session().id, actor="root", action="agent.started", result="ok",
+                          data={"limits": {"max_steps": 40}}))
+    state.add_event(Event(session_id=state.session().id, actor="root", action="observation.recorded", result="ok",
+                          data={"title": "A noteworthy thing"}))
+    snap = snapshot(state)
+    c = LiveController()
+    assert c.mode == "agents"  # the agent view is the default
+    out = _text(render(snap, pane=c.pane(snap), footer=c.footer()), width=110)
+    assert "Agents" in out and "ROOT" in out
+    assert "say" in out and "A noteworthy thing" in out
+    assert "[g] agents" in out

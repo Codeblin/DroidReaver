@@ -97,11 +97,11 @@ def test_panes_toggle_and_empty_panes_say_so(state) -> None:
     _press(ctl, state, "f")
     assert ctl.mode == "findings" and "No findings" in _frame(ctl, state)
     _press(ctl, state, "f")
-    assert ctl.mode == "main"
+    assert ctl.mode == "agents"  # toggling a pane off returns to the agent view (the home view)
     _press(ctl, state, "a")
     assert "No approvals pending" in _frame(ctl, state)
     _press(ctl, state, "esc")
-    assert ctl.mode == "main"
+    assert ctl.mode == "agents"
 
 
 def test_quit_only_when_watching(state) -> None:

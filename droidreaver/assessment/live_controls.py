@@ -21,13 +21,13 @@ from droidreaver.assessment.models import APPROVAL_TTL_MINUTES, OPERATOR_ACTOR, 
 from droidreaver.assessment.store import SessionState, StoreError, TransitionError
 
 DENY_REASON = "denied by the operator in the live view"
-PANES = ("approvals", "workers", "findings")
+PANES = ("agents", "approvals", "workers", "findings")
 
 
 class LiveController:
     def __init__(self, *, allow_quit: bool = False) -> None:
         self.allow_quit = allow_quit  # `session watch` can quit; `session run` stops with s or Ctrl+C
-        self.mode = "main"
+        self.mode = "agents"  # the agent view is the default; esc returns to it
         self.selected = 0
         self.confirm: tuple[str, str] | None = None  # (action, target id)
         self.message = ""
@@ -46,8 +46,8 @@ class LiveController:
             return False
         if key == "q" and self.allow_quit:
             return True
-        if key == "esc" or (key == "b" and self.mode != "main"):
-            self.mode, self.selected = "main", 0
+        if key == "esc" or (key == "b" and self.mode != "agents"):
+            self.mode, self.selected = "agents", 0
             return False
         if key == "p":
             self.message = self._pause(state)
@@ -55,9 +55,9 @@ class LiveController:
         if key == "s":
             self.confirm = ("stop", snap.get("session", {}).get("id", ""))
             return False
-        if key in ("a", "w", "f"):
-            mode = {"a": "approvals", "w": "workers", "f": "findings"}[key]
-            self.mode, self.selected = ("main", 0) if self.mode == mode else (mode, 0)
+        if key in ("g", "a", "w", "f"):
+            mode = {"g": "agents", "a": "approvals", "w": "workers", "f": "findings"}[key]
+            self.mode, self.selected = ("agents", 0) if self.mode == mode else (mode, 0)
             return False
         items = self._items(snap)
         if key in ("down", "j") and items:
@@ -72,7 +72,8 @@ class LiveController:
         return False
 
     def _items(self, snap: dict[str, Any]) -> list[dict[str, Any]]:
-        return {"approvals": snap.get("pending_approvals") or [], "workers": snap.get("workers") or [],
+        return {"agents": snap.get("agents") or [], "approvals": snap.get("pending_approvals") or [],
+                "workers": snap.get("workers") or [],
                 "findings": snap.get("finding_list") or []}.get(self.mode, [])
 
     # -- actions (the same store calls as the CLI commands) ------------------------
@@ -129,9 +130,9 @@ class LiveController:
             }[action]
             t.append(prompt + "  [y] yes  any other key: no", style="bold yellow")
             return t
-        keys = "[p] pause  [s] stop  [a] approvals  [w] workers  [f] findings"
-        if self.mode != "main":
-            keys += "  [j/k or 1-9] select  [esc] back"
+        keys = "[g] agents  [a] approvals  [w] workers  [f] findings  [p] pause  [s] stop"
+        if self.mode in ("agents", "approvals", "workers", "findings"):
+            keys += "  [up/down] select"
         if self.mode == "approvals":
             keys += "  [y] approve  [n] deny"
         if self.allow_quit:
@@ -145,6 +146,8 @@ class LiveController:
         if self.mode == "main":
             return None
         items = self._items(snap)
+        if self.mode == "agents":
+            return _agents_pane(self, items)
         self.selected = min(self.selected, max(len(items) - 1, 0))
         if not items:
             return Panel(Text(f"No {self.mode}{' pending' if self.mode == 'approvals' else ''}.", style="dim"),
@@ -207,6 +210,52 @@ class LiveController:
         note = Text("\nSeverity with ? is the agent's suggestion. Review with: droidreaver session review f-...",
                     style="dim")
         return Panel(_group(t, note), title=f"Findings ({len(items)})", border_style="magenta")
+
+
+def _kind_style(kind: str) -> str:
+    return {"tool": "cyan", "tell": "white", "mark": "green", "ask": "magenta", "think": "yellow"}.get(kind, "")
+
+
+def _agents_pane(controller, items: list[dict[str, Any]]) -> Panel:
+    from rich.columns import Columns
+
+    roster = Table(show_edge=False, show_header=False, box=None, pad_edge=False)
+    roster.add_column("", no_wrap=True)
+    roster.add_column("dot", no_wrap=True)
+    roster.add_column("agent", no_wrap=True, overflow="ellipsis", ratio=1)
+    roster.add_column("steps", no_wrap=True, justify="right")
+    controller.selected = min(controller.selected, max(len(items) - 1, 0))
+    for i, ag in enumerate(items[:12]):
+        st = ag.get("status", "")
+        dot = "●" if st == "running" else ("○" if st == "queued" else "◆")
+        style = "green" if st == "running" else ("dim" if st == "queued" else "yellow")
+        steps = f"{ag.get('steps', 0)}" + (f"/{ag['max_steps']}" if ag.get("max_steps") else "")
+        roster.add_row(controller._marker(i), Text(dot, style=style),
+                       Text(ag.get("label", "?"), style="bold" if i == controller.selected else ""),
+                       Text(steps, style="dim"))
+
+    sel = items[controller.selected] if items else {"label": "ROOT", "timeline": []}
+    tl = Table(show_header=False, show_edge=False, box=None, pad_edge=False, expand=True)
+    tl.add_column("k", no_wrap=True, style="dim")
+    tl.add_column("line", overflow="fold", ratio=1)
+    for entry in sel.get("timeline", []):
+        tag = {"tool": "run", "tell": "say", "mark": "•", "ask": "ask", "think": "···"}.get(entry["kind"], "")
+        tl.add_row(Text(tag, style=_kind_style(entry["kind"])), Text(entry["text"]))
+    if not sel.get("timeline"):
+        tl.add_row("", Text("no steps recorded yet", style="dim"))
+    header = Text()
+    header.append(f"{sel.get('label', '')}  ", style="bold cyan")
+    header.append(sel.get("role", ""), style="dim")
+    status = sel.get("status", "")
+    header.append(f"   {status}", style="green" if status == "running" else "yellow")
+    note = header
+    from rich.table import Table as _T
+    layout = _T(show_header=False, show_edge=False, box=None, pad_edge=False, expand=True)
+    layout.add_column("roster", width=30)
+    layout.add_column("timeline", ratio=1)
+    layout.add_row(Panel(roster, title="Agents", border_style="magenta"),
+                   Panel(_group(note, tl), title="What it says, does and asks", border_style="cyan"))
+    return Panel(layout, border_style="dim", padding=0)
 
 
 def _group(*parts):

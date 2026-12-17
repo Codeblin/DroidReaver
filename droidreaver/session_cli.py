@@ -102,6 +102,11 @@ def _scope_panel(scope: Scope, apk: Path, depth: Depth) -> Panel:
         f"[bold]Exclusions[/]     {', '.join(scope.exclusions) or '[dim]none[/]'}",
         f"[bold]Depth[/]          {depth.value}",
     ]
+    if scope.lab_auto:
+        rows.append("[bold]Approvals[/]      [yellow]lab auto mode[/]: device actions on the devices above (start "
+                    "activity, broadcast, provider query, run-as, backup) run without asking; each is logged")
+    elif scope.permitted_devices:
+        rows.append("[bold]Approvals[/]      each device action waits for your approval")
     return Panel("\n".join(rows), title="Assessment scope", border_style="cyan")
 
 
@@ -130,6 +135,8 @@ def session_group(ctx: click.Context) -> None:
 )
 @click.option("--budget-usd", type=str, default=None, help="Money limit for model usage (USD); needs pricing")
 @click.option("--max-tokens", type=click.IntRange(min=0), default=None, help="Token limit for model usage")
+@click.option("--lab-auto", is_flag=True,
+              help="Lab auto mode: pre-approve the device actions on the permitted devices (needs --device)")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Confirm the scope without prompting")
 def session_init(
     apk: Path,
@@ -143,8 +150,19 @@ def session_init(
     budget_usd: str | None,
     max_tokens: int | None,
     assume_yes: bool,
+    lab_auto: bool = False,
+    quiet: bool = False,
 ) -> str:
-    """Create a session for an authorized APK after confirming its scope."""
+    """Create a session for an authorized APK after confirming its scope.
+
+    With --lab-auto, the device actions (start activity, broadcast, provider
+    query, run-as, backup) on the permitted devices run when the agent calls
+    them, without a per-action approval. Each is still recorded as an approval
+    request, an operator decision naming lab auto mode, and its run. Use it
+    only on a lab device or emulator you control.
+    """
+    if lab_auto and not devices:
+        raise click.UsageError("--lab-auto needs at least one --device")
     store, cfg = _store()
     max_cost = _parse_usd(budget_usd)
     depth_v = Depth(depth)
@@ -157,8 +175,10 @@ def session_init(
         lab_hosts=tuple(lab_hosts),
         network=NetworkPolicy.LAB_ONLY if lab_hosts else NetworkPolicy.NONE,
         exclusions=tuple(exclusions),
+        lab_auto=lab_auto,
     )
-    console.print(_scope_panel(draft, apk, depth_v))
+    if not quiet:
+        console.print(_scope_panel(draft, apk, depth_v))
 
     if not assume_yes:
         if not sys.stdin.isatty():
@@ -182,12 +202,14 @@ def session_init(
         sys.exit(2)
 
     console.print(f"[bold green]◈ Session created:[/] [cyan]{session.id}[/]")
-    console.print(f"[dim]Stored in {store.root / session.id}[/]")
     with store.open(session.id) as state:
         apk_id = state.artifacts(kind="apk")[0].id
         limits = Ledger(state).set_limits(
             max_cost_micros=max_cost, max_tokens=max_tokens, reason="set at session init"
         )
+    if quiet:
+        return session.id
+    console.print(f"[dim]Stored in {store.root / session.id}[/]")
     console.print(f"Budget: {_limits_text(limits)}")
     console.print(f"APK artifact: [cyan]{apk_id}[/]")
     console.print(
@@ -668,7 +690,7 @@ def _agent_tools(state) -> list[str]:
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Start without the confirmation prompt")
 @click.option("--plain", is_flag=True, help="No live view; show a spinner only (the default when not a terminal)")
 def session_run(session_id: str | None, max_steps: int, max_workers: int, assume_yes: bool,
-                max_parallel: int, plain: bool = False) -> None:
+                max_parallel: int, plain: bool = False, quiet: bool = False) -> None:
     """Run the supervised analysis agent on a session (read-only tools).
 
     The agent gets the static APK tools, plus read-only device tools when the
@@ -717,7 +739,8 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             sys.exit(2)
         ready = state.approvals(status=ApprovalStatus.APPROVED.value)
         devices = state.session().scope.permitted_devices
-        console.print(Panel(
+        lab_auto = state.session().scope.lab_auto
+        panel = Panel(
             "\n".join([
                 f"[bold]Session[/]   {session_id}",
                 f"[bold]Provider[/]  {settings.provider} / {settings.model}"
@@ -738,14 +761,17 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                 + ", redacted for secrets and e-mail addresses. Each request is kept as a transcript artifact.",
                 "[bold]Tools[/]     " + ", ".join(_agent_tools(state))
                 + (f" (device tools on {', '.join(devices)}; read-only tools run directly, the app-driving "
-                   "actions are queued for your approval; no network)" if devices
+                   + ("actions run without asking (lab auto mode, each one logged)" if lab_auto
+                      else "actions are queued for your approval") + "; no network)" if devices
                    else " (read-only, no device, no network)"),
             ] + ([f"[bold]Probe[/]     the system runs a read-only capability probe of {', '.join(devices)} "
                   "before the agent starts (nothing on the device is changed)"] if devices else [])
               + ([f"[bold]Approved[/]  {len(ready)} approved action(s) run once, by the system, before the "
                   "agent starts: " + ", ".join(a["id"] for a in ready)] if ready else [])),
             title="Agent run", border_style="cyan",
-        ))
+        )
+        if not quiet:
+            console.print(panel)
         if not assume_yes:
             if not sys.stdin.isatty():
                 console.print("[red]Agent runs must be confirmed. Re-run interactively or pass --yes.[/]")

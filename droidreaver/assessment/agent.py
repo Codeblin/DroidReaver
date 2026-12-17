@@ -208,7 +208,7 @@ def _wire_name(tool: str) -> str:
 _JSON_TYPES = {"str": "string", "artifact": "string", "device": "string", "int": "integer", "bool": "boolean"}
 
 
-def _gateway_tool_def(tool: str) -> ToolDef:
+def _gateway_tool_def(tool: str, lab_auto: bool = False) -> ToolDef:
     spec = get_spec(tool)
     if spec is None:
         raise AgentError(f"tool {tool!r} is not registered")
@@ -220,7 +220,11 @@ def _gateway_tool_def(tool: str) -> ToolDef:
         for name, p in spec.params.items()
     }
     description = spec.description
-    if spec.risk is not Risk.READ_ONLY:
+    if spec.risk is not Risk.READ_ONLY and lab_auto and spec.lab_auto:
+        description += (" [Consequential, lab auto mode: the operator pre-approved this action for this session's "
+                        "authorized device(s). It runs when you call it and its result is evidence like any other "
+                        "tool call. Use it only when the objective needs it.]")
+    elif spec.risk is not Risk.READ_ONLY:
         description += (" [Consequential: calling it does not run it. The call is queued for operator approval; "
                         "if approved, the system runs it once when the session is resumed and the result appears "
                         "in your briefing.]")
@@ -566,6 +570,19 @@ Consequential tools (offered in this run):
   final: do not ask for it again; record what could not be checked."""
 
 
+LAB_AUTO_RULES = """
+Consequential tools (offered in this run, lab auto mode):
+- A tool marked consequential changes device or target state. In this session the operator pre-approved the
+  device actions for the authorized device(s), so they run when you call them and their results are evidence.
+  Ask only for what the objective needs, with exact parameters, and do not repeat an identical call.
+- A tool still described as queued for operator approval is not covered by lab auto mode: its pending result
+  is not evidence. A denied request is final: do not ask for it again; record what could not be checked."""
+
+
+def _approval_rules(state: SessionState) -> str:
+    return LAB_AUTO_RULES if state.session().scope.lab_auto else APPROVAL_RULES
+
+
 # Internal tools that consolidate gathered evidence into durable records; calling one resets the
 # gather streak (D-synthesis).
 _SYNTHESIS_TOOLS = frozenset(
@@ -723,7 +740,7 @@ class SupervisedAgent:
         tools = tuple(t for t in tools if t not in self.unavailable_tools)
         self._gateway_tools = {_wire_name(t): t for t in tools}
         self._tools = tools
-        self._tool_defs = tuple(_gateway_tool_def(t) for t in tools) + self._internal_defs()
+        self._tool_defs = tuple(_gateway_tool_def(t, session.scope.lab_auto) for t in tools) + self._internal_defs()
         # Shared with workers: an identical tool call is run once per session-run; another actor
         # gets the stored result instead of a second invocation.
         self._calls = calls if calls is not None else CallLog()
@@ -821,7 +838,7 @@ class SupervisedAgent:
         prompt = SYSTEM_PROMPT + DELEGATION_RULES if self.delegation else SYSTEM_PROMPT
         if self.device_tools:
             prompt = _with_device_rules(prompt)
-        return prompt + APPROVAL_RULES if self.consequential else prompt
+        return prompt + _approval_rules(self.state) if self.consequential else prompt
 
     # -- helpers ---------------------------------------------------------------
 
@@ -1381,7 +1398,7 @@ class SupervisedAgent:
         calls = self.limits.worker_min_calls
         if calls <= 0:
             return None, None
-        defs = tuple(_gateway_tool_def(t) for t in self._tools) + WorkerAgent.worker_defs()
+        defs = tuple(_gateway_tool_def(t, self.state.session().scope.lab_auto) for t in self._tools) + WorkerAgent.worker_defs()
         probe = ModelRequest(
             (Message(Role.SYSTEM, WORKER_SYSTEM_PROMPT), Message(Role.USER, "x" * WORKER_BRIEFING_CHARS)),
             self.limits.max_output_tokens, defs,
@@ -1551,7 +1568,7 @@ class WorkerAgent(SupervisedAgent):
 
     def _system_prompt(self) -> str:
         prompt = _with_device_rules(WORKER_SYSTEM_PROMPT) if self.device_tools else WORKER_SYSTEM_PROMPT
-        return prompt + APPROVAL_RULES if self.consequential else prompt
+        return prompt + _approval_rules(self.state) if self.consequential else prompt
 
     def _briefing(self) -> str:
         s = self.state.session()
