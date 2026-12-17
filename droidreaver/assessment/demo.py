@@ -100,11 +100,12 @@ class DemoWorld:
             }
 
     def signature(self) -> Any:
-        """A cheap value that changes whenever the view would change (for flicker-free redraws)."""
+        """A cheap value that changes only on a real change (not the ticking clock),
+        so the view is redrawn only when content changes — an idle screen never repaints."""
         with self.lock:
             return (self.status.value, self.finished, len(self.workers), len(self.findings),
                     len([a for a in self.approvals if a.status == "pending"]), self.observations,
-                    self.coverage_recorded, int(time.monotonic() - self.started),
+                    self.coverage_recorded,
                     tuple((a.steps, len(a.timeline), a.status, a.awaiting)
                           for a in [self.root, *self.workers]))
 

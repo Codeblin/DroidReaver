@@ -427,9 +427,12 @@ class LiveObserver:
     def _frame(self, state: SessionState) -> None:
         try:
             self.last = snapshot(state)
-            # Redraw only when the snapshot or a control changed; redundant
-            # updates on an idle tick are what make the screen flicker.
-            sig = (self.last, self._controller_sig())
+            # Redraw only when content or a control changed — never for the
+            # ticking clock alone. A full repaint every second is what flickers
+            # on a legacy Windows console; an idle screen must not repaint.
+            volatile = {"elapsed_s"}
+            content = {k: v for k, v in self.last.items() if k not in volatile}
+            sig = (content, self._controller_sig())
             if sig == self._last_sig:
                 return
             self._last_sig = sig
