@@ -170,6 +170,9 @@ def _agents_and_timelines(events, workers, run, awaiting=()):
         if line is None:
             continue
         line["ts"] = e.ts
+        # A global sequence so the unified conversation timeline can merge every
+        # agent's entries back into one ordered stream.
+        line["seq"] = e.seq
         timelines.setdefault(e.actor, []).append(line)
 
     agents = [{

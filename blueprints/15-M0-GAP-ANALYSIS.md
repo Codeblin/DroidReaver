@@ -841,3 +841,21 @@ Tests: `tests/test_tui.py` (6, skipped without textual: app mounts and shows age
 ### Known limitations
 - The Textual app has been exercised headlessly (pilot) and the wiring stubbed; it has **not** been watched in a real terminal or on Windows — that is sst's `--demo` run. Textual is smoothest in a modern terminal (Windows Terminal); the classic Windows console is rougher but should no longer have the constant repaint flicker.
 - The approve/deny bindings act on the **oldest** pending approval; a per-approval picker is a later refinement if needed.
+
+## 33. M7 — engage rebuilt as a native Textual application with a unified timeline (on `feat/engage-ui`, not merged)
+
+After the first Textual build, sst tested on his Windows PowerShell and asked for a proper application rather than a terminal script: a polished, dark cybersecurity tool (Strix / VS Code / JetBrains inspiration), using Textual's **native widget system, containers, Textual CSS and `.tcss`**, with a **unified conversation timeline** (one stream from all agents, custom widget per message type, collapsible tool events), a **multiline composer** (Enter send, Shift+Enter newline, Up/Down history), and UI presentation separated from execution. Earlier feedback this closed: invisible input text (a composer layout collapse — the input bar's border + padding left no content row), the `sent to ROOT` toast, and missing header items (logo/title, target device, model).
+
+| Area | Delivered | Where |
+| --- | --- | --- |
+| All styling moved to a Textual CSS file (shipped as package data); dark charcoal palette, teal/green/amber/red/indigo accents, separation by background shade, native `round`/`solid` borders only | `droidreaver/assessment/engage.tcss`, `pyproject.toml` (`assessment/*.tcss`) |
+| Custom widgets: `AppHeader` (logo+version, target, device, model, status), `AgentRow` card (id, role, status pill, progress meter, current task; root set apart), `ChatMessage` (per-source accent/tint), `ToolEvent` (Textual `Collapsible`, ASCII `[+]`/`[-]` toggle), `ChatInput` (`TextArea`: Enter send, Shift+Enter/Ctrl+J newline, Up/Down history) | `droidreaver/assessment/tui.py` |
+| **Unified timeline**: every agent's timeline merged by a global per-event sequence and classified into user / root / delegation / agent / tool / finding / approval / error; only new entries are mounted; auto scroll-to-bottom | `tui._conversation_entries`, `tui._classify`; sequence added to `live.snapshot` (event `seq`) and the demo world (`_next_seq`) |
+| Reactive selection (`reactive` `selected` + `watch_selected`), `ctrl+↑/↓` agent nav, Textual `Footer` + key bindings | `tui.EngageApp` |
+| Sources (`RealSource`, `DemoWorld`) and entry points (`run_session`, `run_demo`) unchanged — the runtime is untouched | `tui.py`, `demo.py` |
+
+Tests: `tests/test_tui.py` (13: mounts + shows agents/composer/metrics/target and ≥2 message widgets; tool events are collapsible widgets; typed text is actually painted (compositor render regression); the composer keeps a content row (invisible-input regression); `ctrl+↓`/click select an agent; Shift+Enter inserts a newline without sending; typing and the Send button send to the selected agent; approve via `ctrl+a`; roster grows without DuplicateIds; `_conversation_entries` merges timelines in order; worker result closes the app). Full suite on Linux (Python 3.13): **1504 passed, 27 skipped, 76.8 % coverage**.
+
+### Known limitations
+- Still verified headlessly (pilot + rendered screenshots); the real-terminal / Windows confirmation is sst's `--demo` run. Box-drawing from Textual's own `round` borders and scrollbars is native and expected; content glyphs (status dots, meters, the collapsible toggle, ellipses) are all ASCII/colour-block so they do not tofu.
+- Shift+Enter depends on the terminal sending a distinct key; Ctrl+J is provided as a fallback newline.

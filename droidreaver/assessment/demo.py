@@ -33,9 +33,13 @@ class _Agent:
     max_steps: int = 12
     awaiting: bool = False
     timeline: list[dict[str, Any]] = field(default_factory=list)
+    world: Any = None  # back-reference, set by the world so say() can order entries
 
     def say(self, kind: str, text: str) -> None:
-        self.timeline.append({"kind": kind, "text": text})
+        # A global, monotonically increasing seq lets the view merge every agent's
+        # timeline into one ordered conversation (same contract as live.snapshot).
+        seq = self.world._next_seq() if self.world is not None else len(self.timeline)
+        self.timeline.append({"kind": kind, "text": text, "seq": seq})
 
 
 @dataclass
@@ -65,9 +69,22 @@ class DemoWorld:
         self.coverage_recorded = 0
         self.findings: list[dict[str, Any]] = []
         self.approvals: list[_Approval] = []
-        self.root = _Agent(id="root", label="ROOT", role="Coordinator", status="running", max_steps=40)
+        self._seq = 0
+        self.root = _Agent(id="root", label="ROOT", role="Coordinator", status="running",
+                           max_steps=40, world=self)
         self.workers: list[_Agent] = []
         self.finished = False
+
+    def _next_seq(self) -> int:
+        with self.lock:
+            self._seq += 1
+            return self._seq
+
+    def add_worker(self, agent: _Agent) -> None:
+        """Register a worker so its timeline entries join the ordered conversation."""
+        agent.world = self
+        with self.lock:
+            self.workers.append(agent)
 
     # -- live snapshot (same shape as live.snapshot) -----------------------------
 
@@ -244,8 +261,7 @@ def _script(world: DemoWorld, stop: threading.Event) -> None:
         if wait(1.4):
             return
         w = _Agent(id=f"w{i}", label=label, role=role, status="running", max_steps=12)
-        with world.lock:
-            world.workers.append(w)
+        world.add_worker(w)
         r.say("tell", f"Delegated {label}: {role}.")
         w.say("think", f"Starting: {role.lower()}.")
         step(r)

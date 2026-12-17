@@ -1,4 +1,5 @@
-"""The Textual engage view (M7): renders the agents, selects, sends to an agent, approves."""
+"""The native Textual engage view (M7): renders agents, a unified timeline, selects,
+sends to an agent, approves."""
 
 from __future__ import annotations
 
@@ -18,9 +19,11 @@ def _run(coro):
 
 def _world() -> DemoWorld:
     w = DemoWorld()
-    w.workers.append(_Agent(id="w1", label="A-01", role="Manifest & exported components", status="running"))
-    w.workers.append(_Agent(id="w2", label="A-02", role="Local storage & logs", status="running"))
-    w.workers[0].say("tool", "apk.manifest — read AndroidManifest.xml")
+    w.root.say("think", "Planning the engagement for com.dev.ai.")
+    w.add_worker(_Agent(id="w1", label="A-01", role="Manifest & exported components", status="running"))
+    w.add_worker(_Agent(id="w2", label="A-02", role="Local storage & logs", status="running"))
+    w._find("w1").say("tool", "apk.manifest -> read AndroidManifest.xml -> ok")
+    w._find("w1").say("tell", "observation: no permission guard on the receiver")
     w.findings.append({"id": "f-0001", "state": "proposed", "severity": None, "suggested_severity": "high",
                        "review": "", "title": "World-readable SharedPreferences"})
     return w
@@ -39,26 +42,40 @@ def test_app_mounts_and_shows_agents_and_prompt() -> None:
             assert len(app.query("AgentRow")) == 3  # ROOT + two workers
             assert app.query_one("#metrics") is not None and app.query_one("#target") is not None
             assert app.query_one("#send") is not None  # the Send button
-            inp = app.query_one("#message")  # the always-visible input box
+            inp = app.query_one("#message", tui.ChatInput)  # the always-visible composer
             assert inp is not None and not inp.disabled
             # Panels must actually fill space (regression: they collapsed to 0 height).
             assert app.query_one("#roster").size.height > 3
             assert app.query_one("#conversation").size.height > 3
-            # The input bar must keep room for the Input's content row, or typed
+            # The composer must keep room for the input's content rows, or typed
             # text is painted outside the visible area (regression: invisible input).
-            assert app.query_one("#inputbar").size.height >= 3
+            assert app.query_one("#composer").size.height >= 4
+            # The unified timeline shows messages from more than one source.
+            assert len(app.query(tui.ChatMessage)) >= 2
+            app.exit()
+
+    _run(scenario())
+
+
+def test_tool_events_render_as_collapsible_widgets() -> None:
+    async def scenario() -> None:
+        app = tui.EngageApp(_world(), close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.pause()
+            assert len(app.query(tui.ToolEvent)) >= 1  # the apk.manifest run
             app.exit()
 
     _run(scenario())
 
 
 def test_typed_text_is_actually_painted_in_the_input() -> None:
-    """Regression: the input bar collapsed so typed text was composited off-screen."""
+    """Regression: the composer collapsed so typed text was composited off-screen."""
     async def scenario() -> None:
         app = tui.EngageApp(_world(), close_when_worker_done=False)
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
-            app.query_one("#message", tui.Input).focus()
+            app.query_one("#message", tui.ChatInput).focus()
             await pilot.press(*list("visible marker"))
             await pilot.pause()
             from io import StringIO
@@ -80,7 +97,7 @@ def test_keyboard_and_click_select_an_agent() -> None:
         app = tui.EngageApp(world, close_when_worker_done=False)
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
-            await pilot.press("down")
+            await pilot.press("ctrl+down")  # next agent
             await pilot.pause()
             assert app.selected == 1
             row0 = app.query_one("#agent-0", tui.AgentRow)
@@ -92,15 +109,33 @@ def test_keyboard_and_click_select_an_agent() -> None:
     _run(scenario())
 
 
+def test_shift_enter_inserts_a_newline_without_sending() -> None:
+    async def scenario() -> None:
+        world = _world()
+        app = tui.EngageApp(world, close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            inp = app.query_one("#message", tui.ChatInput)
+            inp.focus()
+            await pilot.press(*list("line one"))
+            await pilot.press("shift+enter")
+            await pilot.press(*list("line two"))
+            await pilot.pause()
+            assert inp.text == "line one\nline two"  # newline inserted, nothing sent
+            app.exit()
+
+    _run(scenario())
+
+
 def test_typing_sends_to_the_selected_agent() -> None:
     async def scenario() -> None:
         world = _world()
         app = tui.EngageApp(world, close_when_worker_done=False)
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
-            await pilot.press("down")  # select A-01
+            await pilot.press("ctrl+down")  # select A-01
             await pilot.pause()
-            app.query_one("#message").value = "ignore intents"
+            app.query_one("#message", tui.ChatInput).text = "ignore intents"
             await pilot.press("enter")
             await pilot.pause()
             timeline = world.snapshot()["agents"][1]["timeline"]
@@ -116,9 +151,9 @@ def test_send_button_sends_to_the_selected_agent() -> None:
         app = tui.EngageApp(world, close_when_worker_done=False)
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
-            await pilot.press("down")  # select A-01
+            await pilot.press("ctrl+down")  # select A-01
             await pilot.pause()
-            app.query_one("#message").value = "check exported receivers"
+            app.query_one("#message", tui.ChatInput).text = "check exported receivers"
             await pilot.click("#send")
             await pilot.pause()
             timeline = world.snapshot()["agents"][1]["timeline"]
@@ -132,7 +167,7 @@ def test_approve_and_deny_a_pending_action() -> None:
     async def scenario() -> None:
         world = _world()
         world.approvals.append(_Approval(id="ap-0001", tool="device.broadcast", device="emulator-5554",
-                                         preview="am broadcast …", requested_by="w2"))
+                                         preview="am broadcast ...", requested_by="w2"))
         app = tui.EngageApp(world, close_when_worker_done=False)
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
@@ -153,12 +188,12 @@ def test_roster_grows_across_ticks_without_duplicate_ids() -> None:
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
             assert len(app.query(tui.AgentRow)) == 1  # ROOT
-            world.workers.append(_Agent(id="w1", label="A-01", role="Manifest", status="running"))
+            world.add_worker(_Agent(id="w1", label="A-01", role="Manifest", status="running"))
             app._tick()
             await pilot.pause()
             assert len(app.query(tui.AgentRow)) == 2
             app.selected = 1  # a selected row must survive the next roster growth
-            world.workers.append(_Agent(id="w2", label="A-02", role="Storage", status="running"))
+            world.add_worker(_Agent(id="w2", label="A-02", role="Storage", status="running"))
             app._tick()
             await pilot.pause()
             assert len(app.query(tui.AgentRow)) == 3  # no crash, no duplicate ids
@@ -167,6 +202,16 @@ def test_roster_grows_across_ticks_without_duplicate_ids() -> None:
             app.exit()
 
     _run(scenario())
+
+
+def test_conversation_entries_merge_timelines_in_order() -> None:
+    world = _world()
+    world.root.say("tell", "Delegated A-01: Manifest & exported components.")
+    entries = tui._conversation_entries(world.snapshot())
+    seqs = [e["seq"] for e in entries]
+    assert seqs == sorted(seqs)  # ordered by the global sequence
+    kinds = {tui._classify(e)[0] for e in entries}
+    assert {"root", "tool", "delegation"} & kinds  # several distinct message types
 
 
 def test_worker_result_closes_the_app() -> None:
