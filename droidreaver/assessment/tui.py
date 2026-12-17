@@ -157,25 +157,42 @@ def _chip(colour: str):
 
 
 def _header_renderable(snap: dict[str, Any]):
+    from rich.console import Group
     from rich.table import Table
     from rich.text import Text
 
     s, run = snap["session"], (snap.get("run") or {})
     active = snap["active"]
-    left = Text()
-    left.append("Android Pentest Agent", style=f"bold {GREEN}")
-    left.append(f"   v0.1.0    {s['package']}", style=MUTED)
-    right = Text.assemble(
-        _chip(GREEN if active else YELLOW), ("  " + (s["status"].capitalize()),
-                                             f"bold {GREEN if active else YELLOW}"))
-    model = run.get("model")
+
+    # Logo: an ASCII-safe coloured badge (no glyphs, so nothing turns into tofu).
+    logo = Text(" DR ", style=f"bold white on {PURPLE}")
+    title = Text()
+    title.append(logo)
+    title.append("  DroidReaver", style="bold white")
+    title.append("   Android Pentest Agent", style=MUTED)
+
+    colour = GREEN if active else YELLOW
+    status = Text.assemble(_chip(colour),
+                           ("  " + s["status"].capitalize(), f"bold {colour}"))
+
+    row1 = Table.grid(expand=True)
+    row1.add_column(ratio=1)
+    row1.add_column(justify="right")
+    row1.add_row(title, status)
+
+    # Second line: target package, connected device and the model in use.
+    devices = s.get("devices") or []
+    device = devices[0] if devices else "no device"
+    info = Text()
+    info.append("Target: ", style=DIM)
+    info.append(s["package"], style=TEXT)
+    info.append("    Device: ", style=DIM)
+    info.append(device, style=TEAL if devices else MUTED)
+    provider, model = run.get("provider"), run.get("model")
     if model:
-        right.append(f"      Model: {model}", style=MUTED)
-    grid = Table.grid(expand=True)
-    grid.add_column(ratio=1)
-    grid.add_column(justify="right")
-    grid.add_row(left, right)
-    return grid
+        info.append("    Model: ", style=DIM)
+        info.append(f"{provider}/{model}" if provider else model, style=PURPLE)
+    return Group(row1, info)
 
 
 def _agent_row_renderable(ag: dict[str, Any], *, selected: bool = False):
@@ -253,13 +270,17 @@ def _target_renderable(snap: dict[str, Any]):
     active = snap["active"]
     name = Text(s["package"], style="bold")
     sub = Text(f"{s['depth'].capitalize()} assessment", style=MUTED)
+    devices = s.get("devices") or []
+    dev = Text.assemble((_chip(TEAL if devices else DIM)),
+                        ("  " + (devices[0] if devices else "no device connected"),
+                         TEAL if devices else MUTED))
     colour = GREEN if active else YELLOW
     status = Text.assemble(_chip(colour),
                            ("  " + ("Running" if active else s["status"].capitalize()), colour))
     pend = snap.get("pending_approvals") or []
     if pend:
         status.append(f"      {len(pend)} approval(s) waiting", style=f"bold {YELLOW}")
-    return Group(name, sub, status)
+    return Group(name, sub, dev, status)
 
 
 def _conversation_renderable(agent: dict[str, Any]):
@@ -329,7 +350,7 @@ if HAVE_TEXTUAL:
         CSS = """
         Screen { background: #0b0e14; color: #c9d1d9; }
 
-        #appheader { height: 3; background: #0e131b; color: #c9d1d9; padding: 1 2;
+        #appheader { height: 4; background: #0e131b; color: #c9d1d9; padding: 1 2 0 2;
                      border-bottom: solid #2b3443; }
 
         #body { height: 1fr; background: #0b0e14; }
@@ -343,14 +364,20 @@ if HAVE_TEXTUAL:
         AgentRow.selected { background: #2b2a55; color: #ffffff; text-style: bold; }
 
         #metrics { height: 8; padding: 1 1; }
-        #target { height: 7; padding: 1 1; }
+        #target { height: 8; padding: 1 1; }
 
         #conversation { height: 1fr; padding: 0 1; }
 
-        #inputbar { height: 5; padding: 1 1; background: #0e131b; }
-        #message { width: 1fr; height: 3; background: #0b0e14; color: #ffffff;
-                   border: round #8b7cff; }
-        #message:focus { border: round #8b7cff; }
+        /* height 5 = round border (2 rows) + the height-3 Input; no extra
+           vertical padding, or the Input's content row gets clipped away. */
+        #inputbar { height: 5; padding: 0 1; background: #0e131b; }
+        /* A clearly lighter field so the typed text stays readable even on
+           terminals with a translucent / low-contrast background. */
+        #message { width: 1fr; height: 3; background: #232b3d; color: #ffffff;
+                   text-style: bold; border: round #8b7cff; }
+        #message:focus { background: #2b3448; border: round #a594ff; }
+        #message > .input--cursor { background: #a594ff; color: #ffffff; }
+        #message > .input--placeholder { color: #8b949e; text-style: none; }
         #send { width: 12; height: 3; margin-left: 1; background: #8b7cff; color: #ffffff;
                 text-style: bold; border: none; content-align: center middle; }
         #send:hover { background: #a594ff; }
@@ -531,10 +558,11 @@ if HAVE_TEXTUAL:
                 return
             target = self._agents[self.selected]["id"]
             try:
-                msg = self.source.send_instruction(target, text)
+                self.source.send_instruction(target, text)
             except Exception as e:  # noqa: BLE001
-                msg = f"could not send: {e}"
-            self.notify(msg, timeout=4)
+                # Only surface a problem; a successful send shows up in the
+                # conversation pane, so no toast is needed for it.
+                self.notify(f"could not send: {e}", severity="error", timeout=4)
 
         def on_input_submitted(self, event: "Input.Submitted") -> None:
             if event.input.id == "message":

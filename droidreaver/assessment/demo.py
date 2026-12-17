@@ -83,7 +83,7 @@ class DemoWorld:
             elapsed = int(time.monotonic() - self.started)
             return {
                 "session": {"id": "demo", "package": self.PACKAGE, "depth": "extended",
-                            "status": self.status.value},
+                            "status": self.status.value, "devices": ["emulator-5554"]},
                 "run": {"provider": "demo", "model": "scripted-1", "max_steps": self.root.max_steps,
                         "root_calls": self.root.steps, "model_calls": self.root.steps},
                 "elapsed_s": elapsed,

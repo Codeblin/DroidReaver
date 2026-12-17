@@ -44,6 +44,31 @@ def test_app_mounts_and_shows_agents_and_prompt() -> None:
             # Panels must actually fill space (regression: they collapsed to 0 height).
             assert app.query_one("#roster").size.height > 3
             assert app.query_one("#conversation").size.height > 3
+            # The input bar must keep room for the Input's content row, or typed
+            # text is painted outside the visible area (regression: invisible input).
+            assert app.query_one("#inputbar").size.height >= 3
+            app.exit()
+
+    _run(scenario())
+
+
+def test_typed_text_is_actually_painted_in_the_input() -> None:
+    """Regression: the input bar collapsed so typed text was composited off-screen."""
+    async def scenario() -> None:
+        app = tui.EngageApp(_world(), close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            app.query_one("#message", tui.Input).focus()
+            await pilot.press(*list("visible marker"))
+            await pilot.pause()
+            from io import StringIO
+
+            from rich.console import Console
+
+            con = Console(file=StringIO(), width=120, height=40,
+                          color_system="truecolor", legacy_windows=False)
+            con.print(app.screen._compositor)
+            assert "visible marker" in con.file.getvalue()
             app.exit()
 
     _run(scenario())
