@@ -28,15 +28,22 @@ def _provider_ready(budget_usd: str | None) -> None:
     """Fail before creating a session if the provider cannot be used."""
     from droidreaver.config import ensure_config, load_config
     from droidreaver.providers import ProviderError
-    from droidreaver.providers.factory import build_provider, load_agent_settings
+    from droidreaver.assessment.agent import AgentLimits
+    from droidreaver.providers.factory import build_provider, capability_issues, load_agent_settings
 
     ensure_config()
     try:
         settings = load_agent_settings(load_config())
-        build_provider(settings)
+        provider = build_provider(settings)
     except ProviderError as e:
         console.print(f"[red]{escape(str(e))}[/]")
         console.print("Set up the model provider with [cyan]droidreaver agent setup[/].")
+        sys.exit(2)
+    errors = [m for level, m in capability_issues(
+        settings, provider.capabilities(), max_output_tokens=AgentLimits().max_output_tokens) if level == "error"]
+    if errors:
+        for m in errors:
+            console.print(f"[red]{escape(m)}[/]")
         sys.exit(2)
     if budget_usd is not None and settings.pricing is None:
         console.print(
@@ -554,14 +561,24 @@ def _pentest_summary(apk, package_name, version, authorized_by, devices, lab_aut
 
 # -- agent setup ------------------------------------------------------------------
 
-PROVIDERS = ("zai", "openai-compatible", "mock")
+PROVIDERS = ("zai", "anthropic", "openai", "openrouter", "local", "openai-compatible", "mock")
+
+DEFAULT_MODELS = {"zai": "glm-4.6", "anthropic": "claude-opus-5-5"}
 
 # Suggested prices for `agent setup` only (maintainer decision, revises D6). They are
 # copied into droidreaver.toml, which stays the only source used for accounting, so a
 # price change never silently alters an existing config. USD per 1M tokens.
-PRICES_CHECKED = "2026-12-13"
-PRICES_SOURCE = {"zai": "https://docs.z.ai/guides/overview/pricing"}
+PRICES_CHECKED = {"zai": "2026-12-13", "anthropic": "2026-11-03"}
+PRICES_SOURCE = {
+    "zai": "https://docs.z.ai/guides/overview/pricing",
+    "anthropic": "https://platform.claude.com/docs/en/about-claude/pricing",
+}
 KNOWN_PRICES: dict[str, dict[str, dict[str, str]]] = {
+    "anthropic": {
+        "claude-opus-5-5": {"input": "4", "cached": "0.2", "output": "20"},
+        "claude-sonnet-5-5": {"input": "2", "cached": "0.1", "output": "10"},
+        "claude-fable-5-2": {"input": "8", "cached": "0.2", "output": "40"},
+    },
     "zai": {
         "glm-4.6": {"input": "0.6", "cached": "0.11", "output": "2.2"},
         "glm-4.7": {"input": "0.6", "cached": "0.11", "output": "2.2"},
@@ -593,7 +610,8 @@ def agent_group() -> None:
 @agent_group.command("setup")
 @click.option("--provider", type=click.Choice(PROVIDERS), default=None, help="Model provider")
 @click.option("--model", default=None, help="Model name, e.g. glm-4.6")
-@click.option("--base-url", default=None, help="API base URL (required for openai-compatible)")
+@click.option("--base-url", default=None,
+              help="API base URL (required for openai-compatible; for local, e.g. http://localhost:1234/v1)")
 @click.option("--input-price", default=None, help="USD per 1M input tokens")
 @click.option("--output-price", default=None, help="USD per 1M output tokens")
 @click.option("--cached-price", default=None, help="USD per 1M cached input tokens (optional)")
@@ -615,10 +633,12 @@ def agent_setup(
 ) -> None:
     """Write the [agent] section of droidreaver.toml (asks for anything not given).
 
-    For known Z.ai models the prices are filled in from the provider's pricing
-    page (date shown); check them, and override with --input-price etc. They
-    are copied into the config, which is what accounting uses. API keys are
-    never written to the config: set the environment variable this command names.
+    For known Z.ai and Anthropic models the prices are filled in from the
+    provider's pricing page (date shown); check them, and override with
+    --input-price etc. They are copied into the config, which is what
+    accounting uses. The local provider (Ollama by default, LM Studio with
+    --base-url) is priced at 0 and needs no key. API keys are never written to
+    the config: set the environment variable this command names.
     """
     from droidreaver.config import (
         config_path_of,
@@ -648,19 +668,29 @@ def agent_setup(
         return click.prompt(prompt, **kw)
 
     provider = ask(provider, "Provider", type=click.Choice(PROVIDERS), default="zai")
-    model = ask(model, "Model", default="glm-4.6" if provider == "zai" else None)
+    model = ask(model, "Model", default=DEFAULT_MODELS.get(provider))
     section: dict = {"provider": provider, "model": model}
     if provider == "openai-compatible":
         base_url = ask(base_url, "API base URL (https://...)")
     if base_url:
-        if not base_url.startswith("https://"):
-            raise click.BadParameter("must start with https://", param_hint="--base-url")
+        from droidreaver.providers import ProviderError
+        from droidreaver.providers.openai_compat import check_base_url
+
+        try:
+            check_base_url(provider, base_url, allow_loopback_http=provider == "local")
+        except ProviderError as e:
+            raise click.BadParameter(str(e), param_hint="--base-url") from None
         section["base_url"] = base_url
+
+    if provider == "local" and input_price is None and not no_pricing:
+        # A model on this machine costs nothing per token; token budgets still apply.
+        input_price, output_price = "0", output_price or "0"
 
     if provider != "mock" and not no_pricing:
         known = KNOWN_PRICES.get(provider, {}).get(str(model).lower()) if input_price is None else None
         if known:
-            console.print(f"Known prices for {escape(model)} (USD per 1M tokens, checked {PRICES_CHECKED} at "
+            console.print(f"Known prices for {escape(model)} (USD per 1M tokens, checked "
+                          f"{PRICES_CHECKED[provider]} at "
                           f"{PRICES_SOURCE[provider]}): input {known['input']}, cached {known['cached']}, "
                           f"output {known['output']}. Check them; prices change.")
             if not interactive:
@@ -716,12 +746,15 @@ def agent_setup(
     lines.append(f"[bold]Saved to[/]  {config_path_of(cfg) if path is None else path}")
     console.print(Panel("\n".join(lines), title="Agent settings", border_style="cyan"))
 
-    if provider in PRESETS:
+    if provider in PRESETS and not PRESETS[provider].requires_key:
+        console.print("No API key needed. Start the local server and load a model that supports tool calls.")
+    elif provider in PRESETS:
         env = PRESETS[provider].key_env
         if os.environ.get(env):
             console.print(f"[green]{env} is set.[/]")
         else:
             console.print(f"[yellow]{env} is not set.[/] Set it in your shell before running an assessment:")
+            console.print(f"  cmd (this window):         [cyan]set {env}=<your key>[/]")
             console.print(f"  PowerShell (this window):  [cyan]$env:{env} = \"<your key>\"[/]")
             console.print(f"  PowerShell (permanent):    [cyan]setx {env} \"<your key>\"[/]  (open a new window after)")
             console.print(f"  bash/zsh:                  [cyan]export {env}=<your key>[/]")

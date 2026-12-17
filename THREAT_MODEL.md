@@ -48,7 +48,7 @@ DroidReaver uses network access for:
 
 `GITHUB_TOKEN`, when set, is sent only as an Authorization header to the GitHub API/download requests made by DroidReaver's GitHub helpers. It is not written to the lockfile or config by DroidReaver.
 
-Model provider API keys are read only from the environment: `DROIDREAVER_ZAI_API_KEY` for the `zai` provider and `DROIDREAVER_OPENAI_COMPAT_API_KEY` for `openai-compatible`. DroidReaver refuses to load an `[agent]` config section that contains a credential-like key (`api_key`, `key`, `token`, `secret`, ...), sends the key only in the Authorization header to the configured `https://` endpoint, and does not write it to config, events or transcripts.
+Model provider API keys are read only from the environment, one variable per provider: `DROIDREAVER_ZAI_API_KEY` (`zai`), `DROIDREAVER_ANTHROPIC_API_KEY` (`anthropic`), `DROIDREAVER_OPENAI_API_KEY` (`openai`), `DROIDREAVER_OPENROUTER_API_KEY` (`openrouter`), `DROIDREAVER_OPENAI_COMPAT_API_KEY` (`openai-compatible`) and, optionally, `DROIDREAVER_LOCAL_API_KEY` (`local`, which needs none). DroidReaver refuses to load an `[agent]` config section that contains a credential-like key (`api_key`, `key`, `token`, `secret`, ...), sends the key only in a request header (`Authorization: Bearer`, or `x-api-key` for `anthropic`) to the configured endpoint, and does not write it to config, events or transcripts. Endpoints must be `https://`; the only exception is the `local` provider, which also accepts plain `http://` for a server on this machine (`localhost`, `127.0.0.1`, `::1`) and nothing else.
 
 There is no telemetry or analytics phone-home behavior. Release checks and package metadata lookups happen only to resolve versions, status, installs, and updates. Use commands like `droidreaver status --offline` when you need to avoid version-check network calls.
 
@@ -75,7 +75,11 @@ Do not store client secrets, target app data, screenshots, or packet captures in
 The provider and endpoint come from the `[agent]` section of `droidreaver.toml`:
 
 - `zai`: Z.ai's OpenAI-compatible API (`https://api.z.ai/api/paas/v4` unless `base_url` overrides it).
+- `anthropic`: Anthropic's Messages API (`https://api.anthropic.com/v1`), called natively, not through an OpenAI-compatible layer. Thinking blocks in replies are not stored or sent back.
+- `openai`: OpenAI's Chat Completions API (`https://api.openai.com/v1`).
+- `openrouter`: OpenRouter (`https://openrouter.ai/api/v1`), which forwards each request to the vendor that serves the model you name. Both OpenRouter's terms and that vendor's apply, and OpenRouter may route to different vendors over time unless you restrict it in your OpenRouter account.
 - `openai-compatible`: whatever `base_url` you configure. Only `https://` URLs are accepted.
+- `local`: an OpenAI-compatible server you run, Ollama (`http://localhost:11434/v1`) by default or LM Studio with `base_url = "http://localhost:1234/v1"`. With a loopback URL nothing leaves the machine, but the traffic is plain http, so any local process that can read loopback traffic or the server's own logs sees it. A `local` `base_url` on another machine must be `https://`, and then the data leaves this machine like any other provider's.
 - `mock`: offline. Nothing leaves the machine.
 
 The provider's own retention and training terms apply to everything it receives. DroidReaver cannot enforce or verify them.
@@ -134,6 +138,16 @@ Transcripts show exactly what was sent. They contain redacted target data, so tr
 - For a dry run, set `provider = "mock"` in `[agent]`. The mock answers "OK" without calling tools, so the run stops after a few steps, but the transcripts show the briefing that would be sent and nothing leaves the machine.
 - Read the transcripts after a real run and check the redaction counts in the events. If something sensitive got through, remove the session folder from shared storage and handle it as a disclosure under your engagement terms.
 - Keep API keys in the environment, not in `droidreaver.toml` or shell history files that are synced or committed.
+
+## MCP Clients
+
+`droidreaver mcp serve [SESSION]` exposes one session to an MCP client (for example Claude Code or Claude Desktop) over stdio. It opens no network port; the client launches it as a subprocess. It is read-only by construction:
+
+- **Tools:** only the session's read-only tools (APK, code, artifact and, when a device is in scope, read-only device tools), each called through the same gateway as `session tool` and the agent: the same scope checks, session-status checks, invocation records and audit events, recorded as actor `mcp`. Tools run only while the session accepts tool work (initializing or running).
+- **Not available:** consequential actions (driving the app on a device) are not listed and are refused before the gateway, so an MCP client cannot even queue an approval. Approvals, review, budget, scope, provider configuration and any shell are not exposed.
+- **Resources:** the session summary, findings, observations, coverage, the internal report and readable tool artifacts (not the APK itself, not transcripts).
+- **What leaves the machine:** whatever the server returns goes to the MCP client, and from there to the model the client uses, under that client's own data policy, not DroidReaver's provider settings. Every returned text is redacted with the same patterns as provider requests (keys, tokens, credentials in URLs, e-mail addresses) and capped in size. Redaction is pattern-based; a secret in an unusual format can still pass.
+- APK content in tool output is untrusted data; the server's instructions tell the client so, but the client's model decides how to treat it.
 
 ## Reproducibility
 
