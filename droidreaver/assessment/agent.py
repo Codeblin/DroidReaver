@@ -583,6 +583,25 @@ def _approval_rules(state: SessionState) -> str:
     return LAB_AUTO_RULES if state.session().scope.lab_auto else APPROVAL_RULES
 
 
+OPERATOR_INSTRUCTION = "operator.instruction"
+
+
+def _operator_instructions(state: SessionState, actor: str) -> list[str]:
+    """Operator steer notes addressed to ``actor`` (or to every agent), oldest first.
+
+    Stored as append-only events, so they are part of the audit trail and a later
+    note can be injected into a running agent (the live view's per-agent input).
+    The event result holds the target actor ("root", a worker ID, or "all").
+    """
+    out = []
+    for e in state.events(action=OPERATOR_INSTRUCTION):
+        if e.result in (actor, "all"):
+            text = (e.data or {}).get("text", "").strip()
+            if text:
+                out.append(text)
+    return out
+
+
 # Internal tools that consolidate gathered evidence into durable records; calling one resets the
 # gather streak (D-synthesis).
 _SYNTHESIS_TOOLS = frozenset(
@@ -751,6 +770,8 @@ class SupervisedAgent:
         self._pool: ThreadPoolExecutor | None = None
         self._inactive = ""  # set when the root cancels the run because the session left the running state
         self._result = RunResult(StopReason.MAX_STEPS, SessionStatus.RUNNING, 0)
+        # Operator steer notes already in the opening briefing; new ones are injected mid-run (live view input).
+        self._instructions_seen = len(_operator_instructions(state, actor))
 
     @property
     def delegation(self) -> bool:
@@ -850,6 +871,12 @@ class SupervisedAgent:
         lines = [
             f"Session {s.id}. Authorized target: package {s.scope.package_name}, APK SHA-256 {s.scope.apk_sha256}.",
             f"Network policy: {s.scope.network.value}.",
+        ]
+        instructions = _operator_instructions(self.state, "root")
+        if instructions:
+            lines += ["", "Operator instructions (from the person running this test; follow them within scope):"]
+            lines += [f"- {_clip(t, 600)}" for t in instructions]
+        lines += [
             "",
             f"Depth: {s.depth.value}. {self.profile.intent} {self.profile.guidance}",
             "",
@@ -1261,6 +1288,19 @@ class SupervisedAgent:
         self._pool.shutdown(wait=True)
         self._pool = None
 
+    def _inject_instructions(self, messages: list[Message]) -> None:
+        """Add any operator steer notes for this agent that arrived since the last turn.
+
+        This is how the live view's per-agent text input reaches a running agent: the
+        note is stored as an append-only event and injected here as a user message
+        before the next model call, so the agent reacts to it at its next step.
+        """
+        instrs = _operator_instructions(self.state, self.actor)
+        for text in instrs[self._instructions_seen:]:
+            messages.append(Message(Role.USER, f"Operator instruction (follow it within scope): {text}"))
+            self._event("operator.instruction_received", "ok", text=_clip(text, 200))
+        self._instructions_seen = len(instrs)
+
     def _loop(self, messages: list[Message]) -> tuple[StopReason, str]:
         """Model/tool turns until a stop condition. Shared by the root and workers."""
         idle = 0
@@ -1271,6 +1311,7 @@ class SupervisedAgent:
                 return StopReason.CANCELLED, self.cancel.reason
             if self._result.steps >= self.limits.max_steps:
                 return StopReason.MAX_STEPS, ""
+            self._inject_instructions(messages)
             self._compact(messages)
             try:
                 response = self.model.complete(

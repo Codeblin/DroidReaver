@@ -160,7 +160,7 @@ _TIMELINE_ACTIONS = frozenset({
 })
 
 
-def _agents_and_timelines(events, workers, run):
+def _agents_and_timelines(events, workers, run, awaiting=()):
     """The agent roster (root first, then workers) and each agent's recent timeline."""
     timelines: dict[str, list[dict[str, Any]]] = {}
     for e in events:
@@ -182,6 +182,7 @@ def _agents_and_timelines(events, workers, run):
         agents.append({
             "id": w["id"], "label": w["id"].upper(), "role": _cap(w["objective"], 50),
             "status": w["status"], "steps": w["steps"], "max_steps": w["max_steps"],
+            "awaiting": w["id"] in awaiting,
             "timeline": timelines.get(w["id"], [])[-AGENT_TIMELINE:],
         })
     return agents
@@ -237,7 +238,8 @@ def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = 
     expected = list(profile_for(s.depth).areas)
     feed = [e for e in events if e.action in _FEED_ACTIONS and (run is None or (e.seq or 0) >= run["start_seq"])]
     run_events = [e for e in events if run is None or (e.seq or 0) >= run["start_seq"]]
-    agents = _agents_and_timelines(run_events, workers, run)
+    awaiting = {a.get('requested_by') for a in pending}
+    agents = _agents_and_timelines(run_events, workers, run, awaiting)
     limits = usage["limits"]
     return {
         "session": {"id": s.id, "package": s.scope.package_name, "depth": s.depth.value, "status": s.status.value,

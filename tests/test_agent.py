@@ -664,3 +664,29 @@ def test_transcripts_store_deltas_that_rebuild_the_exact_request(state) -> None:
     for tid, req in zip(transcripts, provider.requests):
         rebuilt = load_request_messages(state, tid)
         assert [m["content"] for m in rebuilt] == [m.content for m in req.messages]
+
+
+def test_operator_instruction_is_injected_mid_run(state) -> None:
+    """A note stored mid-run (the live view's per-agent input) reaches the agent's next request."""
+    from droidreaver.assessment.agent import OPERATOR_INSTRUCTION, _operator_instructions
+    from droidreaver.assessment.models import Event
+
+    apk = _apk(state)
+
+    def send_note(_req):
+        state.add_event(Event(session_id=state.session().id, actor="operator",
+                              action=OPERATOR_INSTRUCTION, result="root", data={"text": "check the webviews"}))
+        return Reply(tool_calls=(_call("apk_inventory", 1, apk=apk),))
+
+    script = [
+        send_note,
+        Reply(tool_calls=(_call("finish", 2, summary="done"),)),
+    ]
+    agent, provider = _agent(state, script)
+    agent.run()
+
+    # The note was stored before the second model call, so that request carries it as a user message.
+    second = provider.requests[1]
+    assert any("check the webviews" in m.content for m in second.messages if m.role is Role.USER)
+    assert _operator_instructions(state, "root") == ["check the webviews"]
+    assert [e for e in state.events(action="operator.instruction_received")]

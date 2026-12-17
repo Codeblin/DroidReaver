@@ -163,3 +163,38 @@ def test_key_reader_reads_single_keys_from_a_terminal() -> None:
     finally:
         os.close(master)
         os.close(slave)
+
+
+def test_direct_an_agent_stores_an_instruction_for_that_actor(state) -> None:
+    from droidreaver.assessment.agent import _operator_instructions
+
+    _running(state)
+    ctl = LiveController()
+    assert ctl.mode == "agents"
+    _press(ctl, state, "i")  # open input on ROOT (the only agent)
+    assert ctl.input_target == "root"
+    for ch in "look at exported providers":
+        _press(ctl, state, ch)
+    assert "[i] direct agent" not in _frame(ctl, state)  # footer is in input mode
+    assert "Direct root" in _frame(ctl, state)
+    _press(ctl, state, "enter")
+    assert ctl.input_target is None
+    assert _operator_instructions(state, "root") == ["look at exported providers"]
+
+
+def test_direct_an_agent_can_be_cancelled_with_esc(state) -> None:
+    from droidreaver.assessment.agent import _operator_instructions
+
+    _running(state)
+    ctl = LiveController()
+    _press(ctl, state, "i")
+    for ch in "oops":
+        _press(ctl, state, ch)
+    _press(ctl, state, "esc")
+    assert ctl.input_target is None and _operator_instructions(state, "root") == []
+
+
+def test_agents_footer_lists_the_direct_key(state) -> None:
+    _running(state)
+    ctl = LiveController()
+    assert "[i] direct agent" in _text(ctl.footer())
