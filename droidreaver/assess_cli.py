@@ -207,7 +207,9 @@ def assess(
 @click.option("-max-steps", "max_steps", type=click.IntRange(1, 200), default=40, show_default=True)
 @click.option("-no-lab", "no_lab", is_flag=True, help="Keep per-action approvals even on a device")
 @click.option("-o", "--output", "output", type=click.Path(dir_okay=False, path_type=Path), default=None,
-              help="Report file (default: <package>-<session>-report.md)")
+              help="Report file (default: <package>-<session>-report.pdf, password-locked)")
+@click.option("-browser", "browser", default=None, metavar="PATH",
+              help="Browser to print the PDF with (default: DROIDREAVER_BROWSER, then an installed one)")
 @click.option("--plain", is_flag=True, help="No live view; show a spinner only")
 @click.option("-y", "--yes", "assume_yes", is_flag=True, help="Skip the single start prompt")
 @click.pass_context
@@ -226,6 +228,7 @@ def engage(
     max_steps: int,
     no_lab: bool,
     output: Path | None,
+    browser: str | None,
     plain: bool,
     assume_yes: bool,
 ) -> None:
@@ -339,9 +342,68 @@ def engage(
                           f"[cyan]droidreaver session run {sid}[/].")
             raise
 
-    if output is None:
-        output = Path.cwd() / f"{_SAFE_NAME.sub('_', package_name)}-{sid}-report.md"
-    ctx.invoke(session_report, session_id=sid, fmt="md", output=output)
+    _engage_end_summary(sid)
+    _engage_locked_report(ctx, sid, package_name, output, browser)
+
+
+def _engage_end_summary(sid: str) -> None:
+    """ROOT's short, results-only summary when the run ends (no detail; detail is the report)."""
+    from droidreaver.assessment.live import render_summary, snapshot
+    from droidreaver.session_cli import _store
+
+    store, _cfg = _store()
+    with store.open(sid) as state:
+        console.print(render_summary(snapshot(state)))
+
+
+def _engage_locked_report(ctx: click.Context, sid: str, package_name: str, output: Path | None,
+                          browser: str | None) -> None:
+    """Write the report as a password-locked PDF (random password, shown once).
+
+    Falls back to a Markdown report when no browser is available to print the PDF,
+    or when pypdf is not installed, and says so.
+    """
+    from droidreaver.assessment.client_report import for_audience, render_html
+    from droidreaver.assessment.models import Event
+    from droidreaver.assessment.pdf import PdfError, encrypt_pdf, find_browser, generate_password, html_to_pdf
+    from droidreaver.assessment.report import build_report
+    from droidreaver.session_cli import _store
+
+    stem = f"{_SAFE_NAME.sub('_', package_name)}-{sid}-report"
+    try:
+        browser_path = find_browser(browser)
+    except PdfError:
+        browser_path = None
+    if browser_path is None:
+        md_out = output if (output and output.suffix == ".md") else Path.cwd() / f"{stem}.md"
+        console.print("[yellow]No browser found to print a PDF, so the report is Markdown (unlocked).[/] "
+                      "Install Edge/Chrome/Chromium for the password-locked PDF, or use "
+                      f"[cyan]droidreaver session report {sid} --format pdf[/].")
+        ctx.invoke(session_report, session_id=sid, fmt="md", output=md_out)
+        return
+
+    pdf_out = output if (output and output.suffix == ".pdf") else Path.cwd() / f"{stem}.pdf"
+    store, _cfg = _store()
+    with store.open(sid) as state:
+        report = for_audience(build_report(state), "internal")
+        try:
+            printed = html_to_pdf(render_html(report), browser_path)
+            password = generate_password()
+            locked = encrypt_pdf(printed.data, password)
+        except PdfError as e:
+            md_out = Path.cwd() / f"{stem}.md"
+            console.print(f"[yellow]Could not produce the locked PDF ({escape(str(e))}); writing Markdown "
+                          "instead.[/]")
+            ctx.invoke(session_report, session_id=sid, fmt="md", output=md_out)
+            return
+        pdf_out.write_bytes(locked)
+        state.add_event(Event(session_id=sid, actor="operator", action="report.locked", result="ok",
+                              data={"path": str(pdf_out), "encrypted": True}))
+    console.print(Panel(
+        f"[bold]Report[/]    {pdf_out}\n[bold]Password[/]  [bold cyan]{password}[/]\n"
+        "[dim]The PDF is encrypted; this password is shown once and is not stored. "
+        "Keep it safe to open the report.[/]",
+        title="Password-locked report", border_style="green"))
 
 
 def _store_instruction(sid: str, text: str, target_actor: str = "root") -> None:

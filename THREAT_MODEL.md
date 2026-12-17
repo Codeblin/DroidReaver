@@ -64,6 +64,8 @@ DroidReaver stores managed tools and cache data under the configured install dir
 
 `droidreaver session report --format pdf` starts a browser that is already installed (Edge, Chrome or Chromium, or the one named with `--browser` / `DROIDREAVER_BROWSER`); DroidReaver never downloads or installs one. The browser runs headless through the bounded runner (argv list, timeout, process tree killed on expiry) with a throwaway profile in a private temporary folder, with extensions, sync, component updates and background networking turned off, and prints a self-contained HTML file that references nothing external. The report content therefore stays on the host, but the browser binary itself is trusted as installed.
 
+`droidreaver engage` writes its report as a password-locked PDF: it prints the report as above, then encrypts it with a randomly generated password using the optional `droidreaver[report]` dependency (pypdf, with `cryptography` for AES-256). The encryption and the whole report stay on the host. The password is shown in the terminal once and is never written to disk, the session store, or any event (a `report.locked` event records only the output path); losing it means re-rendering with `session report`. This is confidentiality at rest for a local deliverable, not a transport control.
+
 Do not store client secrets, target app data, screenshots, or packet captures in a public repository. `.droidreaver/tools/` and cache directories are intended to be ignored by git.
 
 ## Model Provider Data

@@ -99,7 +99,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M4 — Skills and depth | Merged: slice 1 (#13, §10), gate met in a live run; slice 2 (#14, resources, network config, JADX code tools, §11), gate met in a live run on Windows |
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
 | M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) merged (#26, #27); slice 5 (approval-gated non-root dynamic testing, §22) merged (#28); slice 6 (finding synthesis, §23) merged (#29–#32), thesis proven in live DVMA runs (static and on an emulator). Root-only methods (`root-storage`, Frida) remain open |
-| M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 2 (#34, which also carried slice 1: live view, `session watch`, keyboard controls) merged; slice 4 (one-command PDF, §25) merged (#37); slice 5 (simple `pentest` command, lab auto mode and the agent view, §29) built, not yet merged. The Windows manual pass (`pr/m7-untested.md`) and a live `pentest` run close it |
+| M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 2 (#34, which also carried slice 1: live view, `session watch`, keyboard controls) merged; slice 4 (one-command PDF, §25) merged (#37); slice 5 (simple `pentest` command, lab auto mode and the agent view, §29) merged (#43); the `engage` command, agent tree and per-agent direction merged (#44); the `engage` end summary and password-locked PDF (§30) built, not yet merged. The Windows manual pass (`pr/m7-untested.md`) and a live `engage` run close it |
 | M8 — External interfaces and evaluation | In progress. Plan in `plans/m8-slicing.md`. Slice 1 (evaluation harness, §26) merged (#39); slices 2-3 (read-only MCP server and policy consistency, §27) merged (#40); slice 4 (providers, §28) on `feat/m8-slice4-providers`. Slice 5 (measured DVMA runs) left |
 
 ## 7. M1 first slice — what landed
@@ -759,7 +759,7 @@ Tests: `tests/test_provider_presets.py` (34) covers the Anthropic request and re
 - Anthropic prompt caching is not requested (no `cache_control`), so cache-write pricing is not modelled.
 - OpenRouter's own cost field and provider routing preferences are not used.
 
-## 29. M7 slice 5 — simple pentest mode, lab auto mode and the agent view (on `feat/m7-simple-pentest`, not merged)
+## 29. M7 slice 5 — simple pentest mode, lab auto mode and the agent view (merged, #43)
 
 Closes the "it feels manual, you need a degree to use it" gap (maintainer, 2026-12-16): one command, a prompt not a form, no per-action approvals on a lab device, and an agent-centric view. Manual `session ...` commands are unchanged; no new dependency; one new scope field (`lab_auto`), no table change.
 
@@ -780,3 +780,25 @@ Tests: `tests/test_lab_auto.py` (6: scope needs a device, a marked action runs w
 - The agent view is new UI that has only been checked by rendering to a string at fixed widths in tests and a local smoke render; it has not been watched live in a terminal. Layout at narrow widths may need tuning after the Windows pass.
 - Lab auto mode is a real relaxation of per-action approval: it is meant for a lab device or emulator the operator controls, which is why it needs `--device` and is off without one. It never covers installs or anything not explicitly marked.
 
+
+## 30. M7 — `engage`, ROOT end summary and password-locked report (on `feat/engage-summary-pdf`, not merged)
+
+Builds the direction sst set (2026-12-17): one command (`engage`), one window with a selectable agent tree you can type into, a short results-only summary at the end, and a password-locked PDF. The `engage` command, the agent tree and per-agent direction merged earlier (#44); this section records the ROOT end summary and the locked PDF, plus the one new optional dependency.
+
+| Piece | Where |
+|---|---|
+| `droidreaver engage`: single-dash flags and bare `-basic`/`-extended`/`-deep`. `-target` is a package installed on the device (its base APK is pulled with `pm path` + `adb pull`) or an APK file path. `-instruction "..."` / `-instructions FILE` are stored as operator instructions. Provider/model/budget/authorizer from `agent setup`; errors clearly if the model is unset. Device → lab auto mode unless `-no-lab` | `droidreaver/assess_cli.py` (`engage`), `droidreaver/device.py` (`pull_base_apk`) |
+| Agent tree (default pane): ROOT with workers beneath, coloured by state (green running, yellow awaiting approval with a ⏸ marker, red failed, dim queued, done neutral), selectable with ↑/↓ | `droidreaver/assessment/live_controls.py` (`_agent_tree`, `_agent_style`), `live.py` (`awaiting` per agent) |
+| Direct an agent mid-run: `i` on the selected agent opens a text input; the note is an append-only `operator.instruction` event, injected into that agent's (root or worker) next model turn by the shared loop | `live_controls.py` (`_handle_input`), `agent.py` (`_operator_instructions`, `_inject_instructions`) |
+| ROOT end summary: `engage` prints a results-only "Results" panel (status, elapsed, budget, findings by state/severity, observations, coverage, uncovered areas) built from the snapshot counts — no detail, no model call | `droidreaver/assessment/live.py` (`results_summary`, `render_summary`), `assess_cli.py` (`_engage_end_summary`) |
+| Password-locked report: `engage` prints the internal report to PDF with an installed browser, then encrypts it with a random password (AES-256 via pypdf + cryptography, falling back to pypdf's built-in cipher). The password is shown once and never stored; a `report.locked` event records the path (not the password). No browser or no pypdf → a Markdown report and a note | `droidreaver/assessment/pdf.py` (`encrypt_pdf`, `generate_password`), `assess_cli.py` (`_engage_locked_report`) |
+| New optional dependency: `droidreaver[report]` = pypdf + cryptography (maintainer decision 2026-12-17). Pure Python, no system libraries; the core stays dependency-free | `pyproject.toml` |
+
+Tests: `tests/test_pdf_lock.py` (4: a random password, encrypt locks the PDF and the password opens it, non-PDF refused); `tests/test_assess_cli.py` (engage writes a locked PDF with a fake browser, and falls back to Markdown with no browser; the Results summary shows); `tests/test_live.py` (`results_summary` is counts-only). Full suite on Linux: 1477 passed, 27 skipped.
+
+### Known limitations
+
+- Not run on Windows, and `engage` has not had a live provider run; only the mock provider end to end, and the agent view has been checked by rendering to strings and a local smoke render, not watched live in a terminal.
+- The locked PDF uses AES-256 when `cryptography` is installed (it is in the `report` extra) and pypdf's built-in cipher otherwise; the password is random and shown once, so a lost password means re-running `session report`.
+- The ROOT end summary is deterministic from records, not written by the model; it is a verdict, not prose.
+- "Thinks" (model reasoning) is still not shown; it depends on the provider work.

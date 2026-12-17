@@ -246,18 +246,52 @@ def test_agent_setup_fills_in_known_prices(cfg_path) -> None:
 
 
 def test_engage_with_an_apk_path_runs_and_reports(env, tmp_path: Path, monkeypatch) -> None:
+    from droidreaver.assessment import pdf
+
     store, apk, script = env
     _finish_script(script)
+    monkeypatch.setattr(pdf, "find_browser", lambda explicit=None: None)  # force the Markdown fallback
     monkeypatch.chdir(tmp_path)
     r = _cli("engage", "-target", str(apk), "-basic", "-max-tokens", "500000",
              "-authorized-by", "lab", "-workers", "0", "-y")
     assert r.exit_code == 0, r.output
     [sid] = store.list_ids()
+    assert "Results" in r.output  # ROOT's end summary
     report = tmp_path / f"{PKG}-{sid}-report.md"
     assert report.is_file()
     with store.open(sid) as st:
         assert st.session().scope.package_name == PKG
         assert st.session().depth.value == "basic"
+
+
+def test_engage_writes_a_password_locked_pdf_when_a_browser_is_present(env, tmp_path: Path, monkeypatch) -> None:
+    import io
+
+    from droidreaver.assessment import pdf
+
+    store, apk, script = env
+    _finish_script(script)
+
+    # A fake browser + printer so the test never needs a real Chrome.
+    def fake_print(html, browser, timeout_s=0):
+        from pypdf import PdfWriter
+        w = PdfWriter(); w.add_blank_page(width=200, height=200)
+        buf = io.BytesIO(); w.write(buf)
+        return pdf.PdfResult(buf.getvalue(), sandboxed=True)
+
+    monkeypatch.setattr(pdf, "find_browser", lambda explicit=None: Path("chrome"))
+    monkeypatch.setattr(pdf, "html_to_pdf", fake_print)
+    monkeypatch.chdir(tmp_path)
+    r = _cli("engage", "-target", str(apk), "-basic", "-max-tokens", "500000",
+             "-authorized-by", "lab", "-workers", "0", "-y")
+    assert r.exit_code == 0, r.output
+    [sid] = store.list_ids()
+    out = tmp_path / f"{PKG}-{sid}-report.pdf"
+    assert out.is_file() and "Password" in r.output
+    from pypdf import PdfReader
+    assert PdfReader(str(out)).is_encrypted
+    with store.open(sid) as st:
+        assert [e for e in st.events(action="report.locked")]
 
 
 def test_engage_stores_an_operator_instruction_for_the_root(env, tmp_path: Path, monkeypatch) -> None:
