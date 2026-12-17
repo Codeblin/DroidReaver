@@ -37,9 +37,13 @@ def test_app_mounts_and_shows_agents_and_prompt() -> None:
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
             assert len(app.query("AgentRow")) == 3  # ROOT + two workers
-            assert app.query_one("#prompt-label") is not None  # the "Message to <agent>" label
+            assert app.query_one("#metrics") is not None and app.query_one("#target") is not None
+            assert app.query_one("#send") is not None  # the Send button
             inp = app.query_one("#message")  # the always-visible input box
             assert inp is not None and not inp.disabled
+            # Panels must actually fill space (regression: they collapsed to 0 height).
+            assert app.query_one("#roster").size.height > 3
+            assert app.query_one("#conversation").size.height > 3
             app.exit()
 
     _run(scenario())
@@ -76,6 +80,24 @@ def test_typing_sends_to_the_selected_agent() -> None:
             await pilot.pause()
             timeline = world.snapshot()["agents"][1]["timeline"]
             assert any("operator: ignore intents" in e["text"] for e in timeline)
+            app.exit()
+
+    _run(scenario())
+
+
+def test_send_button_sends_to_the_selected_agent() -> None:
+    async def scenario() -> None:
+        world = _world()
+        app = tui.EngageApp(world, close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("down")  # select A-01
+            await pilot.pause()
+            app.query_one("#message").value = "check exported receivers"
+            await pilot.click("#send")
+            await pilot.pause()
+            timeline = world.snapshot()["agents"][1]["timeline"]
+            assert any("operator: check exported receivers" in e["text"] for e in timeline)
             app.exit()
 
     _run(scenario())

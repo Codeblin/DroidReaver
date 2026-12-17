@@ -2,13 +2,15 @@
 
 A full-screen Textual app replaces the earlier `rich.Live` dashboard. Textual's
 compositor does partial, double-buffered updates, so the view does not flicker;
-it gives a real, always-visible input box (type to the selected agent at any
-time, no modal key), and real mouse support (click an agent to select it).
+it gives a real, always-visible input box with a Send button (type to the
+selected agent at any time) and real mouse support (click an agent to select it).
 
-Layout: a status header, a left sidebar of named agents (ROOT then A-01, A-02,
-click or Up/Down to select, coloured by status), a main pane with the selected
-agent's live conversation, a findings/approvals panel, a pinned input box, and a
-footer of keybindings.
+Layout (modelled on the dashboard sst asked for): a header bar (product, status,
+model), a left column of panels — Agents (selectable list with status pills),
+Metrics (budget / steps / coverage bars) and Target — and a right column with
+the selected agent's conversation (as chat bubbles) and the input bar. A footer
+lists the keybindings. Every panel has an explicit height and background, so
+nothing collapses or shows through a transparent terminal.
 
 The view is a pure consumer of a *source* (``RealSource`` over a session store,
 or the demo ``DemoWorld``); the assessment runtime is untouched. ``textual`` is
@@ -26,7 +28,7 @@ try:  # textual is an optional extra (droidreaver[ui])
     from textual.binding import Binding
     from textual.containers import Horizontal, Vertical, VerticalScroll
     from textual.message import Message
-    from textual.widgets import Footer, Input, Static
+    from textual.widgets import Button, Input, Static
 
     HAVE_TEXTUAL = True
 except Exception:  # noqa: BLE001 - any import problem means the extra is not usable
@@ -108,109 +110,179 @@ class RealSource:
             pass
 
 
-# -- rich renderables for each widget --------------------------------------------------
+# -- rich renderables for each panel ---------------------------------------------------
+# Glyphs are limited to a tiny, widely-supported set (the status dot and block bars)
+# so they render on the terminal fonts the earlier version showed as boxes.
 
+_DOT = "\u25cf"  # ●  (U+25CF, present in almost every monospace font)
+_BAR_FULL = "\u2588"  # █
+_BAR_EMPTY = "\u2591"  # ░
 
-def _conversation_renderable(agent: dict[str, Any]):
-    from rich.table import Table
-    from rich.text import Text
-
-    body = Table(show_header=False, show_edge=False, box=None, pad_edge=False, expand=True)
-    body.add_column("tag", no_wrap=True, width=6)
-    body.add_column("text", overflow="fold", ratio=1)
-    # ASCII tags only: terminal fonts vary and glyphs render as boxes on some.
-    tags = {"tool": ("run", "cyan"), "tell": ("say", "white"), "mark": ("note", "green"),
-            "ask": ("ask", "magenta"), "think": ("...", "yellow")}
-    timeline = agent.get("timeline", []) if agent else []
-    for entry in timeline:
-        tag, colour = tags.get(entry["kind"], ("", ""))
-        body.add_row(Text(tag, style=colour), Text(entry["text"]))
-    if not timeline:
-        body.add_row("", Text("no activity yet - the agent's messages, tools, findings and asks appear here",
-                              style="dim"))
-    return body
-
-
-def _header_renderable(snap: dict[str, Any]):
-    """ASCII-only status header (no emoji/box glyphs that some terminal fonts cannot draw)."""
-    from rich.console import Group
-    from rich.text import Text
-
-    from droidreaver.assessment.live import _budget_text, _clock
-
-    s, run = snap["session"], (snap.get("run") or {})
-    line1 = Text()
-    line1.append(" DroidReaver ", style="bold white on dark_cyan")
-    line1.append("  " + s["package"], style="bold")
-    line1.append(f"   {s['depth'].capitalize()}")
-    if run.get("model"):
-        line1.append(f"   {run.get('provider')}/{run['model']}", style="dim")
-    line1.append(f"   time {_clock(snap['elapsed_s'])}")
-    line1.append(f"   {_budget_text(snap['budget'])}")
-    line1.append(f"   status: {s['status']}", style="green" if snap["active"] else "yellow")
-    f, c = snap["findings"], snap["coverage"]
-    line2 = Text(style="dim")
-    line2.append(f" findings {f['total']}   observations {snap['observations']}"
-                 f"   coverage {c['recorded']}/{c['expected']}")
-    if run.get("max_steps"):
-        line2.append(f"   steps {run.get('root_calls', 0)}/{run['max_steps']}")
-    return Group(line1, line2)
-
-
-def _findings_renderable(snap: dict[str, Any]):
-    from rich.console import Group
-    from rich.text import Text
-
-    f = snap["findings"]
-    parts: list[Any] = []
-    if f["total"]:
-        for state, n in (f.get("by_state") or {}).items():
-            parts.append(Text(f"{n}  {state}"))
-        if f.get("unreviewed"):
-            parts.append(Text(f"{f['unreviewed']} unreviewed", style="yellow"))
-    else:
-        parts.append(Text("no findings yet", style="dim"))
-    pend = snap.get("pending_approvals") or []
-    if pend:
-        parts.append(Text(""))
-        parts.append(Text(f"{len(pend)} approval(s) waiting - [ctrl+a] approve  [ctrl+d] deny", style="bold yellow"))
-        for a in pend[:4]:
-            parts.append(Text(f"  {a['id']}  {a['tool']}  {a.get('device') or '-'}", style="yellow"))
-    return Group(*parts)
-
-
-# ASCII status marker + colour for an agent (no glyphs; works in every terminal font).
-_TUI_STATUS = {
-    "running": ("*", "green"), "queued": (".", "dim"),
-    "completed": ("+", "green"), "done": ("+", "green"),
-    "failed": ("x", "red"), "cancelled": ("x", "red"),
-    "budget-exhausted": ("x", "red"), "incomplete": ("x", "red"),
+# status -> (pill word, colour)
+_PILL = {
+    "running": ("Running", "green"),
+    "queued": ("Idle", "grey58"),
+    "completed": ("Done", "green"),
+    "done": ("Done", "green"),
+    "failed": ("Failed", "red"),
+    "cancelled": ("Stopped", "red"),
+    "budget-exhausted": ("Budget", "red"),
+    "incomplete": ("Stopped", "yellow"),
 }
 
 
-def _tui_status(ag: dict[str, Any]) -> tuple[str, str, str]:
-    """(marker, colour, word) for an agent; 'awaiting approval' wins over the raw status."""
+def _status_pill(ag: dict[str, Any]) -> tuple[str, str]:
     if ag.get("awaiting"):
-        return "!", "yellow", "waiting"
-    st = ag.get("status", "") or ""
-    marker, colour = _TUI_STATUS.get(st, ("-", ""))
-    return marker, colour, st
+        return "Waiting", "yellow"
+    return _PILL.get(ag.get("status", "") or "", ("Idle", "grey58"))
 
 
-def _agent_line(ag: dict[str, Any]):
+def _header_renderable(snap: dict[str, Any]):
+    from rich.table import Table
     from rich.text import Text
 
-    marker, colour, word = _tui_status(ag)
+    s, run = snap["session"], (snap.get("run") or {})
+    left = Text()
+    left.append("  Android Pentest Agent ", style="bold green")
+    left.append(f" v0.1.0   {s['package']} ", style="grey58")
+    right = Text()
+    active = snap["active"]
+    right.append(f"{_DOT} ", style="green" if active else "yellow")
+    right.append(s["status"].capitalize(), style="green" if active else "yellow")
+    model = run.get("model")
+    if model:
+        right.append(f"    Model: {model} ", style="grey70")
+    grid = Table.grid(expand=True)
+    grid.add_column(ratio=1)
+    grid.add_column(justify="right")
+    grid.add_row(left, right)
+    return grid
+
+
+def _agent_row_renderable(ag: dict[str, Any], *, selected: bool = False):
+    from rich.console import Group
+    from rich.table import Table
+    from rich.text import Text
+
+    word, colour = _status_pill(ag)
+    top = Table.grid(expand=True)
+    top.add_column(ratio=1)
+    top.add_column(justify="right")
+    name = Text(ag.get("label", "?"), style="bold")
+    pill = Text()
+    pill.append(f"{_DOT} ", style=colour)
+    pill.append(word, style=colour)
+    top.add_row(name, pill)
+    role = Text(ag.get("role") or "", style="grey74" if selected else "grey54", overflow="ellipsis")
+    steps = ag.get("steps", 0)
+    mx = ag.get("max_steps")
+    if mx:
+        role.append(f"   {steps}/{mx}", style="grey42")
+    return Group(top, role)
+
+
+def _bar(frac: float, *, width: int = 18, colour: str = "green"):
+    from rich.text import Text
+
+    frac = max(0.0, min(1.0, frac))
+    filled = int(round(frac * width))
     t = Text()
-    t.append(f"{marker} ", style=colour or "white")
-    t.append(ag.get("label", "?"), style="bold")
-    role = ag.get("role") or ""
-    if role:
-        t.append(f"  {role}", style="dim")
-    steps = f"{ag.get('steps', 0)}" + (f"/{ag['max_steps']}" if ag.get("max_steps") else "")
-    t.append(f"   {steps}", style="dim")
-    if word:
-        t.append(f"  [{word}]", style=colour or "dim")
+    t.append(_BAR_FULL * filled, style=colour)
+    t.append(_BAR_EMPTY * (width - filled), style="grey35")
+    return t
+
+
+def _num(x: Any) -> Optional[float]:
+    try:
+        return None if x is None else float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def _metrics_renderable(snap: dict[str, Any]):
+    from rich.table import Table
+    from rich.text import Text
+
+    b, c, run = snap["budget"], snap["coverage"], (snap.get("run") or {})
+    t = Table.grid(expand=True)
+    t.add_column(width=9, no_wrap=True)
+    t.add_column(ratio=1)
+    t.add_column(justify="right", width=9, no_wrap=True)
+
+    spent, limit = _num(b.get("spent_usd")) or 0.0, _num(b.get("limit_usd"))
+    if limit:
+        t.add_row(Text("Budget", style="grey74"), _bar(spent / limit if limit else 0, colour="cyan"),
+                  Text(f"${spent:.2f}", style="grey74"))
+    steps, mx = run.get("root_calls", 0), run.get("max_steps") or 0
+    if mx:
+        t.add_row(Text("Steps", style="grey74"), _bar(steps / mx if mx else 0, colour="magenta"),
+                  Text(f"{steps}/{mx}", style="grey74"))
+    rec, exp = c.get("recorded", 0), c.get("expected") or 0
+    if exp:
+        t.add_row(Text("Coverage", style="grey74"), _bar(rec / exp if exp else 0, colour="green"),
+                  Text(f"{rec}/{exp}", style="grey74"))
+    f = snap["findings"]
+    t.add_row(Text("Findings", style="grey74"), Text(f"{f['total']} total", style="grey74"),
+              Text(f"{f.get('unreviewed', 0)} new", style="yellow" if f.get("unreviewed") else "grey42"))
+    return t
+
+
+def _target_renderable(snap: dict[str, Any]):
+    from rich.console import Group
+    from rich.text import Text
+
+    s = snap["session"]
+    active = snap["active"]
+    name = Text(s["package"], style="bold")
+    sub = Text(f"{s['depth'].capitalize()} assessment", style="grey58")
+    status = Text()
+    status.append(f"{_DOT} ", style="green" if active else "yellow")
+    status.append("Running" if active else s["status"].capitalize(), style="green" if active else "yellow")
+    pend = snap.get("pending_approvals") or []
+    if pend:
+        status.append(f"    {len(pend)} approval(s) waiting", style="bold yellow")
+    return Group(name, sub, status)
+
+
+def _conversation_renderable(agent: dict[str, Any]):
+    from rich.console import Group
+    from rich.panel import Panel
+    from rich.text import Text
+
+    timeline = agent.get("timeline", []) if agent else []
+    if not timeline:
+        return Text("No activity yet - the agent's messages, tools, findings and asks appear here.",
+                    style="grey50")
+    label = agent.get("label", "agent")
+    tagmap = {"tool": ("run", "cyan"), "tell": ("say", "white"), "mark": ("found", "green"),
+              "ask": ("asks", "magenta"), "think": ("thinks", "yellow")}
+    bubbles: list[Any] = []
+    for e in timeline:
+        text, kind = e["text"], e["kind"]
+        if kind == "tell" and text.startswith("operator:"):
+            body = Text(text[len("operator:"):].strip())
+            bubbles.append(Panel(body, title="You", title_align="left", border_style="blue",
+                                 padding=(0, 1)))
+            continue
+        tag, colour = tagmap.get(kind, ("", "grey70"))
+        body = Text()
+        if tag:
+            body.append(f"[{tag}] ", style=colour)
+        body.append(text)
+        bubbles.append(Panel(body, title=f"{label}", title_align="left", border_style="grey37",
+                             padding=(0, 1)))
+    return Group(*bubbles)
+
+
+def _footer_renderable():
+    from rich.text import Text
+
+    t = Text()
+    for key, label in (("ctrl+a", "Approve"), ("ctrl+d", "Deny"), ("ctrl+p", "Pause"),
+                       ("ctrl+s", "Stop"), ("ctrl+q", "Quit")):
+        t.append(f" {key} ", style="black on grey70")
+        t.append(f" {label}   ", style="grey74")
+    t.append("  click an agent or Up/Down to select", style="grey42")
     return t
 
 
@@ -219,7 +291,7 @@ def _agent_line(ag: dict[str, Any]):
 if HAVE_TEXTUAL:
 
     class AgentRow(Static):
-        """One clickable agent in the sidebar."""
+        """One clickable agent in the sidebar (name + role + status pill, two lines)."""
 
         class Clicked(Message):
             def __init__(self, index: int) -> None:
@@ -234,30 +306,38 @@ if HAVE_TEXTUAL:
             self.post_message(self.Clicked(self._index))
 
     class EngageApp(App):
-        """The full-screen engage view."""
+        """The full-screen engage view (modelled on the requested dashboard)."""
 
         CSS = """
-        Screen { layout: vertical; }
-        #header { height: 4; background: $panel; border: round $primary; padding: 0 1; }
+        Screen { background: $background; }
+
+        #appheader { height: 3; background: $boost; color: $text; padding: 1 1; }
+
         #body { height: 1fr; }
-        #sidebar { width: 36; border: round $primary; }
-        #sidebar-title { height: 1; background: $primary; color: $text; text-style: bold; padding: 0 1; }
-        #roster { height: 1fr; }
-        AgentRow { height: 1; padding: 0 1; }
+        #left { width: 42; height: 100%; }
+        #right { width: 1fr; height: 100%; }
+
+        .panel { border: round $primary 50%; background: $panel; }
+
+        #roster { height: 1fr; padding: 0 1; }
+        AgentRow { height: 3; padding: 0 1; color: $text; }
         AgentRow.selected { background: $accent; color: $text; text-style: bold; }
-        #right { width: 1fr; }
-        #conv-title { height: 1; background: $primary-darken-1; color: $text; text-style: bold; padding: 0 1; }
-        #conversation { height: 1fr; border: round $primary; padding: 0 1; }
-        #findings { height: auto; max-height: 9; border: round $secondary; padding: 0 1; }
-        #findings-title { height: 1; color: $secondary; text-style: bold; }
-        #prompt { dock: bottom; }
-        #prompt-label { height: 1; color: $accent; text-style: bold; padding: 0 1; }
-        Input { border: round $accent; }
+
+        #metrics { height: 8; padding: 1 1; }
+        #target { height: 7; padding: 1 1; }
+
+        #conversation { height: 1fr; padding: 0 1; }
+
+        #inputbar { height: 5; padding: 1 1; }
+        #message { width: 1fr; height: 3; }
+        #send { width: 12; height: 3; margin-left: 1; }
+
+        #footer { height: 1; background: $boost; color: $text; padding: 0 1; }
         """
 
         BINDINGS = [
-            # up/down are hidden from the footer (their keys render as arrow glyphs some
-            # fonts can't draw); the sidebar title says "click or Up/Down" instead.
+            # up/down have arrow-key glyphs some fonts can't draw, so they are hidden
+            # from the footer; the panels say "click or Up/Down" instead.
             Binding("up", "select_prev", "Prev agent", priority=True, show=False),
             Binding("down", "select_next", "Next agent", priority=True, show=False),
             Binding("ctrl+p", "pause", "Pause", priority=True),
@@ -285,23 +365,27 @@ if HAVE_TEXTUAL:
             self._thread: Optional[threading.Thread] = None
 
         def compose(self) -> ComposeResult:
-            yield Static(id="header")
+            yield Static(id="appheader")
             with Horizontal(id="body"):
-                with Vertical(id="sidebar"):
-                    yield Static("Agents  (click or Up/Down)", id="sidebar-title")
-                    yield VerticalScroll(id="roster")
+                with Vertical(id="left"):
+                    yield VerticalScroll(id="roster", classes="panel")
+                    yield Static(id="metrics", classes="panel")
+                    yield Static(id="target", classes="panel")
                 with Vertical(id="right"):
-                    yield Static("Conversation", id="conv-title")
-                    yield VerticalScroll(Static(id="conv-body"), id="conversation")
-                    yield Static("Findings", id="findings-title")
-                    yield Static(id="findings")
-            with Vertical(id="prompt"):
-                yield Static("Message the selected agent (type and press Enter):", id="prompt-label")
-                yield Input(placeholder="Type a message to the selected agent, then press Enter", id="message")
-            yield Footer()
+                    yield VerticalScroll(Static(id="conv-body"), id="conversation", classes="panel")
+                    with Horizontal(id="inputbar", classes="panel"):
+                        yield Input(placeholder="Ask the agent to continue...", id="message")
+                        yield Button("Send", id="send", variant="primary")
+            yield Static(id="footer")
 
         def on_mount(self) -> None:
             self.title = "DroidReaver - engage"
+            self.query_one("#roster").border_title = "Agents"
+            self.query_one("#metrics").border_title = "Metrics"
+            self.query_one("#target").border_title = "Target"
+            self.query_one("#conversation").border_title = "Conversation"
+            self.query_one("#inputbar").border_title = "Message the selected agent"
+            self.query_one("#footer", Static).update(_footer_renderable())
             if self._worker is not None:
                 self._worker_running = True
                 self._thread = threading.Thread(target=self._run_worker, name="engage-run", daemon=True)
@@ -314,14 +398,13 @@ if HAVE_TEXTUAL:
                 pass
 
         def on_unmount(self) -> None:
-            # Tell a cooperative background job (the demo script) to stop.
             if self._stop_event is not None:
                 try:
                     self._stop_event.set()
                 except Exception:  # noqa: BLE001
                     pass
 
-        # -- the background run (real agent, or demo script) ----------------------
+        # -- background run (real agent, or demo script) --------------------------
 
         def _run_worker(self) -> None:
             try:
@@ -349,54 +432,50 @@ if HAVE_TEXTUAL:
             self._agents = snap.get("agents") or []
             if self.selected >= len(self._agents):
                 self.selected = max(len(self._agents) - 1, 0)
-            self._render_header(snap)
-            self._render_roster()
-            self._render_conversation()
-            self._render_findings(snap)
-            self._render_prompt_label()
-
-        def _render_header(self, snap: dict[str, Any]) -> None:
-            self.query_one("#header", Static).update(_header_renderable(snap))
+            try:
+                self.query_one("#appheader", Static).update(_header_renderable(snap))
+                self._render_roster()
+                self.query_one("#metrics", Static).update(_metrics_renderable(snap))
+                self.query_one("#target", Static).update(_target_renderable(snap))
+                self._render_conversation()
+                self._update_input_title()
+            except Exception:  # noqa: BLE001 - mid-mount; the next tick fills it
+                pass
 
         def _render_roster(self) -> None:
-            # Reconcile rows in place. Never remove-then-remount the same ids in one
-            # pass: Textual's removal is deferred, so a remount would collide with the
-            # not-yet-removed row (DuplicateIds). The roster only grows in practice
-            # (ROOT, then workers), so mount the new rows and update the rest.
+            # Reconcile rows in place (never remove-then-remount the same ids: Textual's
+            # removal is deferred, which would collide -> DuplicateIds). The roster only
+            # grows in practice (ROOT, then workers).
             roster = self.query_one("#roster", VerticalScroll)
             existing = list(roster.query(AgentRow))
             for i in range(len(existing), len(self._agents)):
                 ag = self._agents[i]
-                roster.mount(AgentRow(i, _agent_line(ag), selected=i == self.selected))
-            for row in existing[len(self._agents):]:  # agents shrank (rare): drop extras
+                roster.mount(AgentRow(i, _agent_row_renderable(ag, selected=i == self.selected),
+                                      selected=i == self.selected))
+            for row in existing[len(self._agents):]:  # agents shrank (rare)
                 row.remove()
             for i, ag in enumerate(self._agents):
                 try:
                     row = self.query_one(f"#agent-{i}", AgentRow)
-                except Exception:  # noqa: BLE001 - a row mounted this tick isn't queryable yet
+                except Exception:  # noqa: BLE001 - mounted this tick, not queryable yet
                     continue
-                row.update(_agent_line(ag))
+                row.update(_agent_row_renderable(ag, selected=i == self.selected))
                 row.set_class(i == self.selected, "selected")
 
         def _render_conversation(self) -> None:
             agent = self._agents[self.selected] if self._agents else {}
-            label = agent.get("label", "")
-            role = agent.get("role", "")
-            status = agent.get("status", "")
-            title = f"Conversation - {label}" + (f"  ({role})" if role else "") + (f"   [{status}]" if status else "")
-            self.query_one("#conv-title", Static).update(title)
             self.query_one("#conv-body", Static).update(_conversation_renderable(agent))
             try:
                 self.query_one("#conversation", VerticalScroll).scroll_end(animate=False)
             except Exception:  # noqa: BLE001
                 pass
 
-        def _render_findings(self, snap: dict[str, Any]) -> None:
-            self.query_one("#findings", Static).update(_findings_renderable(snap))
-
-        def _render_prompt_label(self) -> None:
+        def _update_input_title(self) -> None:
             label = self._agents[self.selected]["label"] if self._agents else "the selected agent"
-            self.query_one("#prompt-label", Static).update(f"> Message to {label} (type and press Enter):")
+            try:
+                self.query_one("#inputbar").border_title = f"Message to {label}  (type and press Enter)"
+            except Exception:  # noqa: BLE001
+                pass
 
         # -- interactions ---------------------------------------------------------
 
@@ -405,27 +484,26 @@ if HAVE_TEXTUAL:
                 self.selected = message.index
                 self._render_roster()
                 self._render_conversation()
-                self._render_prompt_label()
+                self._update_input_title()
 
         def action_select_prev(self) -> None:
             if self._agents:
                 self.selected = max(self.selected - 1, 0)
                 self._render_roster()
                 self._render_conversation()
-                self._render_prompt_label()
+                self._update_input_title()
 
         def action_select_next(self) -> None:
             if self._agents:
                 self.selected = min(self.selected + 1, len(self._agents) - 1)
                 self._render_roster()
                 self._render_conversation()
-                self._render_prompt_label()
+                self._update_input_title()
 
-        def on_input_submitted(self, event: "Input.Submitted") -> None:
-            if event.input.id != "message":
-                return
-            text = event.value.strip()
-            event.input.value = ""
+        def _send(self) -> None:
+            inp = self.query_one("#message", Input)
+            text = inp.value.strip()
+            inp.value = ""
             if not text or not self._agents:
                 return
             target = self._agents[self.selected]["id"]
@@ -434,6 +512,14 @@ if HAVE_TEXTUAL:
             except Exception as e:  # noqa: BLE001
                 msg = f"could not send: {e}"
             self.notify(msg, timeout=4)
+
+        def on_input_submitted(self, event: "Input.Submitted") -> None:
+            if event.input.id == "message":
+                self._send()
+
+        def on_button_pressed(self, event: "Button.Pressed") -> None:
+            if event.button.id == "send":
+                self._send()
 
         def _top_approval(self) -> Optional[str]:
             try:
@@ -475,7 +561,6 @@ if HAVE_TEXTUAL:
                 self.notify(f"could not stop: {e}", severity="error", timeout=4)
 
         def action_quit_view(self) -> None:
-            # A live run: ask the agent to stop and let the worker finish, then exit.
             if self._worker_running and self._cancel is not None:
                 try:
                     self._cancel.cancel("operator quit (live view)")
