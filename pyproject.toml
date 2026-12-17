@@ -35,6 +35,13 @@ dev = [
     "pytest>=7.0",
     "pytest-mock>=3.10",
     "pytest-cov>=4.1",
+    "pypdf>=4.0",
+    "cryptography>=3.1",
+]
+# Password-locked PDF reports (`engage`, `session report --lock`). Pure Python, no system libraries.
+report = [
+    "pypdf>=4.0",
+    "cryptography>=3.1",
 ]
 
 [project.scripts]

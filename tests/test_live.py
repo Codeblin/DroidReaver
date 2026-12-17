@@ -214,3 +214,15 @@ def test_agent_tree_colours_root_workers_and_awaiting(state) -> None:
     assert _agent_style(a3)[1] == "red"
     out = _text(_agents_pane(LiveController(), agents), width=110)
     assert "ROOT" in out and "A-2" in out and "approve" in out
+
+
+def test_results_summary_is_counts_only(state) -> None:
+    from droidreaver.assessment.live import results_summary, render_summary
+
+    snap = snapshot(state)
+    lines = results_summary(snap)
+    assert any(l.startswith("Status:") for l in lines)
+    assert any("Findings:" in l for l in lines)
+    assert any("Coverage:" in l for l in lines)
+    out = _text(render_summary(snap))
+    assert "Results" in out

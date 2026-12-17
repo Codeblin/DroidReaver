@@ -138,3 +138,45 @@ def html_to_pdf(html: str, browser: Path, *, timeout_s: float = PDF_TIMEOUT_S) -
             raise PdfError(f"{browser.name} produced no PDF (exit {result.returncode})"
                            + (": " + " | ".join(detail) if detail else ""))
         return PdfResult(data, sandboxed=sandbox)
+
+
+def generate_password(nbytes: int = 12) -> str:
+    """A random, URL-safe password for locking a report PDF."""
+    import secrets
+
+    return secrets.token_urlsafe(nbytes)
+
+
+def encrypt_pdf(data: bytes, password: str) -> bytes:
+    """Return ``data`` (a PDF) encrypted so it can only be opened with ``password``.
+
+    Uses pypdf (the optional ``droidreaver[report]`` extra). Raises PdfError when
+    pypdf is not installed or the input is not a readable PDF. AES-256 where the
+    pypdf build supports it, falling back to its default algorithm otherwise.
+    """
+    import io
+
+    try:
+        from pypdf import PdfReader, PdfWriter
+    except ImportError as e:
+        raise PdfError("password-locked PDFs need pypdf: install it with `pip install droidreaver[report]` "
+                       "(or `pip install pypdf`)") from e
+    if not data.startswith(b"%PDF-"):
+        raise PdfError("cannot lock: the input is not a PDF")
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        writer = PdfWriter()
+        writer.append(reader)
+        try:
+            writer.encrypt(password, algorithm="AES-256")
+        except Exception:  # noqa: BLE001 - AES needs `cryptography`; fall back to pypdf's built-in cipher
+            writer = PdfWriter()
+            writer.append(reader)
+            writer.encrypt(password)
+        out = io.BytesIO()
+        writer.write(out)
+    except PdfError:
+        raise
+    except Exception as e:  # noqa: BLE001 - a broken PDF or pypdf error becomes a clear PdfError
+        raise PdfError(f"could not lock the PDF: {type(e).__name__}: {e}") from e
+    return out.getvalue()

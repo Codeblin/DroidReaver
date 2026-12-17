@@ -457,3 +457,39 @@ class LiveObserver:
                 self._wait(state)  # a stop request still gets one final frame
         finally:
             state.close()
+
+
+def results_summary(snap: dict[str, Any]) -> list[str]:
+    """ROOT's short, results-only summary lines (no detail): what the run found.
+
+    Built from the snapshot counts, so it never invents anything and costs no model
+    tokens. Detail lives in the report; this is the one-glance verdict.
+    """
+    f, c, b = snap["findings"], snap["coverage"], snap["budget"]
+    run = snap["run"] or {}
+    lines = []
+    status = (run.get("reason") or snap["session"]["status"])
+    lines.append(f"Status: {status}  ·  elapsed {_clock(snap['elapsed_s'])}  ·  {_budget_text(b)}")
+    if f["total"]:
+        by = ", ".join(f"{v} {k}" for k, v in f["by_state"].items())
+        sev = ""
+        if f["by_severity"]:
+            sev = "  severity " + ", ".join(f"{k} {v}" for k, v in f["by_severity"].items())
+        elif f["by_suggested_severity"]:
+            sev = "  suggested " + ", ".join(f"{k} {v}" for k, v in f["by_suggested_severity"].items()) + " (unverified)"
+        lines.append(f"Findings: {f['total']} ({by}){sev}")
+        if f["unreviewed"]:
+            lines.append(f"{f['unreviewed']} finding(s) await your review before a client report.")
+    else:
+        lines.append("Findings: none recorded.")
+    lines.append(f"Observations: {snap['observations']}  ·  Coverage: {c['recorded']}/{c['expected']} areas"
+                 + (" (" + ", ".join(f"{v} {k}" for k, v in c["by_status"].items()) + ")" if c["by_status"] else ""))
+    if c["unrecorded"]:
+        lines.append("Not covered: " + ", ".join(c["unrecorded"]))
+    return lines
+
+
+def render_summary(snap: dict[str, Any]):
+    """A compact 'Results' panel from :func:`results_summary`, for the end of a run."""
+    body = Text("\n".join(results_summary(snap)))
+    return Panel(body, title="Results — " + snap["session"]["package"], border_style="green")
