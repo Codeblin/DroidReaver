@@ -6,8 +6,8 @@ it gives a real, always-visible input box with a Send button (type to the
 selected agent at any time) and real mouse support (click an agent to select it).
 
 Layout (modelled on the dashboard sst asked for): a header bar (product, status,
-model), a left column of panels — Agents (selectable list with status pills),
-Metrics (budget / steps / coverage bars) and Target — and a right column with
+model), a left column of panels - Agents (selectable list with status pills),
+Metrics (budget / steps / coverage bars) and Target - and a right column with
 the selected agent's conversation (as chat bubbles) and the input bar. A footer
 lists the keybindings. Every panel has an explicit height and background, so
 nothing collapses or shows through a transparent terminal.
@@ -110,31 +110,50 @@ class RealSource:
             pass
 
 
-# -- rich renderables for each panel ---------------------------------------------------
-# Glyphs are limited to a tiny, widely-supported set (the status dot and block bars)
-# so they render on the terminal fonts the earlier version showed as boxes.
+# -- palette and glyph-free primitives -------------------------------------------------
+# No non-ASCII glyphs anywhere: status "dots" and meter bars are drawn as spaces with a
+# background colour (solid blocks), which never depend on the terminal font. Colours are
+# explicit hex to match the mockup and to override a coloured terminal background.
 
-_DOT = "\u25cf"  # ●  (U+25CF, present in almost every monospace font)
-_BAR_FULL = "\u2588"  # █
-_BAR_EMPTY = "\u2591"  # ░
+BG = "#0b0e14"       # app background (near-black)
+PANEL = "#0e131b"    # panel background
+BORDER = "#2b3443"   # panel border
+SEL = "#2b2a55"      # selected row background (indigo)
+TEXT = "#c9d1d9"
+MUTED = "#8b949e"
+DIM = "#6e7681"
+GREEN = "#3fb950"
+TEAL = "#2dd4bf"
+PURPLE = "#8b7cff"
+YELLOW = "#d29922"
+RED = "#f85149"
+BLUE = "#58a6ff"
+TRACK = "#273040"    # meter track
 
 # status -> (pill word, colour)
 _PILL = {
-    "running": ("Running", "green"),
-    "queued": ("Idle", "grey58"),
-    "completed": ("Done", "green"),
-    "done": ("Done", "green"),
-    "failed": ("Failed", "red"),
-    "cancelled": ("Stopped", "red"),
-    "budget-exhausted": ("Budget", "red"),
-    "incomplete": ("Stopped", "yellow"),
+    "running": ("Running", GREEN),
+    "queued": ("Idle", MUTED),
+    "completed": ("Done", GREEN),
+    "done": ("Done", GREEN),
+    "failed": ("Failed", RED),
+    "cancelled": ("Stopped", RED),
+    "budget-exhausted": ("Budget", RED),
+    "incomplete": ("Stopped", YELLOW),
 }
 
 
 def _status_pill(ag: dict[str, Any]) -> tuple[str, str]:
     if ag.get("awaiting"):
-        return "Waiting", "yellow"
-    return _PILL.get(ag.get("status", "") or "", ("Idle", "grey58"))
+        return "Waiting", YELLOW
+    return _PILL.get(ag.get("status", "") or "", ("Idle", MUTED))
+
+
+def _chip(colour: str):
+    """A small solid colour block (a space on a coloured background) - a font-free 'dot'."""
+    from rich.text import Text
+
+    return Text("  ", style=f"on {colour}")
 
 
 def _header_renderable(snap: dict[str, Any]):
@@ -142,16 +161,16 @@ def _header_renderable(snap: dict[str, Any]):
     from rich.text import Text
 
     s, run = snap["session"], (snap.get("run") or {})
-    left = Text()
-    left.append("  Android Pentest Agent ", style="bold green")
-    left.append(f" v0.1.0   {s['package']} ", style="grey58")
-    right = Text()
     active = snap["active"]
-    right.append(f"{_DOT} ", style="green" if active else "yellow")
-    right.append(s["status"].capitalize(), style="green" if active else "yellow")
+    left = Text()
+    left.append("Android Pentest Agent", style=f"bold {GREEN}")
+    left.append(f"   v0.1.0    {s['package']}", style=MUTED)
+    right = Text.assemble(
+        _chip(GREEN if active else YELLOW), ("  " + (s["status"].capitalize()),
+                                             f"bold {GREEN if active else YELLOW}"))
     model = run.get("model")
     if model:
-        right.append(f"    Model: {model} ", style="grey70")
+        right.append(f"      Model: {model}", style=MUTED)
     grid = Table.grid(expand=True)
     grid.add_column(ratio=1)
     grid.add_column(justify="right")
@@ -168,27 +187,26 @@ def _agent_row_renderable(ag: dict[str, Any], *, selected: bool = False):
     top = Table.grid(expand=True)
     top.add_column(ratio=1)
     top.add_column(justify="right")
-    name = Text(ag.get("label", "?"), style="bold")
-    pill = Text()
-    pill.append(f"{_DOT} ", style=colour)
-    pill.append(word, style=colour)
+    name = Text(ag.get("label", "?"), style="bold white" if selected else "bold")
+    pill = Text.assemble(_chip(colour), (" " + word, colour))
     top.add_row(name, pill)
-    role = Text(ag.get("role") or "", style="grey74" if selected else "grey54", overflow="ellipsis")
+    role = Text(ag.get("role") or "", style=TEXT if selected else MUTED, overflow="ellipsis")
     steps = ag.get("steps", 0)
     mx = ag.get("max_steps")
     if mx:
-        role.append(f"   {steps}/{mx}", style="grey42")
+        role.append(f"   {steps}/{mx}", style=DIM)
     return Group(top, role)
 
 
-def _bar(frac: float, *, width: int = 18, colour: str = "green"):
+def _bar(frac: float, *, width: int = 18, colour: str = GREEN):
+    """A meter drawn as coloured/background blocks (spaces) - no glyphs, font-independent."""
     from rich.text import Text
 
     frac = max(0.0, min(1.0, frac))
     filled = int(round(frac * width))
     t = Text()
-    t.append(_BAR_FULL * filled, style=colour)
-    t.append(_BAR_EMPTY * (width - filled), style="grey35")
+    t.append(" " * filled, style=f"on {colour}")
+    t.append(" " * (width - filled), style=f"on {TRACK}")
     return t
 
 
@@ -211,19 +229,19 @@ def _metrics_renderable(snap: dict[str, Any]):
 
     spent, limit = _num(b.get("spent_usd")) or 0.0, _num(b.get("limit_usd"))
     if limit:
-        t.add_row(Text("Budget", style="grey74"), _bar(spent / limit if limit else 0, colour="cyan"),
-                  Text(f"${spent:.2f}", style="grey74"))
+        t.add_row(Text("Budget", style=MUTED), _bar(spent / limit if limit else 0, colour=TEAL),
+                  Text(f"${spent:.2f}", style=MUTED))
     steps, mx = run.get("root_calls", 0), run.get("max_steps") or 0
     if mx:
-        t.add_row(Text("Steps", style="grey74"), _bar(steps / mx if mx else 0, colour="magenta"),
-                  Text(f"{steps}/{mx}", style="grey74"))
+        t.add_row(Text("Steps", style=MUTED), _bar(steps / mx if mx else 0, colour=PURPLE),
+                  Text(f"{steps}/{mx}", style=MUTED))
     rec, exp = c.get("recorded", 0), c.get("expected") or 0
     if exp:
-        t.add_row(Text("Coverage", style="grey74"), _bar(rec / exp if exp else 0, colour="green"),
-                  Text(f"{rec}/{exp}", style="grey74"))
+        t.add_row(Text("Coverage", style=MUTED), _bar(rec / exp if exp else 0, colour=GREEN),
+                  Text(f"{rec}/{exp}", style=MUTED))
     f = snap["findings"]
-    t.add_row(Text("Findings", style="grey74"), Text(f"{f['total']} total", style="grey74"),
-              Text(f"{f.get('unreviewed', 0)} new", style="yellow" if f.get("unreviewed") else "grey42"))
+    t.add_row(Text("Findings", style=MUTED), Text(f"{f['total']} total", style=MUTED),
+              Text(f"{f.get('unreviewed', 0)} new", style=YELLOW if f.get("unreviewed") else DIM))
     return t
 
 
@@ -234,13 +252,13 @@ def _target_renderable(snap: dict[str, Any]):
     s = snap["session"]
     active = snap["active"]
     name = Text(s["package"], style="bold")
-    sub = Text(f"{s['depth'].capitalize()} assessment", style="grey58")
-    status = Text()
-    status.append(f"{_DOT} ", style="green" if active else "yellow")
-    status.append("Running" if active else s["status"].capitalize(), style="green" if active else "yellow")
+    sub = Text(f"{s['depth'].capitalize()} assessment", style=MUTED)
+    colour = GREEN if active else YELLOW
+    status = Text.assemble(_chip(colour),
+                           ("  " + ("Running" if active else s["status"].capitalize()), colour))
     pend = snap.get("pending_approvals") or []
     if pend:
-        status.append(f"    {len(pend)} approval(s) waiting", style="bold yellow")
+        status.append(f"      {len(pend)} approval(s) waiting", style=f"bold {YELLOW}")
     return Group(name, sub, status)
 
 
@@ -254,22 +272,22 @@ def _conversation_renderable(agent: dict[str, Any]):
         return Text("No activity yet - the agent's messages, tools, findings and asks appear here.",
                     style="grey50")
     label = agent.get("label", "agent")
-    tagmap = {"tool": ("run", "cyan"), "tell": ("say", "white"), "mark": ("found", "green"),
-              "ask": ("asks", "magenta"), "think": ("thinks", "yellow")}
+    tagmap = {"tool": ("run", TEAL), "tell": ("say", TEXT), "mark": ("found", GREEN),
+              "ask": ("asks", PURPLE), "think": ("thinks", YELLOW)}
     bubbles: list[Any] = []
     for e in timeline:
         text, kind = e["text"], e["kind"]
         if kind == "tell" and text.startswith("operator:"):
-            body = Text(text[len("operator:"):].strip())
-            bubbles.append(Panel(body, title="You", title_align="left", border_style="blue",
+            body = Text(text[len("operator:"):].strip(), style=TEXT)
+            bubbles.append(Panel(body, title="You", title_align="left", border_style=BLUE,
                                  padding=(0, 1)))
             continue
-        tag, colour = tagmap.get(kind, ("", "grey70"))
+        tag, colour = tagmap.get(kind, ("", MUTED))
         body = Text()
         if tag:
-            body.append(f"[{tag}] ", style=colour)
-        body.append(text)
-        bubbles.append(Panel(body, title=f"{label}", title_align="left", border_style="grey37",
+            body.append(f"{tag}  ", style=colour)
+        body.append(text, style=TEXT)
+        bubbles.append(Panel(body, title=label, title_align="left", border_style=BORDER,
                              padding=(0, 1)))
     return Group(*bubbles)
 
@@ -280,9 +298,9 @@ def _footer_renderable():
     t = Text()
     for key, label in (("ctrl+a", "Approve"), ("ctrl+d", "Deny"), ("ctrl+p", "Pause"),
                        ("ctrl+s", "Stop"), ("ctrl+q", "Quit")):
-        t.append(f" {key} ", style="black on grey70")
-        t.append(f" {label}   ", style="grey74")
-    t.append("  click an agent or Up/Down to select", style="grey42")
+        t.append(f" {key} ", style=f"#0b0e14 on {MUTED}")
+        t.append(f" {label}   ", style=MUTED)
+    t.append("  click an agent or Up/Down to select", style=DIM)
     return t
 
 
@@ -309,30 +327,35 @@ if HAVE_TEXTUAL:
         """The full-screen engage view (modelled on the requested dashboard)."""
 
         CSS = """
-        Screen { background: $background; }
+        Screen { background: #0b0e14; color: #c9d1d9; }
 
-        #appheader { height: 3; background: $boost; color: $text; padding: 1 1; }
+        #appheader { height: 3; background: #0e131b; color: #c9d1d9; padding: 1 2;
+                     border-bottom: solid #2b3443; }
 
-        #body { height: 1fr; }
-        #left { width: 42; height: 100%; }
-        #right { width: 1fr; height: 100%; }
+        #body { height: 1fr; background: #0b0e14; }
+        #left { width: 42; height: 100%; background: #0b0e14; }
+        #right { width: 1fr; height: 100%; background: #0b0e14; }
 
-        .panel { border: round $primary 50%; background: $panel; }
+        .panel { border: round #2b3443; background: #0e131b; border-title-color: #8b949e; }
 
-        #roster { height: 1fr; padding: 0 1; }
-        AgentRow { height: 3; padding: 0 1; color: $text; }
-        AgentRow.selected { background: $accent; color: $text; text-style: bold; }
+        #roster { height: 1fr; padding: 0 1; background: #0e131b; }
+        AgentRow { height: 3; padding: 0 1; background: #0e131b; color: #c9d1d9; }
+        AgentRow.selected { background: #2b2a55; color: #ffffff; text-style: bold; }
 
         #metrics { height: 8; padding: 1 1; }
         #target { height: 7; padding: 1 1; }
 
         #conversation { height: 1fr; padding: 0 1; }
 
-        #inputbar { height: 5; padding: 1 1; }
-        #message { width: 1fr; height: 3; }
-        #send { width: 12; height: 3; margin-left: 1; }
+        #inputbar { height: 5; padding: 1 1; background: #0e131b; }
+        #message { width: 1fr; height: 3; background: #0b0e14; color: #ffffff;
+                   border: round #8b7cff; }
+        #message:focus { border: round #8b7cff; }
+        #send { width: 12; height: 3; margin-left: 1; background: #8b7cff; color: #ffffff;
+                text-style: bold; border: none; content-align: center middle; }
+        #send:hover { background: #a594ff; }
 
-        #footer { height: 1; background: $boost; color: $text; padding: 0 1; }
+        #footer { height: 1; background: #0e131b; color: #8b949e; padding: 0 1; }
         """
 
         BINDINGS = [
