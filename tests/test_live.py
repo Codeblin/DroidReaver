@@ -134,7 +134,9 @@ def test_run_in_a_terminal_uses_the_live_view(env, monkeypatch) -> None:
     r = _cli("session", "run", sid_, "--yes")
     assert r.exit_code == 0, r.output
     out = buf.getvalue()
-    assert "DROIDREAVER" in out and "Recent activity" in out and "Run ended: finished" in out
+    # The terminal path takes over an alternate screen (the full-screen dashboard);
+    # the plain path never does. The run still ends with the post-run summary below.
+    assert "\x1b[?1049h" in out and "Run ended: finished" in out
 
 
 @pytest.mark.parametrize("flag", ["--plain"])
@@ -153,7 +155,7 @@ def test_run_plain_keeps_the_spinner_output(env, monkeypatch, flag) -> None:
     r = _cli("session", "run", sid_, "--yes", flag)
     assert r.exit_code == 0, r.output
     out = buf.getvalue()
-    assert "Recent activity" not in out and "Run ended: finished" in out
+    assert "\x1b[?1049h" not in out and "Run ended: finished" in out  # no full-screen takeover in plain mode
 
 
 # -- agent view (agent-centric timeline, 2026-12-16) --------------------------------
@@ -195,6 +197,24 @@ def test_agent_view_renders_a_selectable_roster_and_the_selected_timeline(state)
     assert "[g] agents" in out
 
 
+def test_full_screen_dashboard_shows_header_sidebar_and_conversation(state) -> None:
+    from droidreaver.assessment.live_controls import LiveController, render_dashboard
+    from droidreaver.assessment.models import Event, SessionStatus
+
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    state.add_event(Event(session_id=state.session().id, actor="root", action="agent.started", result="ok",
+                          data={"provider": "zai", "model": "glm-4.6", "limits": {"max_steps": 40}}))
+    state.add_event(Event(session_id=state.session().id, actor="root", action="observation.recorded", result="ok",
+                          data={"title": "A noteworthy thing"}))
+    snap = snapshot(state)
+    out = _text(render_dashboard(snap, LiveController(allow_quit=True), height=40, width=120))
+    assert "DROIDREAVER" in out        # status header
+    assert "Agents" in out and "ROOT" in out   # named-agent sidebar
+    assert "Conversation" in out       # big main pane
+    assert "A noteworthy thing" in out
+    assert "[q] quit" in out           # key legend
+
+
 def test_agent_tree_colours_root_workers_and_awaiting(state) -> None:
     from droidreaver.assessment.live import _agents_and_timelines
     from droidreaver.assessment.live_controls import LiveController, _agent_style, _agents_pane
@@ -213,7 +233,7 @@ def test_agent_tree_colours_root_workers_and_awaiting(state) -> None:
     a3 = next(a for a in agents if a["id"] == "a-3")
     assert _agent_style(a3)[1] == "red"
     out = _text(_agents_pane(LiveController(), agents), width=110)
-    assert "ROOT" in out and "A-2" in out and "approve" in out
+    assert "ROOT" in out and "A-02" in out and "approve" in out
 
 
 def test_results_summary_is_counts_only(state) -> None:

@@ -802,3 +802,24 @@ Tests: `tests/test_pdf_lock.py` (4: a random password, encrypt locks the PDF and
 - The locked PDF uses AES-256 when `cryptography` is installed (it is in the `report` extra) and pypdf's built-in cipher otherwise; the password is random and shown once, so a lost password means re-running `session report`.
 - The ROOT end summary is deterministic from records, not written by the model; it is a verdict, not prose.
 - "Thinks" (model reasoning) is still not shown; it depends on the provider work.
+
+## 31. M7 — full-screen engage dashboard and a no-cost demo (on `feat/engage-ui`, not merged)
+
+After a live GLM run, sst said the agent view was unreadable ("can't see agent names, or select, or see the conversation") and asked for a redesign in the lazydocker/k9s *sense* (not a copy), a standalone full-screen terminal that hides everything else until it returns, and a no-model `--demo` so he can drive the new UI for free. Also: cheap settings for a legit pentest.
+
+| Delivered | Where |
+| --- | --- |
+| Full-screen dashboard `render_dashboard`: status header (target, depth, provider/model, clock, budget, status, findings/observations/coverage/steps), left **named-agent sidebar** (ROOT then `A-01`, `A-02`, … with role + coloured status dot, `↑/↓`/`j/k`/digit to select, `▸` marker) with a findings box, a **large conversation pane** for the selected agent, and a key-legend footer. Built with `rich` `Layout`/`Panel`/`Table` — no new dependency | `droidreaver/assessment/live_controls.py` (`render_dashboard`, `_header`, `_sidebar`, `_conversation`, `_main_pane`) |
+| **Alternate-screen takeover**: `engage`, `session run` and `session watch` use `Live(screen=True)` + `LiveObserver(dashboard=True)`; the view owns the terminal until the run ends, then restores it and prints the results summary and report path | `session_cli.py` (`session_run`, `session_watch`), `live.py` (`LiveObserver.dashboard`) |
+| Worker labels are `A-01`, `A-02`, … (was `A-1`); timeline kept to the pane height | `live.py` (`_agents_and_timelines`, `AGENT_TIMELINE`) |
+| `engage --demo`: a scripted, in-memory world (no model, no device, no store) driving the real `render_dashboard` and real `LiveController`. Workers spawn, tools run, a finding and an approval land; the operator can select, read, direct (`[i]`), approve, pause/stop and quit. A `--plain` demo just advances to completion | `droidreaver/assessment/demo.py` (`DemoWorld`, `run_demo`), `assess_cli.py` (`engage --demo`) |
+| **GNU-style flags on `engage`** (sst, 2026-12-17): every option is now a long `--flag` with a short alias (`-t` target, `-d` device, `-i` instruction, `-I` instructions, `-b` budget-usd, `-w` workers, `-p` parallel, `-o` output, `-y` yes) and bare `--basic`/`--extended`/`--deep`. The old single-dash long forms (`-target`, …) stay as hidden aliases, so nothing documented breaks — Click matches a declared single-dash name exactly before short-flag grouping, so `-t` and `-target` coexist. `assess` and `pentest` already used GNU long flags | `assess_cli.py` (`engage` decorators) |
+
+Tests: `tests/test_demo.py` (7: snapshot shape, dashboard renders named agents + conversation, navigation selects a worker, direct-agent lands, approve resolves, quit/stop, unknown approval raises); `tests/test_live.py` (+1 full-screen dashboard renders header/sidebar/conversation; the terminal-path test now asserts the alternate-screen takeover; worker label `A-02`). Full suite on Linux (Python 3.13): 1485 passed, 27 skipped, 76.9 % coverage.
+
+### Cheap "legit pentest" settings (recommendation)
+Z.ai GLM-4.6 is the cheapest capable preset (`$0.6`/`$2.2` per 1M in/out; the M4 live run cost `$0.04`). For a real but inexpensive run: `droidreaver agent setup --provider zai --model glm-4.6`, then `engage -target <pkg> -device <serial> -basic -budget-usd 0.50 -workers 2`. `-basic` keeps the step and coverage budget small; a `$0.50` cap is far above a typical run and stops runaways. `glm-4.5-air` (`$0.2`/`$1.1`) is cheaper still for smoke tests.
+
+### Known limitations
+- The dashboard has been checked by rendering to strings at fixed sizes and a local smoke render, plus the demo; it has **not** been watched live in a real terminal or on Windows. Narrow-width layout may need tuning after the Windows pass.
+- With `screen=True`, if a run finishes almost instantly (mock provider) the observer thread may not draw a frame before the alternate screen tears down; the post-run summary still prints. A live run is paced by model calls, so this is a mock-only artifact.

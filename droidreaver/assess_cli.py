@@ -188,34 +188,43 @@ def assess(
 
 
 @click.command("engage")
-@click.option("-target", "target", required=True,
+# Flags are GNU-style: a long --flag with a short -x alias. The old single-dash
+# long forms (-target, -device, …) stay as hidden aliases so nothing documented
+# breaks; Click matches a declared single-dash name exactly before short grouping.
+@click.option("--target", "-t", "-target", "target", default=None,
               help="Package already installed on the device, or a path to an APK file")
-@click.option("-device", "device", default=None, help="Authorized device/emulator serial")
-@click.option("-instruction", "instruction", default=None,
+@click.option("--demo", "demo", is_flag=True,
+              help="Drive the live dashboard with scripted fake agents — no model, no device, no cost")
+@click.option("--device", "-d", "-device", "device", default=None, help="Authorized device/emulator serial")
+@click.option("--instruction", "-i", "-instruction", "instruction", default=None,
               help="A free-text instruction for the agent (e.g. \"ignore intents\")")
-@click.option("-instructions", "instructions_file", type=click.Path(exists=True, dir_okay=False, path_type=Path),
+@click.option("--instructions", "-I", "-instructions", "instructions_file",
+              type=click.Path(exists=True, dir_okay=False, path_type=Path),
               default=None, help="A markdown file of instructions / rules of engagement")
-@click.option("-basic", "depth_flag", flag_value="basic", help="Basic depth")
-@click.option("-extended", "depth_flag", flag_value="extended", help="Extended depth")
-@click.option("-deep", "depth_flag", flag_value="deep", help="Deep depth")
-@click.option("-authorized-by", "authorized_by", default=None,
+@click.option("--basic", "-basic", "depth_flag", flag_value="basic", help="Basic depth")
+@click.option("--extended", "-extended", "depth_flag", flag_value="extended", help="Extended depth")
+@click.option("--deep", "-deep", "depth_flag", flag_value="deep", help="Deep depth")
+@click.option("--authorized-by", "-authorized-by", "authorized_by", default=None,
               help="Who authorized this test (default: saved by `agent setup`)")
-@click.option("-budget-usd", "budget_usd", default=None, help="USD budget (default: saved by `agent setup`)")
-@click.option("-max-tokens", "max_tokens", type=click.IntRange(min=1), default=None, help="Token budget instead of USD")
-@click.option("-workers", "max_workers", type=click.IntRange(0, 8), default=3, show_default=True)
-@click.option("-parallel", "max_parallel", type=click.IntRange(1, 4), default=2, show_default=True)
-@click.option("-max-steps", "max_steps", type=click.IntRange(1, 200), default=40, show_default=True)
-@click.option("-no-lab", "no_lab", is_flag=True, help="Keep per-action approvals even on a device")
-@click.option("-o", "--output", "output", type=click.Path(dir_okay=False, path_type=Path), default=None,
+@click.option("--budget-usd", "-b", "-budget-usd", "budget_usd", default=None,
+              help="USD budget (default: saved by `agent setup`)")
+@click.option("--max-tokens", "-max-tokens", "max_tokens", type=click.IntRange(min=1), default=None,
+              help="Token budget instead of USD")
+@click.option("--workers", "-w", "-workers", "max_workers", type=click.IntRange(0, 8), default=3, show_default=True)
+@click.option("--parallel", "-p", "-parallel", "max_parallel", type=click.IntRange(1, 4), default=2, show_default=True)
+@click.option("--max-steps", "-max-steps", "max_steps", type=click.IntRange(1, 200), default=40, show_default=True)
+@click.option("--no-lab", "-no-lab", "no_lab", is_flag=True, help="Keep per-action approvals even on a device")
+@click.option("--output", "-o", "output", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Report file (default: <package>-<session>-report.pdf, password-locked)")
-@click.option("-browser", "browser", default=None, metavar="PATH",
+@click.option("--browser", "-browser", "browser", default=None, metavar="PATH",
               help="Browser to print the PDF with (default: DROIDREAVER_BROWSER, then an installed one)")
 @click.option("--plain", is_flag=True, help="No live view; show a spinner only")
-@click.option("-y", "--yes", "assume_yes", is_flag=True, help="Skip the single start prompt")
+@click.option("--yes", "-y", "assume_yes", is_flag=True, help="Skip the single start prompt")
 @click.pass_context
 def engage(
     ctx: click.Context,
-    target: str,
+    target: str | None,
+    demo: bool,
     device: str | None,
     instruction: str | None,
     instructions_file: Path | None,
@@ -236,11 +245,16 @@ def engage(
 
     \b
     Examples:
-      droidreaver engage -target com.dev.ai -device emulator-5544 -instruction "ignore intents" -basic
-      droidreaver engage -target com.dev.ai -device emulator-5544 -instructions scope.md -extended
-      droidreaver engage -target app.apk -deep
+      droidreaver engage --target com.dev.ai --device emulator-5544 --instruction "ignore intents" --basic
+      droidreaver engage -t com.dev.ai -d emulator-5544 -I scope.md --extended
+      droidreaver engage -t app.apk --deep
+      droidreaver engage --demo        (drive the dashboard with no model or device)
 
-    -target is a package installed on the device (its APK is pulled off the
+    Flags are GNU-style: a long --flag with a short alias (-t target, -d device,
+    -i instruction, -I instructions, -b budget-usd, -w workers, -p parallel).
+    The older single-dash forms (-target, -device, …) still work.
+
+    --target is a package installed on the device (its APK is pulled off the
     device) or a path to an APK file. With a device, the agent gets the device
     tools and runs in lab auto mode (in-scope actions run without a per-action
     prompt) unless -no-lab is given. Provider, model, budget and authorizer come
@@ -249,6 +263,16 @@ def engage(
     import tempfile
 
     from droidreaver.config import ensure_config, load_config
+
+    if demo:
+        from droidreaver.assessment.demo import run_demo
+
+        run_demo(console, plain=plain)
+        return
+
+    if not target:
+        raise click.UsageError("-target is required (a package on the device or an APK path). "
+                               "Or try --demo to drive the dashboard with no model or device.")
 
     ensure_config()
     cfg = load_config()

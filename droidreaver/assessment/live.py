@@ -109,7 +109,7 @@ def _feed_line(e) -> str:
     return f"{a}: {e.result}"
 
 
-AGENT_TIMELINE = 14  # timeline entries kept per agent
+AGENT_TIMELINE = 40  # timeline entries kept per agent for the conversation pane
 
 
 def _timeline_line(e) -> dict[str, Any] | None:
@@ -178,9 +178,9 @@ def _agents_and_timelines(events, workers, run, awaiting=()):
         "steps": (run or {}).get("root_calls", 0), "max_steps": (run or {}).get("max_steps"),
         "timeline": timelines.get("root", [])[-AGENT_TIMELINE:],
     }]
-    for w in workers:
+    for i, w in enumerate(workers, start=1):
         agents.append({
-            "id": w["id"], "label": w["id"].upper(), "role": _cap(w["objective"], 50),
+            "id": w["id"], "label": f"A-{i:02d}", "role": _cap(w["objective"], 60) or "Worker",
             "status": w["status"], "steps": w["steps"], "max_steps": w["max_steps"],
             "awaiting": w["id"] in awaiting,
             "timeline": timelines.get(w["id"], [])[-AGENT_TIMELINE:],
@@ -396,12 +396,14 @@ class LiveObserver:
     hands them to the controller, which acts through this thread's connection.
     """
 
-    def __init__(self, session_dir: Path, live, *, interval: float = 1.0, controller=None, keys=None) -> None:
+    def __init__(self, session_dir: Path, live, *, interval: float = 1.0, controller=None, keys=None,
+                 dashboard: bool = False) -> None:
         self.session_dir = Path(session_dir)
         self.live = live
         self.interval = interval
         self.controller = controller
         self.keys = keys
+        self.dashboard = dashboard  # full-screen lazydocker-style layout (alternate screen)
         self.last: dict[str, Any] | None = None
         self.quit = False
         self._stop = threading.Event()
@@ -418,7 +420,13 @@ class LiveObserver:
     def _frame(self, state: SessionState) -> None:
         try:
             self.last = snapshot(state)
-            if self.controller is None:
+            if self.dashboard and self.controller is not None:
+                from droidreaver.assessment.live_controls import render_dashboard
+
+                size = self.live.console.size
+                self.live.update(render_dashboard(self.last, self.controller,
+                                                  height=size.height, width=size.width))
+            elif self.controller is None:
                 self.live.update(render(self.last))
             else:
                 self.live.update(render(self.last, pane=self.controller.pane(self.last),

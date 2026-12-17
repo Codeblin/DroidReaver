@@ -335,3 +335,165 @@ def _group(*parts):
     from rich.console import Group
 
     return Group(*parts)
+
+
+# -- full-screen dashboard (lazydocker-style: agent sidebar + big conversation) ----------
+
+def _status_colour(active: bool, status: str) -> str:
+    if active:
+        return "green"
+    if status in ("completed", "finished"):
+        return "white"
+    return "yellow"
+
+
+def _header(snap: dict[str, Any]):
+    from droidreaver.assessment.live import _budget_text, _clock
+
+    s, run = snap["session"], snap["run"]
+    line1 = Text()
+    line1.append(" DROIDREAVER ", style="bold white on dark_cyan")
+    line1.append("  ")
+    line1.append(s["package"], style="bold")
+    line1.append(f"   {s['depth'].capitalize()}")
+    if run and run.get("model"):
+        line1.append(f" · {run['provider']}/{run['model']}", style="dim")
+    line1.append(f"   ⏱ {_clock(snap['elapsed_s'])}")
+    line1.append(f"   {_budget_text(snap['budget'])}")
+    dot = "●" if snap["active"] else "■"
+    line1.append(f"   {dot} {s['status']}", style=_status_colour(snap["active"], s["status"]))
+    f, c = snap["findings"], snap["coverage"]
+    line2 = Text(style="dim")
+    line2.append(f" Findings {f['total']}")
+    if f["by_state"]:
+        line2.append(" (" + ", ".join(f"{v} {k}" for k, v in f["by_state"].items()) + ")")
+    line2.append(f"   Observations {snap['observations']}")
+    line2.append(f"   Coverage {c['recorded']}/{c['expected']}")
+    if run and run.get("max_steps"):
+        line2.append(f"   Steps {run.get('root_calls', 0)}/{run['max_steps']}")
+    return Panel(_group(line1, line2), border_style="dark_cyan", padding=(0, 1))
+
+
+def _sidebar(controller, snap: dict[str, Any]):
+    agents = snap.get("agents") or []
+    if controller.mode == "agents":
+        controller.selected = min(controller.selected, max(len(agents) - 1, 0))
+    sel = controller.selected if controller.mode == "agents" else -1
+    table = Table(show_edge=False, show_header=False, box=None, pad_edge=False, expand=True)
+    table.add_column("m", no_wrap=True)
+    table.add_column("s", no_wrap=True)
+    table.add_column("name", no_wrap=True, overflow="ellipsis", ratio=1)
+    for i, ag in enumerate(agents[:16]):
+        from droidreaver.assessment.live_controls import _agent_style
+        dot, colour = _agent_style(ag)
+        marker = Text("▸ " if i == sel else "  ", style="bold cyan")
+        name = Text()
+        name.append(ag.get("label", "?"), style="bold" if i == sel else colour or "white")
+        role = ag.get("role") or ""
+        if role:
+            name.append(f"  {role}", style="dim")
+        steps = f"{ag.get('steps', 0)}" + (f"/{ag['max_steps']}" if ag.get("max_steps") else "")
+        tail = Text(f" {steps}", style="dim")
+        if ag.get("awaiting"):
+            tail = Text(" ⏸", style="yellow")
+        row = Text.assemble(name, tail)
+        table.add_row(marker, Text(dot, style=colour), row)
+    if not agents:
+        table.add_row("", "", Text("no agents yet", style="dim"))
+    agents_panel = Panel(table, title="Agents", border_style="cyan" if controller.mode == "agents" else "dim",
+                         padding=(0, 1))
+
+    f = snap["findings"]
+    fb = Text()
+    if f["total"]:
+        fb.append("\n".join(f"{v}  {k}" for k, v in f["by_state"].items()) or "—")
+        if f["unreviewed"]:
+            fb.append(f"\n{f['unreviewed']} unreviewed", style="yellow")
+    else:
+        fb.append("none yet", style="dim")
+    pend = snap.get("pending_approvals") or []
+    if pend:
+        fb.append(f"\n\n{len(pend)} approval(s) waiting", style="bold yellow")
+    findings_panel = Panel(fb, title="Findings", border_style="dim", padding=(0, 1))
+
+    from rich.table import Table as _T
+    col = _T.grid(expand=True)
+    col.add_column()
+    col.add_row(agents_panel)
+    col.add_row(findings_panel)
+    return col, agents_panel
+
+
+def _conversation(controller, snap: dict[str, Any], height: int | None):
+    agents = snap.get("agents") or []
+    sel = agents[min(controller.selected, len(agents) - 1)] if agents else {"label": "ROOT", "role": "",
+                                                                             "timeline": [], "status": ""}
+    title = Text()
+    title.append(f"{sel.get('label', '')}", style="bold cyan")
+    if sel.get("role"):
+        title.append(f"  ·  {sel['role']}", style="dim")
+    st = sel.get("status", "")
+    if st:
+        title.append(f"   {st}", style="green" if st == "running" else "dim")
+
+    timeline = list(sel.get("timeline", []))
+    if height:
+        timeline = timeline[-(max(height - 4, 3)):]  # keep the most recent that fit the pane
+    body = Table(show_header=False, show_edge=False, box=None, pad_edge=False, expand=True)
+    body.add_column("tag", no_wrap=True, width=4)
+    body.add_column("text", overflow="fold", ratio=1)
+    tags = {"tool": ("run", "cyan"), "tell": ("say", "white"), "mark": ("•", "green"),
+            "ask": ("ask", "magenta"), "think": ("···", "yellow")}
+    for entry in timeline:
+        tag, colour = tags.get(entry["kind"], ("", ""))
+        body.add_row(Text(tag, style=colour), Text(entry["text"]))
+    if not timeline:
+        body.add_row("", Text("no activity yet — the agent's messages, tools, findings and asks appear here",
+                              style="dim"))
+    return Panel(_group(title, Text(""), body), border_style="cyan", padding=(0, 1),
+                 title="Conversation")
+
+
+def _main_pane(controller, snap: dict[str, Any], height: int | None):
+    if controller.mode == "agents":
+        return _conversation(controller, snap, height)
+    # approvals / workers / findings reuse the detail renderers, filling the main pane.
+    items = controller._items(snap)
+    controller.selected = min(controller.selected, max(len(items) - 1, 0))
+    if not items:
+        return Panel(Text(f"No {controller.mode}{' pending' if controller.mode == 'approvals' else ''}.",
+                          style="dim"), title=controller.mode.capitalize(), border_style="magenta")
+    if controller.mode == "approvals":
+        return controller._approvals(items)
+    if controller.mode == "workers":
+        return controller._workers(items)
+    return controller._findings(items)
+
+
+def render_dashboard(snap: dict[str, Any], controller, *, height: int | None = None, width: int | None = None):
+    """Full-screen dashboard: status header, agent sidebar, big conversation pane, key legend.
+
+    A lazydocker-style layout (left list of named agents, large readable main pane for the
+    selected one). Returns a rich Layout; drive it with a Live(screen=True) for the
+    alternate-screen takeover.
+    """
+    from rich.layout import Layout
+
+    body_h = (height - 5) if height else None  # minus header (3) and footer (2)
+    sidebar, _ = _sidebar(controller, snap)
+    main = _main_pane(controller, snap, body_h)
+
+    layout = Layout()
+    layout.split_column(
+        Layout(_header(snap), name="header", size=4),
+        Layout(name="body"),
+        Layout(controller.footer(), name="footer", size=2),
+    )
+    sidebar_w = 34
+    if width and width < 90:
+        sidebar_w = max(24, width // 3)
+    layout["body"].split_row(
+        Layout(sidebar, name="sidebar", size=sidebar_w),
+        Layout(main, name="main"),
+    )
+    return layout
