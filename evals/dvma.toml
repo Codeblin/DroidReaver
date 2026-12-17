@@ -126,3 +126,26 @@ components = ["dvmawidgetprovider", "widget_transfer"]
 # title = "Launcher activity being exported (expected)"
 # keywords = ["exported"]
 # components = ["launcheractivity"]
+
+# Added 2026-12-17 from the measured runs (blueprints/15, §30): reported with cited code
+# evidence in 4 of 4 Extended/Deep runs but missing from the first draft.
+
+[[issue]]
+id = "privileged-service"
+title = "Exported PrivilegedService discloses a secret and grants admin to any caller"
+area = "exported-components"
+keywords = ["secret", "admin", "privileged", "caller"]
+components = ["privilegedservice"]
+
+[[issue]]
+id = "launcher-command-extras"
+title = "Exported LauncherActivity acts on caller-supplied command extras (secret dump, library load)"
+area = "component-code"
+keywords = ["command", "inject", "extra", "secret", "library"]
+components = ["launcheractivity"]
+
+[[issue]]
+id = "otp-broadcast"
+title = "OTP sent in an unprotected broadcast"
+area = "exported-components"
+keywords = ["otp"]
