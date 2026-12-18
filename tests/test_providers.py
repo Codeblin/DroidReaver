@@ -345,3 +345,22 @@ def test_live_zai_minimal_call() -> None:
     r = p.complete(ModelRequest((Message(Role.USER, "Reply with the single word OK."),), 64))
     assert r.usage.source is UsageSource.REPORTED
     assert r.usage.input_tokens > 0
+
+
+def test_mock_reply_carries_reasoning() -> None:
+    m = MockProvider([Reply(content="answer", reasoning="my thinking")])
+    r = m.complete(ModelRequest((Message(Role.USER, "q"),), 10))
+    assert r.reasoning == "my thinking" and r.content == "answer"
+
+
+def test_openai_compat_parses_reasoning_content() -> None:
+    body = _ok_body(content="the answer", reasoning_content="step-by-step thinking")
+    p, _ = _provider(FakeResponse(200, body))
+    r = p.complete(ModelRequest((Message(Role.USER, "q"),), 10))
+    assert r.reasoning == "step-by-step thinking" and r.content == "the answer"
+
+
+def test_openai_compat_reasoning_defaults_to_empty() -> None:
+    p, _ = _provider(FakeResponse(200, _ok_body(content="hi")))
+    r = p.complete(ModelRequest((Message(Role.USER, "q"),), 10))
+    assert r.reasoning == ""

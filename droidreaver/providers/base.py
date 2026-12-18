@@ -81,6 +81,10 @@ class ModelResponse:
     provider: str
     model: str
     response_id: str = ""
+    # The model's natural-language reasoning / thinking, when the provider exposes it on a
+    # separate channel (e.g. extended thinking, reasoning_content). Empty when it does not;
+    # the model's visible narration is then ``content``. Treated as untrusted text downstream.
+    reasoning: str = ""
 
 
 @dataclass(frozen=True)

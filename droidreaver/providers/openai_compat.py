@@ -212,6 +212,9 @@ class OpenAICompatProvider:
             provider=self.name,
             model=str(data.get("model") or self.model),
             response_id=str(data.get("id") or ""),
+            # Some OpenAI-compatible providers put the model's thinking on a separate field
+            # (reasoning_content: DeepSeek/Z.ai-style; reasoning: others). Capture either.
+            reasoning=str(msg.get("reasoning_content") or msg.get("reasoning") or ""),
         )
 
     def _http_error(self, resp: requests.Response) -> ProviderError:
