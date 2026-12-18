@@ -317,6 +317,11 @@ class Scope:
     package_name: str
     authorized_by: str
     authorization_note: str = ""
+    # Additional application IDs the operator authorized beyond the primary target
+    # (Scope v2, M9). The agent may act on these packages too; any package not listed
+    # here and not the primary is out of scope. Empty means single-package (the default,
+    # and what every pre-M9 session migrates to).
+    permitted_packages: tuple[str, ...] = ()
     permitted_devices: tuple[str, ...] = ()
     lab_hosts: tuple[str, ...] = ()
     network: NetworkPolicy = NetworkPolicy.NONE
@@ -335,6 +340,11 @@ class Scope:
             raise ScopeError(
                 f"package_name {self.package_name!r} is not a valid Android application ID"
             )
+        for pkg in self.permitted_packages:
+            if not PACKAGE_RE.match(pkg or ""):
+                raise ScopeError(
+                    f"permitted package {pkg!r} is not a valid Android application ID"
+                )
         if not (self.authorized_by or "").strip():
             raise ScopeError("authorized_by is required: who authorized this test?")
         if not self.confirmed_at:
@@ -354,9 +364,21 @@ class Scope:
     def permits_device(self, serial: str) -> bool:
         return serial in self.permitted_devices
 
+    def permits_package(self, package_name: str) -> bool:
+        """True for the primary target or any additionally authorized package (Scope v2)."""
+        return package_name == self.package_name or package_name in self.permitted_packages
+
+    @property
+    def packages(self) -> tuple[str, ...]:
+        """Every in-scope application ID, primary first, without duplicates."""
+        out = [self.package_name]
+        out.extend(p for p in self.permitted_packages if p != self.package_name)
+        return tuple(out)
+
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["network"] = self.network.value
+        d["permitted_packages"] = list(self.permitted_packages)
         d["permitted_devices"] = list(self.permitted_devices)
         d["lab_hosts"] = list(self.lab_hosts)
         d["exclusions"] = list(self.exclusions)
@@ -369,6 +391,7 @@ class Scope:
             package_name=data["package_name"],
             authorized_by=data["authorized_by"],
             authorization_note=data.get("authorization_note", ""),
+            permitted_packages=tuple(data.get("permitted_packages", ())),
             permitted_devices=tuple(data.get("permitted_devices", ())),
             lab_hosts=tuple(data.get("lab_hosts", ())),
             network=NetworkPolicy(data.get("network", NetworkPolicy.NONE.value)),

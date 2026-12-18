@@ -137,11 +137,33 @@ def _ok_prereqs(_name: str) -> bool:
         ({"lab_hosts": ("10.0.0.5",)}, "network policy is 'none'"),
         ({"network": NetworkPolicy.LAB_ONLY}, "requires at least one lab host"),
         ({"permitted_devices": (" ",)}, "device"),
+        ({"permitted_packages": ("com.ok", "bad;id")}, "permitted package"),
     ],
 )
 def test_invalid_scope_is_rejected(apk: Path, changes: dict, message: str) -> None:
     with pytest.raises(ScopeError, match=message):
         replace(_scope(apk), **changes).validate()
+
+
+def test_scope_v2_permits_primary_and_additional_packages(apk: Path) -> None:
+    scope = _scope(apk, permitted_packages=("com.example.helper", "com.example.sdk"))
+    scope.validate()
+    assert scope.permits_package(PKG)  # the primary target
+    assert scope.permits_package("com.example.helper")
+    assert not scope.permits_package("com.other.app")
+    # primary first, then the extras, de-duplicated
+    assert scope.packages == (PKG, "com.example.helper", "com.example.sdk")
+    assert Scope.from_dict(json.loads(json.dumps(scope.to_dict()))) == scope
+
+
+def test_pre_v2_scope_migrates_to_single_package(apk: Path) -> None:
+    """A session persisted before Scope v2 has no permitted_packages key."""
+    legacy = _scope(apk).to_dict()
+    legacy.pop("permitted_packages")
+    migrated = Scope.from_dict(legacy)
+    assert migrated.permitted_packages == ()
+    assert migrated.permits_package(PKG)
+    assert not migrated.permits_package("com.other.app")
 
 
 def test_valid_scope_round_trips(apk: Path) -> None:
@@ -256,6 +278,8 @@ def fake_tools(monkeypatch):
         ToolSpec("test.boom", "1", "crashes", Risk.READ_ONLY, boom),
         ToolSpec("test.slow", "1", "times out", Risk.READ_ONLY, fail),
         ToolSpec("test.needs", "1", "needs jadx", Risk.READ_ONLY, echo, requires=("jadx",)),
+        ToolSpec("test.pkg", "1", "acts on a package", Risk.READ_ONLY, echo,
+                 params={"package": ParamSpec("package", description="application ID")}),
     ]
     for s in specs:
         monkeypatch.setitem(gw._SPECS, s.name, s)
@@ -301,6 +325,16 @@ def test_device_outside_scope_is_denied(state, fake_tools) -> None:
     assert fake_tools == []
     ok = g.invoke("test.echo", {"device": "emulator-5554", "n": 2})
     assert ok.ok and ok.data == {"n": 2}
+
+
+def test_package_outside_scope_is_denied(state, fake_tools) -> None:
+    g = ToolGateway(state, prereq_check=_ok_prereqs)
+    denied = g.invoke("test.pkg", {"package": "com.attacker.app"})
+    assert denied.status is ToolStatus.DENIED
+    assert denied.error_category is ErrorCategory.OUT_OF_SCOPE
+    assert fake_tools == []
+    ok = g.invoke("test.pkg", {"package": PKG})  # the primary target is in scope
+    assert ok.ok
 
 
 def test_consequential_tool_does_not_run_without_approval(state, fake_tools) -> None:

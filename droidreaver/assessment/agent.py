@@ -205,7 +205,8 @@ def _wire_name(tool: str) -> str:
     return tool.replace(".", "_")
 
 
-_JSON_TYPES = {"str": "string", "artifact": "string", "device": "string", "int": "integer", "bool": "boolean"}
+_JSON_TYPES = {"str": "string", "artifact": "string", "device": "string", "package": "string",
+               "int": "integer", "bool": "boolean"}
 
 
 def _gateway_tool_def(tool: str, lab_auto: bool = False) -> ToolDef:
