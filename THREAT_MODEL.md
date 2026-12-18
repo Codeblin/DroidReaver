@@ -90,7 +90,7 @@ The provider's own retention and training terms apply to everything it receives.
 
 Every model request in a run contains:
 
-- The fixed system prompt, the tool definitions and the skill guidance the agent loads.
+- The fixed system prompt, the tool definitions and the skill guidance the agent loads. This includes operator skills from the folders in `[skills] dirs`, when configured: their summaries are in the briefing's skill index and their full text is sent when the agent loads one. Do not put secrets in operator skills.
 - A briefing with the session ID, the authorized package name, the APK's SHA-256, the network policy, the depth profile and coverage status, the IDs of the session's artifacts, summaries of earlier successful tool calls, the titles of recorded observations and open questions, the titles and states of findings, and resolved questions with their answers (including answers the operator typed with `session resolve`).
 - The results of every tool the agent calls, as JSON clipped to about 10,000 characters per result:
   - `apk.inventory`: entry and asset counts, DEX and native library names, nested archive names, suspicious paths, framework hints and signing scheme.

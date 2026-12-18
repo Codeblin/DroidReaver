@@ -214,7 +214,11 @@ def _skills_used(state: SessionState) -> list[dict[str, Any]]:
     seen: dict[str, dict[str, Any]] = {}
     for e in state.events(action="skill.loaded"):
         key = f"{e.data.get('skill')}@{e.data.get('version')}"
-        seen.setdefault(key, {"id": e.data.get("skill"), "version": e.data.get("version"), "first_loaded": e.ts})
+        entry = {"id": e.data.get("skill"), "version": e.data.get("version"), "first_loaded": e.ts,
+                 "source": e.data.get("source") or "builtin"}
+        if e.data.get("sha256"):
+            entry["sha256"] = e.data["sha256"]
+        seen.setdefault(key, entry)
     return list(seen.values())
 
 
@@ -636,7 +640,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         w("No tool completed successfully.")
     w("")
     if report["skills_used"]:
-        w("Skills loaded: " + ", ".join(f"`{k['id']}` v{k['version']}" for k in report["skills_used"]) + ".")
+        w("Skills loaded: " + ", ".join(
+            f"`{k['id']}` v{k['version']}" + (" (operator-provided)" if k.get("source") == "operator" else "")
+            for k in report["skills_used"]) + ".")
         w("")
     if report["runs"]:
         w("| Agent run started | Model | Steps | Workers used / allowed | Stopped because |")
