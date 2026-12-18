@@ -128,6 +128,8 @@ def test_full_run_records_evidence_backed_observations(state) -> None:
         "apk_inventory", "apk_manifest", "apk_network_config", "artifact_read", "record_observation",
         "add_question", "finish", "load_skill", "record_coverage", "resolve_question", "propose_finding",
         "update_finding",
+        # the arsenal execution plane is always offered (M9.1/M9.2/M9.3)
+        "arsenal_list", "arsenal_run", "console_exec", "script_write",
     }
     # Code tools appear only where JADX is installed.
     assert base <= names and names - base <= {"code_decompile", "code_list", "code_search", "code_read"}
@@ -157,6 +159,35 @@ def test_reasoning_and_narration_are_recorded_and_redacted(state) -> None:
     assert API_KEY not in blob and "[REDACTED:google-api-key]" in blob
     # the empty finish turn (no text) records nothing
     assert all(e.data.get("reasoning") or e.data.get("narration") for e in events)
+
+
+def test_default_tools_wire_in_the_arsenal_and_scripts() -> None:
+    from droidreaver.assessment.agent import default_tools
+
+    class _Scope:
+        def __init__(self, device: bool) -> None:
+            self.permitted_devices = ("emulator-5554",) if device else ()
+
+    static = default_tools(_Scope(device=False))
+    for t in ("arsenal.list", "arsenal.run", "console.exec", "script.write"):
+        assert t in static, t
+    assert "arsenal.run_dynamic" not in static  # dynamic execution needs a device
+
+    with_device = default_tools(_Scope(device=True))
+    assert "arsenal.run_dynamic" in with_device
+
+
+def test_prompt_describes_the_arsenal_and_permits_scripts() -> None:
+    from droidreaver.assessment.agent import DEVICE_RULES, SYSTEM_PROMPT, _with_device_rules
+
+    low = " ".join(SYSTEM_PROMPT.lower().split())
+    assert "arsenal.list" in low and "script.write" in low
+    # the old absolute "you only have read-only static analysis tools" prohibition is gone
+    assert "you only have read-only static analysis tools" not in low
+    # the device variant teaches dynamic instrumentation
+    device = " ".join(_with_device_rules(SYSTEM_PROMPT).lower().split())
+    assert "arsenal.run_dynamic" in device and "frida" in device
+    assert "arsenal.run_dynamic" in " ".join(DEVICE_RULES.lower().split())
 
 
 def test_system_prompt_requires_per_turn_narration() -> None:

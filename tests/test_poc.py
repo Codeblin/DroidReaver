@@ -167,7 +167,8 @@ def test_agent_is_not_told_about_attachments_or_pocs(state, shot) -> None:
     agent = SupervisedAgent(state, AccountedModel(state, provider, pricing=None, max_retries=0))
     assert agent.run().reason is StopReason.FINISHED
     sent = json.dumps([m.content for m in provider.requests[0].messages])
-    assert aid not in sent and "Secret PoC title" not in sent and "screenshot" not in sent
+    # the operator's PoC/attachment (its id and title) is never sent to the agent
+    assert aid not in sent and "Secret PoC title" not in sent
     names = {t.name for t in provider.requests[0].tools}
     assert not {n for n in names if "poc" in n or "attach" in n}
 

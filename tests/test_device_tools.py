@@ -324,7 +324,7 @@ def test_device_tools_are_offered_only_with_a_device_in_scope(store, tmp_path) -
     with store.open(_session(store, tmp_path, devices=())) as st:
         assert default_tools(st.session().scope) == DEFAULT_TOOLS
         agent, _ = _agent(st, [])
-        assert not agent.device_tools and "touch devices" in agent._system_prompt()
+        assert not agent.device_tools and "needs an authorized device" in agent._system_prompt()
 
 
 def test_run_probes_the_device_first_and_briefs_the_agent(state, adb) -> None:
