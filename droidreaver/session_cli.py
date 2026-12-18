@@ -692,7 +692,7 @@ def _agent_tools(state) -> list[str]:
 
 @session_group.command("run")
 @click.argument("session_id", required=False)
-@click.option("--max-steps", type=click.IntRange(1, 200), default=25, show_default=True,
+@click.option("--max-steps", type=click.IntRange(1, 200), default=40, show_default=True,
               help="Maximum model calls in this run")
 @click.option("--workers", "max_workers", type=click.IntRange(0, 8), default=0, show_default=True,
               help="Workers the agent may delegate tasks to in this run; 0 disables delegation")

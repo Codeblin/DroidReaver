@@ -117,7 +117,7 @@ def _one_connected_device(package: str | None) -> tuple[str | None, bool, str]:
               show_default=True, help="Thoroughness intent; never changes scope")
 @click.option("--budget-usd", type=str, default=None, help="Money limit for model usage (USD); needs pricing")
 @click.option("--max-tokens", type=click.IntRange(min=1), default=None, help="Token limit for model usage")
-@click.option("--max-steps", type=click.IntRange(1, 200), default=25, show_default=True,
+@click.option("--max-steps", type=click.IntRange(1, 200), default=40, show_default=True,
               help="Maximum model calls by the agent")
 @click.option("--workers", "max_workers", type=click.IntRange(0, 8), default=0, show_default=True,
               help="Workers the agent may delegate tasks to; 0 disables delegation")
