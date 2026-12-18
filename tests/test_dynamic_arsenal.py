@@ -148,6 +148,46 @@ def test_run_dynamic_refuses_a_device_outside_scope(lab_state, monkeypatch) -> N
     assert r.status is ToolStatus.DENIED and r.error_category is ErrorCategory.OUT_OF_SCOPE
 
 
+# -- time-boxing: a live hook never exits on its own --------------------------
+
+
+def test_run_dynamic_is_time_boxed_shorter_than_static() -> None:
+    from droidreaver.assessment.adapters.arsenal import DYNAMIC_RUN_TIMEOUT_S, RUN_TIMEOUT_S
+    spec = get_spec("arsenal.run_dynamic")
+    assert spec.timeout_s == DYNAMIC_RUN_TIMEOUT_S
+    assert DYNAMIC_RUN_TIMEOUT_S < RUN_TIMEOUT_S  # a hook is time-boxed; a static tool may run long
+
+
+def _fake_timed_out_run(monkeypatch, *, stdout="hook: loaded\nhook: event A") -> None:
+    """Make run_argv report a process that hit its time box (like a live Frida hook)."""
+    import types
+    proc = types.SimpleNamespace(stdout=stdout, stderr="", timed_out=True, duration_s=120.0, returncode=None)
+    monkeypatch.setattr(arsenal, "run_argv", lambda *a, **k: proc)
+
+
+def test_run_dynamic_timeout_returns_the_log_not_an_error(lab_state, monkeypatch) -> None:
+    _fake_dynamic(monkeypatch)
+    _fake_timed_out_run(monkeypatch)
+    g = ToolGateway(lab_state, prereq_check=_ok_prereqs)
+    r = g.invoke("arsenal.run_dynamic", {"tool": "faketool", "device": SERIAL, "args": "-p {package}"})
+    assert r.status is ToolStatus.OK  # the window elapsing is the normal end of a live hook
+    assert any("instrumentation window" in w for w in r.warnings)
+    assert r.data["timed_out"] is True
+    log = next(lab_state.artifact_path(lab_state.artifact(a))
+               for a in r.artifacts if lab_state.artifact(a).kind == "arsenal-log").read_text()
+    assert "hook: event A" in log  # the captured hook output survives the time box
+
+
+def test_static_run_timeout_is_still_an_error(static_state, monkeypatch) -> None:
+    # a read-only static tool that hangs is a real failure, not a time-boxed hook
+    monkeypatch.setitem(arsenal.AGENT_RUNNABLE, "faketool", {"risk": "test"})
+    monkeypatch.setattr(arsenal, "_resolve", lambda name: (["x"], {}))
+    _fake_timed_out_run(monkeypatch)
+    g = ToolGateway(static_state, prereq_check=_ok_prereqs)
+    r = g.invoke("arsenal.run", {"tool": "faketool", "args": "--version"})
+    assert r.status is not ToolStatus.OK and r.error_category is ErrorCategory.TIMEOUT
+
+
 def test_arsenal_list_marks_dynamic_runnable_tools(static_state) -> None:
     g = ToolGateway(static_state, prereq_check=_ok_prereqs)
     r = g.invoke("arsenal.list", {})

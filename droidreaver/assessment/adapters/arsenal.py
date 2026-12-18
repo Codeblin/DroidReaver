@@ -46,6 +46,10 @@ VERSION = "1"
 LOG_KIND = "arsenal-log"
 OUTPUT_KIND = "arsenal-output"
 RUN_TIMEOUT_S = 900.0
+# A live Frida/objection hook stays attached until it is stopped; it has no natural exit. So a
+# dynamic run is time-boxed to a short window and the window elapsing is the expected end, not a
+# failure - the captured -o log is the evidence (see _bundle's time_box_ok path).
+DYNAMIC_RUN_TIMEOUT_S = 120.0
 MAX_ARGS = 40
 ARG_MAX = 512
 MAX_OUTPUT_FILES = 200_000
@@ -174,10 +178,13 @@ def _parse_args(params: dict) -> list[str]:
 
 
 def _bundle(ctx: ToolContext, tool_name: str, proc: Any, args_str: str, work: Path,
-            out_dir: Path) -> ToolOutcome:
+            out_dir: Path, *, time_box_ok: bool = False) -> ToolOutcome:
     """Turn a finished subprocess into a ToolOutcome: capture its log, bundle any files it
     wrote under {out} as an artifact, enforce output limits, and summarise. Shared by the
-    read-only (``arsenal.run``) and consequential (``arsenal.run_dynamic``) paths."""
+    read-only (``arsenal.run``) and consequential (``arsenal.run_dynamic``) paths.
+
+    With ``time_box_ok`` (the dynamic path), a timeout is the expected end of a live hook, not a
+    failure: the captured log and any output files are returned with a note instead of raising."""
     files: list[OutputFile] = []
     log = f"$ {tool_name} {args_str}\n\n[stdout]\n{proc.stdout}\n\n[stderr]\n{proc.stderr}\n"
     files.append(OutputFile(filename="arsenal-run.log", payload=log.encode("utf-8", "replace"), kind=LOG_KIND))
@@ -199,15 +206,22 @@ def _bundle(ctx: ToolContext, tool_name: str, proc: Any, args_str: str, work: Pa
         files.append(OutputFile(filename=f"{tool_name}-output.zip", path=bundle, kind=OUTPUT_KIND))
         bundle_note = f", {n_output} output file(s) bundled"
 
-    if proc.timed_out:
+    if proc.timed_out and not time_box_ok:
         raise ToolFailure(f"{tool_name} did not finish within {ctx.timeout_s:.0f}s", ErrorCategory.TIMEOUT)
 
     tail = (proc.stderr or proc.stdout).strip()[-SUMMARY_TAIL:]
     warnings = []
-    if proc.returncode not in (0, None):
-        warnings.append(f"{tool_name} exited with status {proc.returncode}")
-    summary = (f"{tool_name} finished in {proc.duration_s:.1f}s (exit {proc.returncode}){bundle_note}. "
-               + (f"Output tail: {tail}" if tail else "No output on stdout/stderr."))
+    if proc.timed_out:
+        # A live hook ran for the whole time-boxed window and was stopped; this is the normal end.
+        warnings.append(f"{tool_name} ran for the full {ctx.timeout_s:.0f}s instrumentation window and was "
+                        "stopped; the captured log is the evidence")
+        summary = (f"{tool_name} ran for the {ctx.timeout_s:.0f}s instrumentation window, then was stopped"
+                   f"{bundle_note}. " + (f"Log tail: {tail}" if tail else "No output captured yet."))
+    else:
+        if proc.returncode not in (0, None):
+            warnings.append(f"{tool_name} exited with status {proc.returncode}")
+        summary = (f"{tool_name} finished in {proc.duration_s:.1f}s (exit {proc.returncode}){bundle_note}. "
+                   + (f"Output tail: {tail}" if tail else "No output on stdout/stderr."))
     return ToolOutcome(
         summary=summary,
         data={"tool": tool_name, "returncode": proc.returncode, "duration_s": proc.duration_s,
@@ -291,7 +305,8 @@ def _run_dynamic(ctx: ToolContext, params: dict) -> ToolOutcome:
     argv = [*exe, *(_substitute(a, values) for a in raw_args)]
 
     proc = run_argv(argv, timeout_s=ctx.timeout_s, cwd=work, env=env)
-    return _bundle(ctx, tool_name, proc, params.get("args", ""), work, out_dir)
+    # A live hook never exits on its own, so the time-boxed window elapsing is the normal end.
+    return _bundle(ctx, tool_name, proc, params.get("args", ""), work, out_dir, time_box_ok=True)
 
 
 register(ToolSpec(
@@ -333,7 +348,10 @@ register(ToolSpec(
         "approval (auto-approved in a lab-auto session). In args, {package} is the in-scope target package, "
         "{device} the authorized serial you pass, {script} an agent-authored script artifact (pass "
         "script=<a-...>, e.g. a Frida hook from script.write), {out} a fresh output directory. {package} and "
-        "{device} are bound to the session scope, so you cannot target anything outside it. "
+        "{device} are bound to the session scope, so you cannot target anything outside it. A live hook has "
+        f"no natural exit, so the run is time-boxed to {DYNAMIC_RUN_TIMEOUT_S:.0f}s: write the hook to log to "
+        "{out} as events happen, trigger the code path within the window (for example device.start_activity), "
+        "and read the captured log afterwards - the window elapsing is the normal end, not an error. "
         "Example args:  -U -f {package} -l {script} -o {out}/frida.log"
     ),
     risk=Risk.CONSEQUENTIAL,
@@ -348,5 +366,5 @@ register(ToolSpec(
                            description="An agent-authored script artifact (from script.write) to expose as {script}"),
         "apk": ParamSpec("artifact", required=False, description="An APK artifact to expose as {apk}"),
     },
-    timeout_s=RUN_TIMEOUT_S,
+    timeout_s=DYNAMIC_RUN_TIMEOUT_S,
 ))
