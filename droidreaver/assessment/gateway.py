@@ -205,6 +205,7 @@ def _load_builtin_adapters() -> None:
         apk_network_config,
         artifact_read,
         code_tools,
+        console_bridge,
         device_actions,
         device_tools,
     )
