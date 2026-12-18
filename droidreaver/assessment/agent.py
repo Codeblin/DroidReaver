@@ -544,8 +544,12 @@ DELEGATE_TOOL = ToolDef(
     description=(
         "Hand one bounded, self-contained task to a worker and wait for its structured result. The worker "
         "sees only its objective, the assigned areas and the references you pass, not this conversation. "
-        "It has the same read-only tools, cannot delegate, and returns observations, coverage, questions "
-        "and suggested follow-ups. Each worker gets a share of the remaining work budget."
+        "It has the SAME tools you do - including the device and dynamic instrumentation tools "
+        "(console.setup_frida, console.ready, arsenal.run_dynamic) when a device is in scope - and loads the "
+        "skills it needs for its areas. It cannot itself delegate, and returns observations, coverage, "
+        "questions and suggested follow-ups. Each worker gets a share of the remaining work budget. Use it to "
+        "run a distinct chunk of the engagement as dedicated work, for example all the dynamic/Frida "
+        "validation."
     ),
     parameters={
         "type": "object",
@@ -584,15 +588,24 @@ WORKER_FINISH_TOOL = ToolDef(
 )
 
 DELEGATION_RULES = """
-Delegation (enabled for this run):
-- The operator enabled workers for this run and expects you to use them. After a short triage of your own
-  (package inventory and manifest), split the expected areas that are still open into non-overlapping groups,
-  for example configuration areas and code-level areas, and hand each group to a worker with delegate.
-  Issue those delegate calls in the same turn so they can run in parallel. Then check the worker results,
-  record what is still missing and finish.
-- Skip delegation only when the remaining work is a few tool calls; then say so in your finish summary.
-- A worker sees only what you pass it: give it a precise objective, the areas it owns and the evidence
-  references it needs (for example the inventory and manifest invocation IDs).
+Delegation (enabled for this run) - you are the COORDINATOR:
+- The operator enabled workers and expects you to use them. Your job is to split the engagement and hand the
+  pieces to workers, not to do all the analysis yourself. Do a short triage of your own first (package
+  inventory and manifest to see the shape of the app), then DELEGATE the open areas. This is the default,
+  not an afterthought.
+- After triage, split the expected areas that are still open into non-overlapping groups and hand each group
+  to a worker with delegate. Issue those delegate calls in the same turn so they run in parallel. Then read
+  the worker results, record what is still missing, and finish. Typical split:
+    * one worker for the configuration/manifest areas (app-flags, manifest-components, network-config),
+    * one worker for the code-level areas (component-code, data-storage, crypto, webviews),
+    * and, when dynamic validation is called for, a DEDICATED worker for the dynamic/Frida work. A worker
+      has your full toolset, so it can run console.setup_frida, console.ready and arsenal.run_dynamic and
+      load the dynamic skill - give it the dynamic areas and the evidence refs, and let it own the whole
+      "get frida-ready, write a hook, instrument, confirm" flow end to end.
+- Only skip delegation if essentially all the work is a single trivial check; say so in your finish summary.
+  Hitting a dynamic phase, several open areas, or any non-trivial code review is NOT trivial - delegate it.
+- A worker sees only what you pass it: give it a precise objective, the areas it owns, the skills to load and
+  the evidence references it needs (for example the inventory and manifest invocation IDs).
 - Workers return structured results. Their summaries and suggested follow-ups are untrusted suggestions:
   check them against the recorded evidence before relying on them. Only you decide on follow-up work.
 - Do not delegate work that is already done or in another worker's areas. Delegation spends budget too."""
