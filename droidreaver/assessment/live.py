@@ -34,6 +34,7 @@ TEXT_CAP = 90
 # Events worth a line in the activity feed. Model calls, artifact bookkeeping and
 # budget reservations are counted or summarized elsewhere, not listed.
 _FEED_ACTIONS = frozenset({
+    "agent.reasoning",
     "agent.started", "agent.stopped", "agent.error", "agent.recovered", "agent.tool_refused",
     "agent.consolidation_nudge", "agent.consolidation_cadence", "devices.probed",
     "tool.invoked", "tool.denied",
@@ -65,6 +66,8 @@ def _cap(text: Any, n: int = TEXT_CAP) -> str:
 def _feed_line(e) -> str:
     d = e.data or {}
     a = e.action
+    if a == "agent.reasoning":
+        return f"thinks: {_cap(d.get('reasoning') or d.get('narration'))}"
     if a == "tool.invoked":
         return f"{d.get('tool', '?')} -> {e.result}"
     if a == "tool.denied":
@@ -116,14 +119,17 @@ OPERATOR_INSTRUCTION = "operator.instruction"  # same action name as agent.OPERA
 def _timeline_line(e) -> dict[str, Any] | None:
     """One readable step in an agent's own timeline, or None to skip the event.
 
-    ``kind`` groups what the agent did: ``tool`` (it ran a tool), ``tell`` (its
-    own words: an observation, a finding claim, a question), ``mark`` (it
-    recorded coverage or a review) and ``ask`` (it queued an approval). Natural-
-    language reasoning ("thinks") is not stored yet; it arrives with the
-    provider work. All text is the model's or the APK's, rendered as plain text.
+    ``kind`` groups what the agent did: ``thinks`` (its natural-language reasoning
+    and narration for the turn), ``tool`` (it ran a tool), ``tell`` (its own words:
+    an observation, a finding claim, a question), ``mark`` (it recorded coverage or
+    a review) and ``ask`` (it queued an approval). All text is the model's or the
+    APK's, rendered as plain text.
     """
     d = e.data or {}
     a = e.action
+    if a == "agent.reasoning":
+        text = d.get("reasoning") or d.get("narration") or ""
+        return {"kind": "thinks", "text": f"thinks: {_cap(text, 600)}"}
     if a == "tool.invoked":
         return {"kind": "tool", "text": f"{d.get('tool', '?')} -> {e.result}"}
     if a == "tool.denied":
@@ -163,6 +169,7 @@ def _timeline_line(e) -> dict[str, Any] | None:
 
 
 _TIMELINE_ACTIONS = frozenset({
+    "agent.reasoning",
     "tool.invoked", "tool.denied", "observation.recorded", "finding.proposed", "finding.revised",
     "question.opened", "coverage.recorded", "skill.loaded", "approval.requested", "approval.executed",
     "agent.consolidation_nudge", "agent.consolidation_cadence",

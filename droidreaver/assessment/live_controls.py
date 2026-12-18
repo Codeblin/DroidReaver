@@ -268,7 +268,8 @@ class LiveController:
 
 
 def _kind_style(kind: str) -> str:
-    return {"tool": "cyan", "tell": "white", "mark": "green", "ask": "magenta", "think": "yellow"}.get(kind, "")
+    return {"thinks": "yellow", "tool": "cyan", "tell": "white", "mark": "green",
+            "ask": "magenta", "think": "yellow"}.get(kind, "")
 
 
 # How each agent state colours in the tree. "awaiting" (a pending approval) wins over the raw status.

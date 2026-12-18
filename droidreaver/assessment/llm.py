@@ -209,6 +209,7 @@ class AccountedModel:
         if response is not None:
             record["response"] = {
                 "content": response.content,
+                "reasoning": response.reasoning,
                 "tool_calls": [{"id": c.id, "name": c.name, "arguments": c.arguments} for c in response.tool_calls],
                 "finish_reason": response.finish_reason,
                 "response_id": response.response_id,

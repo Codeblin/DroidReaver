@@ -28,6 +28,7 @@ class Reply:
     output_tokens: int = 5
     cached_input_tokens: int = 0
     finish_reason: str = ""
+    reasoning: str = ""
 
 
 Step = Union[Reply, ProviderError, Callable[[ModelRequest], "Reply | ProviderError"]]
@@ -69,4 +70,5 @@ class MockProvider:
             provider=self.name,
             model=self.model,
             response_id=f"mock-{len(self.requests)}",
+            reasoning=step.reasoning,
         )

@@ -589,6 +589,9 @@ OPERATOR_INSTRUCTION = "operator.instruction"
 OPERATOR_REPLY_ASK = ("Before your tool calls, answer the operator in one or two plain sentences: what you will do "
                       "about this instruction (or why you cannot, within scope). The operator sees that text.")
 REPLY_MAX = 600
+# Per-turn reasoning/narration surfaced to the operator (M9.4). Redacted like outgoing text
+# and capped: the full text is also in the call's transcript.
+REASONING_MAX = 4000
 
 
 def _operator_instructions(state: SessionState, actor: str) -> list[str]:
@@ -1335,6 +1338,26 @@ class SupervisedAgent:
         if text:
             self._event("operator.reply", "ok", text=_clip(redact(text).text, REPLY_MAX))
 
+    def _record_reasoning(self, response: Any) -> None:
+        """Surface the model's thinking and narration for this turn (M9.4).
+
+        Records one ``agent.reasoning`` event per turn so the live view and report
+        show the investigation in plain language, not just a stream of tool calls.
+        ``reasoning`` is the provider's separate thinking channel (when it has one);
+        ``narration`` is the assistant's own words. Both are redacted (a model may
+        quote APK secrets) and capped; the full text is also in the call transcript.
+        """
+        reasoning = (getattr(response, "reasoning", "") or "").strip()
+        narration = (response.content or "").strip()
+        if not reasoning and not narration:
+            return
+        data: dict[str, Any] = {}
+        if reasoning:
+            data["reasoning"] = _clip(redact(reasoning).text, REASONING_MAX)
+        if narration:
+            data["narration"] = _clip(redact(narration).text, REASONING_MAX)
+        self._event("agent.reasoning", "ok", **data)
+
     def _loop(self, messages: list[Message]) -> tuple[StopReason, str]:
         """Model/tool turns until a stop condition. Shared by the root and workers."""
         idle = 0
@@ -1362,6 +1385,7 @@ class SupervisedAgent:
                 return StopReason.PROVIDER_ERROR, f"{e.kind.value}: {e}"
             self._result.steps += 1
             messages.append(Message(Role.ASSISTANT, response.content, tool_calls=response.tool_calls))
+            self._record_reasoning(response)
             self._record_reply(response.content)
 
             if not response.tool_calls:
@@ -1541,6 +1565,7 @@ class SupervisedAgent:
             self._event("agent.closing_skipped", "skipped", reason=str(e))
             return
         self._result.steps += 1
+        self._record_reasoning(response)
         for call in response.tool_calls:
             self._dispatch(call, closing=True)
 

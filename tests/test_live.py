@@ -346,7 +346,9 @@ def test_operator_message_and_agent_reply_show_in_the_addressed_agents_timeline(
     texts = [e["text"] for e in snapshot(state)["agents"][0]["timeline"]]
     assert "received your message" in texts
     assert "replies: Understood: I will look at the WebView settings next." in texts
-    assert not any("unrelated narration" in t for t in texts)  # only the answering turn is kept
+    # M9.4: every turn's narration is now surfaced as a "thinks" line (reasoning visibility),
+    # in addition to the dedicated "replies:" line for the answer to an operator instruction.
+    assert any(t == "thinks: unrelated narration" for t in texts)
 
 
 def test_a_message_to_all_agents_shows_in_every_agents_timeline(state) -> None:
@@ -359,3 +361,26 @@ def test_a_message_to_all_agents_shows_in_every_agents_timeline(state) -> None:
     agents = _agents_and_timelines(state.events(), workers, None)
     for ag in agents:
         assert [e["text"] for e in ag["timeline"]] == ["operator: stay on static analysis"]
+
+
+def test_reasoning_event_shows_as_a_thinks_line_in_timeline_and_feed() -> None:
+    from droidreaver.assessment.live import _feed_line, _timeline_line
+    from droidreaver.assessment.models import Event
+
+    e = Event(session_id="s", actor="root", action="agent.reasoning", result="ok",
+              data={"reasoning": "The manifest marks the app debuggable, so I will confirm it.",
+                    "narration": "Checking the manifest."})
+    line = _timeline_line(e)
+    assert line["kind"] == "thinks" and line["text"].startswith("thinks:")
+    assert "debuggable" in line["text"]
+    assert _feed_line(e).startswith("thinks:")
+
+
+def test_reasoning_falls_back_to_narration_when_no_thinking_channel() -> None:
+    from droidreaver.assessment.live import _timeline_line
+    from droidreaver.assessment.models import Event
+
+    e = Event(session_id="s", actor="root", action="agent.reasoning", result="ok",
+              data={"narration": "Looking at exported components next."})
+    line = _timeline_line(e)
+    assert line["kind"] == "thinks" and "exported components" in line["text"]

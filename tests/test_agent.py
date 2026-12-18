@@ -136,6 +136,29 @@ def test_full_run_records_evidence_backed_observations(state) -> None:
     assert actions.count("model.call") == 4 and "agent.started" in actions and "agent.stopped" in actions
 
 
+def test_reasoning_and_narration_are_recorded_and_redacted(state) -> None:
+    apk = _apk(state)
+    script = [
+        Reply(reasoning=f"Plan: inspect the manifest. I noticed the key {API_KEY} earlier.",
+              content="First I'll look at the manifest.",
+              tool_calls=(_call("apk_manifest", 1, apk=apk),)),
+        Reply(tool_calls=(_call("finish", 2, summary="done"),)),
+    ]
+    agent, _ = _agent(state, script)
+    agent.run()
+
+    events = state.events(action="agent.reasoning")
+    assert events, "each turn's reasoning should be recorded"
+    data = events[0].data
+    assert "manifest" in (data.get("reasoning", "") + data.get("narration", ""))
+    assert data.get("narration") == "First I'll look at the manifest."
+    # a secret the model echoes in its thinking is redacted before it is stored
+    blob = json.dumps([e.data for e in events])
+    assert API_KEY not in blob and "[REDACTED:google-api-key]" in blob
+    # the empty finish turn (no text) records nothing
+    assert all(e.data.get("reasoning") or e.data.get("narration") for e in events)
+
+
 def test_secrets_from_the_target_never_reach_the_provider(state) -> None:
     agent, provider = _agent(state, _happy_script(_apk(state)))
     agent.run()
