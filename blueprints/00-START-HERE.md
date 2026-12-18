@@ -23,6 +23,7 @@ This package describes what DroidReaver is evolving into and the constraints tha
 | `13-TESTING-AND-EVALUATION.md` | Regression tests and quality measurement |
 | `14-DECISIONS-AND-OPEN-QUESTIONS.md` | Agreed decisions versus unresolved implementation choices |
 | `15-M0-GAP-ANALYSIS.md` | Repository audit, gap analysis, first change and pending decisions (living status) |
+| `16-AUTONOMOUS-AGENT.md` | M9 direction: autonomous operator of the full arsenal — agreed design and slicing |
 
 ## How to use this package
 
