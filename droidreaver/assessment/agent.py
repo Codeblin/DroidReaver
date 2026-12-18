@@ -65,6 +65,7 @@ from droidreaver.assessment.depth import AREAS, CoverageStatus, profile_for
 from droidreaver.assessment.adapters.device_tools import latest_probes
 from droidreaver.assessment.gateway import ACTIVE_STATUSES, ToolGateway, get_spec
 from droidreaver.assessment.llm import AccountedModel, SessionInactive
+from droidreaver.assessment.redact import redact
 from droidreaver.assessment.models import (
     ATTACHMENT_KIND,
     ApprovalStatus,
@@ -585,6 +586,9 @@ def _approval_rules(state: SessionState) -> str:
 
 
 OPERATOR_INSTRUCTION = "operator.instruction"
+OPERATOR_REPLY_ASK = ("Before your tool calls, answer the operator in one or two plain sentences: what you will do "
+                      "about this instruction (or why you cannot, within scope). The operator sees that text.")
+REPLY_MAX = 600
 
 
 def _operator_instructions(state: SessionState, actor: str) -> list[str]:
@@ -594,12 +598,17 @@ def _operator_instructions(state: SessionState, actor: str) -> list[str]:
     note can be injected into a running agent (the live view's per-agent input).
     The event result holds the target actor ("root", a worker ID, or "all").
     """
+    return [text for _seq, _target, text in _operator_notes(state, actor)]
+
+
+def _operator_notes(state: SessionState, actor: str) -> list[tuple[int, str, str]]:
+    """``(event seq, target, text)`` of the operator notes for ``actor``, oldest first."""
     out = []
     for e in state.events(action=OPERATOR_INSTRUCTION):
         if e.result in (actor, "all"):
             text = (e.data or {}).get("text", "").strip()
             if text:
-                out.append(text)
+                out.append((e.seq or 0, e.result, text))
     return out
 
 
@@ -772,7 +781,8 @@ class SupervisedAgent:
         self._inactive = ""  # set when the root cancels the run because the session left the running state
         self._result = RunResult(StopReason.MAX_STEPS, SessionStatus.RUNNING, 0)
         # Operator steer notes already in the opening briefing; new ones are injected mid-run (live view input).
-        self._instructions_seen = len(_operator_instructions(state, actor))
+        self._instructions_seen = {seq for seq, _t, _x in _operator_notes(state, actor)}
+        self._reply_due = False  # the next response answers an operator instruction
 
     @property
     def delegation(self) -> bool:
@@ -1303,11 +1313,27 @@ class SupervisedAgent:
         note is stored as an append-only event and injected here as a user message
         before the next model call, so the agent reacts to it at its next step.
         """
-        instrs = _operator_instructions(self.state, self.actor)
-        for text in instrs[self._instructions_seen:]:
-            messages.append(Message(Role.USER, f"Operator instruction (follow it within scope): {text}"))
+        for seq, _target, text in _operator_notes(self.state, self.actor):
+            if seq in self._instructions_seen:
+                continue
+            self._instructions_seen.add(seq)
+            messages.append(Message(Role.USER, f"Operator instruction (follow it within scope): {text}\n"
+                                    f"{OPERATOR_REPLY_ASK}"))
             self._event("operator.instruction_received", "ok", text=_clip(text, 200))
-        self._instructions_seen = len(instrs)
+            self._reply_due = True
+
+    def _record_reply(self, content: str) -> None:
+        """Store the agent's answer to an operator instruction, so the live view shows it.
+
+        Only the turn right after an instruction is recorded (not every turn's text);
+        it is redacted like outgoing text, since a model may quote APK secrets.
+        """
+        if not self._reply_due:
+            return
+        self._reply_due = False
+        text = (content or "").strip()
+        if text:
+            self._event("operator.reply", "ok", text=_clip(redact(text).text, REPLY_MAX))
 
     def _loop(self, messages: list[Message]) -> tuple[StopReason, str]:
         """Model/tool turns until a stop condition. Shared by the root and workers."""
@@ -1336,6 +1362,7 @@ class SupervisedAgent:
                 return StopReason.PROVIDER_ERROR, f"{e.kind.value}: {e}"
             self._result.steps += 1
             messages.append(Message(Role.ASSISTANT, response.content, tool_calls=response.tool_calls))
+            self._record_reply(response.content)
 
             if not response.tool_calls:
                 idle += 1
@@ -1592,6 +1619,10 @@ class WorkerAgent(SupervisedAgent):
             calls=root._calls,
         )
         self.unavailable_tools = root.unavailable_tools
+        # A worker may wait for a pool slot after it was created: a note addressed to it in
+        # that time is still for it. Only notes to "all" from before it existed are skipped.
+        self._instructions_seen = {seq for seq, target, _x in _operator_notes(state, worker["id"])
+                                   if target == "all"}
 
     def _finish_block(self) -> tuple[str | None, list[str]]:
         """Workers consolidate only their assigned areas; the root owns whole-run consolidation,

@@ -745,3 +745,102 @@ def test_engage_view_runs_a_real_session_on_its_worker_thread(state) -> None:
     finally:
         source.close()
     assert state.session().status is SessionStatus.COMPLETED
+
+
+def test_operator_reply_is_redacted_and_asked_for(state) -> None:
+    from droidreaver.assessment.agent import OPERATOR_INSTRUCTION
+    from droidreaver.assessment.models import Event
+
+    apk = _apk(state)
+    key = "AKIA" + "ABCDEFGHIJKLMNOP"  # built at runtime: no literal secret in the repo
+
+    def send_note(_req):
+        state.add_event(Event(session_id=state.session().id, actor="operator",
+                              action=OPERATOR_INSTRUCTION, result="root", data={"text": "what key did you see?"}))
+        return Reply(tool_calls=(_call("apk_inventory", 1, apk=apk),))
+
+    script = [send_note, Reply(content=f"I saw {key} in strings.xml.", tool_calls=(_call("finish", 2, summary="d"),))]
+    agent, provider = _agent(state, script)
+    agent.run()
+
+    injected = [m.content for m in provider.requests[1].messages if "what key did you see?" in m.content]
+    assert injected and "answer the operator" in injected[0]
+    [reply] = state.events(action="operator.reply")
+    assert key not in reply.data["text"] and "[REDACTED:aws-access-key]" in reply.data["text"]
+
+
+def test_a_queued_worker_still_gets_a_note_sent_to_it_before_it_started(state) -> None:
+    """A worker that waits for a pool slot must not skip notes addressed to it meanwhile."""
+    from droidreaver.assessment.agent import OPERATOR_INSTRUCTION, WorkerAgent
+    from droidreaver.assessment.models import Event
+
+    agent, _ = _agent(state, [])
+    add = lambda target, text: state.add_event(Event(  # noqa: E731
+        session_id=state.session().id, actor="operator", action=OPERATOR_INSTRUCTION,
+        result=target, data={"text": text}))
+    add("all", "old note for everyone")
+    add("w-x", "note for the queued worker")
+    worker = {"id": "w-x", "max_steps": 3, "objective": "o", "areas": [], "skills": [], "context": []}
+    w = WorkerAgent(agent, worker)
+    messages: list = []
+    w._inject_instructions(messages)
+    texts = [m.content for m in messages]
+    assert any("note for the queued worker" in t for t in texts)
+    assert not any("old note for everyone" in t for t in texts)
+
+
+def test_engage_view_shows_the_operators_message_and_the_agents_answer(state) -> None:
+    """Regression (live engage run): text typed to an agent never appeared and no answer came back.
+
+    End to end over a real session: the view's input stores the note, the running agent
+    reads it at its next step and answers, and both land in the conversation pane.
+    """
+    import asyncio
+    import time
+
+    tui = pytest.importorskip("droidreaver.assessment.tui")
+    if not tui.available():
+        pytest.skip("textual (the ui extra) is not installed")
+    from droidreaver.assessment.agent import OPERATOR_INSTRUCTION
+
+    apk = _apk(state)
+
+    def wait_for_note(_req):
+        for _ in range(400):  # the agent's own connection; the view writes through another one
+            if state.events(action=OPERATOR_INSTRUCTION):
+                break
+            time.sleep(0.01)
+        return Reply(tool_calls=(_call("apk_inventory", 1, apk=apk),))
+
+    script = [
+        wait_for_note,
+        Reply(content="On it: checking the WebViews next.", tool_calls=(_call("finish", 2, summary="done"),)),
+    ]
+    agent, _ = _agent(state, script)
+    source = tui.RealSource(state.dir)
+
+    def painted(app) -> str:
+        return " | ".join(f"{' '.join(sorted(w.classes))}:{w.body}" for w in app.query(tui.ChatMessage))
+
+    async def scenario() -> None:
+        app = tui.EngageApp(source, worker=agent.run, close_when_worker_done=False, poll_interval=0.05)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            app.query_one("#message", tui.ChatInput).text = "check the webviews"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert "user:check the webviews" in painted(app)  # echoed at once, as YOU
+            for _ in range(500):
+                await asyncio.sleep(0.02)
+                if not app._worker_running:
+                    break
+            await asyncio.sleep(0.15)  # a few more polls
+            await pilot.pause()
+            assert app._worker_exc is None, repr(app._worker_exc)
+            assert "On it: checking the WebViews next." in painted(app)
+            app.exit()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        source.close()
