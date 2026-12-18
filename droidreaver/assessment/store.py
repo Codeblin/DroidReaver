@@ -452,7 +452,12 @@ class SessionState:
     def __init__(self, session_dir: Path) -> None:
         self.dir = session_dir
         self.artifacts_dir = session_dir / ARTIFACTS_DIR
-        self._conn = sqlite3.connect(session_dir / DB_NAME, timeout=BUSY_TIMEOUT_S, isolation_level=None)
+        # check_same_thread=False: the engage view opens the session in the main thread
+        # and runs the agent on its own thread. The handle moves to that thread; the
+        # main thread does not use it until the run ends, so it is never used by two
+        # threads at once. Parallel workers open their own connections.
+        self._conn = sqlite3.connect(session_dir / DB_NAME, timeout=BUSY_TIMEOUT_S, isolation_level=None,
+                                     check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
         # Parallel workers each hold a connection. In WAL mode readers never block the

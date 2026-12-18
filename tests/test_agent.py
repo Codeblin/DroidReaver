@@ -690,3 +690,58 @@ def test_operator_instruction_is_injected_mid_run(state) -> None:
     assert any("check the webviews" in m.content for m in second.messages if m.role is Role.USER)
     assert _operator_instructions(state, "root") == ["check the webviews"]
     assert [e for e in state.events(action="operator.instruction_received")]
+
+
+# -- worker thread (engage live view) --------------------------------------------
+
+
+def test_a_run_on_a_worker_thread_uses_the_state_opened_by_the_main_thread(state) -> None:
+    # The engage view opens the session in the main thread and runs the agent on its
+    # own thread. Regression: the connection refused use from another thread.
+    import threading
+
+    agent, _ = _agent(state, _happy_script(_apk(state)))
+    out: dict = {}
+
+    def work() -> None:
+        try:
+            out["result"] = agent.run()
+        except BaseException as e:  # noqa: BLE001 - surfaced below
+            out["error"] = e
+
+    t = threading.Thread(target=work, name="engage-run")
+    t.start()
+    t.join(timeout=30)
+    assert not t.is_alive()
+    assert "error" not in out, repr(out.get("error"))
+    assert out["result"].reason is StopReason.FINISHED
+    assert state.session().status is SessionStatus.COMPLETED  # main thread reads it back
+    assert len(state.observations()) == 2
+
+
+def test_engage_view_runs_a_real_session_on_its_worker_thread(state) -> None:
+    # The path that crashed: `engage` without --plain, the Textual view over a real
+    # session, with the agent as the view's worker.
+    import asyncio
+
+    tui = pytest.importorskip("droidreaver.assessment.tui")
+    if not tui.available():
+        pytest.skip("textual (the ui extra) is not installed")
+    agent, _ = _agent(state, _happy_script(_apk(state)))
+    source = tui.RealSource(state.dir)
+
+    async def scenario() -> None:
+        app = tui.EngageApp(source, worker=agent.run, close_when_worker_done=True, poll_interval=0.05)
+        async with app.run_test(size=(120, 40)):
+            for _ in range(500):
+                await asyncio.sleep(0.02)
+                if not app._worker_running:
+                    break
+        assert app._worker_exc is None, repr(app._worker_exc)
+        assert app.result.reason is StopReason.FINISHED
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        source.close()
+    assert state.session().status is SessionStatus.COMPLETED

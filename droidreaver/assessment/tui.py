@@ -865,6 +865,12 @@ def run_session(session_dir: Any, *, worker: Callable[[], Any], cancel: Any = No
     try:
         app = EngageApp(source, worker=worker, cancel=cancel, close_when_worker_done=True)
         app.run()
+        if app._thread is not None and app._thread.is_alive():
+            # The view ended before the run did (e.g. it crashed): stop the run and wait,
+            # so the caller never closes the session while the agent still uses it.
+            if cancel is not None:
+                cancel.cancel("live view closed")
+            app._thread.join()
         if app._worker_exc is not None:
             raise app._worker_exc
         return app.result
