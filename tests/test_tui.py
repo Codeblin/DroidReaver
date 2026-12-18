@@ -235,3 +235,67 @@ def test_worker_result_closes_the_app() -> None:
         assert app.result == "RESULT"
 
     _run(scenario())
+
+
+def _activity_text(app) -> str:
+    from rich.text import Text
+
+    rendered = app.query_one("#activity", tui.Static).render()
+    return rendered.plain if isinstance(rendered, Text) else str(rendered)
+
+
+def test_findings_panel_toggles_and_lists_every_finding() -> None:
+    async def scenario() -> None:
+        world = _world()  # has one finding, f-0001
+        world.findings.append({"id": "f-0002", "state": "confirmed", "severity": "medium",
+                               "suggested_severity": None, "review": "reviewed",
+                               "title": "Cleartext traffic permitted"})
+        app = tui.EngageApp(world, close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            # hidden by default: the conversation shows, the findings panel does not
+            assert app.query_one("#findings").display is False
+            assert app.query_one("#conversation").display is True
+            await pilot.click("#findings-toggle")
+            await pilot.pause()
+            assert app.query_one("#findings").display is True
+            assert app.query_one("#conversation").display is False
+            assert len(app.query(tui.FindingRow)) == 2  # every finding is listed
+            # toggling back restores the conversation
+            await pilot.press("ctrl+f")
+            await pilot.pause()
+            assert app.query_one("#findings").display is False
+            assert app.query_one("#conversation").display is True
+            app.exit()
+
+    _run(scenario())
+
+
+def test_activity_line_shows_working_while_the_run_is_live() -> None:
+    async def scenario() -> None:
+        app = tui.EngageApp(_world(), close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            assert "working" in _activity_text(app)
+            app.exit()
+
+    _run(scenario())
+
+
+def test_view_stays_open_and_shows_completion_when_the_run_ends() -> None:
+    # Regression for the operator's request: the session must not close itself; it
+    # stays open after the worker finishes so the whole run can be reviewed.
+    async def scenario() -> None:
+        app = tui.EngageApp(_world(), worker=lambda: "RESULT", close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            for _ in range(50):
+                await pilot.pause()
+                if app._worker_done:
+                    break
+            assert app._worker_done is True
+            assert app.is_running  # did NOT auto-exit
+            assert "Ctrl+Q" in _activity_text(app)
+            app.exit()
+        assert app.result == "RESULT"  # the worker's result is still captured on quit
+
+    _run(scenario())

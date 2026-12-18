@@ -190,6 +190,55 @@ ToolEvent > Contents {
     padding: 1 1;
 }
 
+/* -- findings toggle button + panel ------------------------------------------ */
+
+#findings-toggle {
+    width: auto;
+    height: 1;
+    min-width: 12;
+    margin-left: 1;
+    border: none;
+    background: #1f2a3a;
+    color: #c9d1d9;
+}
+#findings-toggle:hover {
+    background: #2a394d;
+}
+
+#findings {
+    height: 1fr;
+    padding: 1 2;
+    background: #0b0e14;
+    scrollbar-size-vertical: 1;
+    scrollbar-background: #0b0e14;
+    scrollbar-color: #273040;
+    scrollbar-color-hover: #3a4454;
+}
+FindingRow {
+    height: auto;
+    width: 1fr;
+    margin: 0 0 1 0;
+    padding: 1 2;
+    background: #121926;
+    border: round #273040;
+}
+FindingRow:hover {
+    border: round #3a4454;
+    background: #151d2b;
+}
+#findings-empty {
+    color: #6e7681;
+    padding: 1 1;
+}
+
+/* A persistent status line under the conversation: 'working...' while live, or a
+   'run complete' banner once the run ends (the view then stays open for review). */
+#activity {
+    height: 1;
+    padding: 0 1;
+    background: #0d1118;
+}
+
 /* -- command composer -------------------------------------------------------- */
 
 #composer {

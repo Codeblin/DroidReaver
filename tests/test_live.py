@@ -384,3 +384,25 @@ def test_reasoning_falls_back_to_narration_when_no_thinking_channel() -> None:
               data={"narration": "Looking at exported components next."})
     line = _timeline_line(e)
     assert line["kind"] == "thinks" and "exported components" in line["text"]
+
+
+def test_tool_timeline_carries_the_tool_summary_as_detail() -> None:
+    """The live view shows what a tool actually did/returned, not only its status."""
+    from droidreaver.assessment.live import _timeline_line
+    from droidreaver.assessment.models import Event
+
+    e = Event(session_id="s", actor="root", action="tool.invoked", result="ok",
+              data={"tool": "apk.manifest", "summary": "read AndroidManifest.xml: 3 exported activities"})
+    line = _timeline_line(e)
+    assert line["kind"] == "tool"
+    assert line["text"] == "apk.manifest -> ok"
+    assert line["detail"] == "read AndroidManifest.xml: 3 exported activities"
+
+
+def test_tool_timeline_has_no_detail_when_there_is_no_summary() -> None:
+    from droidreaver.assessment.live import _timeline_line
+    from droidreaver.assessment.models import Event
+
+    e = Event(session_id="s", actor="root", action="tool.invoked", result="ok",
+              data={"tool": "apk.manifest"})
+    assert "detail" not in _timeline_line(e)

@@ -318,6 +318,15 @@ def test_missing_required_param(state) -> None:
     assert "missing required parameter: apk" in r.summary
 
 
+def test_tool_invoked_event_carries_the_summary(state, fake_tools) -> None:
+    """The live view reads the tool summary from the event to show what ran."""
+    r = ToolGateway(state, prereq_check=_ok_prereqs).invoke("test.echo", {"n": 2})
+    assert r.status is ToolStatus.OK
+    ev = state.events(action="tool.invoked")[-1]
+    assert ev.correlation_id == r.invocation_id
+    assert ev.data.get("summary") == r.summary == "echoed"
+
+
 def test_device_outside_scope_is_denied(state, fake_tools) -> None:
     g = ToolGateway(state, prereq_check=_ok_prereqs)
     denied = g.invoke("test.echo", {"device": "attacker-phone"})

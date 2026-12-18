@@ -159,6 +159,19 @@ def test_reasoning_and_narration_are_recorded_and_redacted(state) -> None:
     assert all(e.data.get("reasoning") or e.data.get("narration") for e in events)
 
 
+def test_system_prompt_requires_per_turn_narration() -> None:
+    """The operator watches live, so the agent must narrate every turn in plain
+    language (not just emit tool calls)."""
+    from droidreaver.assessment.agent import SYSTEM_PROMPT, WORKER_SYSTEM_PROMPT
+
+    for prompt in (SYSTEM_PROMPT, WORKER_SYSTEM_PROMPT):
+        # collapse whitespace so wrapped phrases still match
+        low = " ".join(prompt.lower().split())
+        assert "narrate every turn" in low
+        assert "watches" in low or "watching" in low
+        assert "never leave the content empty" in low
+
+
 def test_secrets_from_the_target_never_reach_the_provider(state) -> None:
     agent, provider = _agent(state, _happy_script(_apk(state)))
     agent.run()

@@ -131,9 +131,17 @@ def _timeline_line(e) -> dict[str, Any] | None:
         text = d.get("reasoning") or d.get("narration") or ""
         return {"kind": "thinks", "text": f"thinks: {_cap(text, 600)}"}
     if a == "tool.invoked":
-        return {"kind": "tool", "text": f"{d.get('tool', '?')} -> {e.result}"}
+        line: dict[str, Any] = {"kind": "tool", "text": f"{d.get('tool', '?')} -> {e.result}"}
+        detail = _cap(d.get("summary"), 400)
+        if detail:
+            line["detail"] = detail
+        return line
     if a == "tool.denied":
-        return {"kind": "tool", "text": f"{d.get('tool', '?')} denied ({d.get('error_category') or 'policy'})"}
+        line = {"kind": "tool", "text": f"{d.get('tool', '?')} denied ({d.get('error_category') or 'policy'})"}
+        detail = _cap(d.get("summary"), 400)
+        if detail:
+            line["detail"] = detail
+        return line
     if a == "observation.recorded":
         return {"kind": "tell", "text": f"notes: {_cap(d.get('title'), 120)}"}
     if a == "finding.proposed":

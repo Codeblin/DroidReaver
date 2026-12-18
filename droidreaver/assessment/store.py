@@ -769,6 +769,9 @@ class SessionState:
                     correlation_id=result.invocation_id,
                     data={
                         "tool": result.tool,
+                        # A short human summary of what the call did/returned, so the live
+                        # view can show the operator what was executed, not just a status.
+                        "summary": (result.summary or "")[:400],
                         "error_category": result.error_category.value
                         if result.error_category
                         else None,
