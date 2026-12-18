@@ -34,3 +34,9 @@ tools = ["ghidra", "wireshark", "burp-suite", "httptoolkit"]
 # input_per_mtok = 0.6
 # cached_input_per_mtok = 0.11
 # output_per_mtok = 2.2
+#
+# # Operator skills: extra skill files (*.toml, same format as the built-in ones)
+# # from folders outside the package. Checked like built-in skills; an invalid file
+# # stops the run. List them with: droidreaver session skills
+# [skills]
+# dirs = ["~/droidreaver-skills"]
