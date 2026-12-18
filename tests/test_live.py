@@ -133,8 +133,11 @@ def test_run_in_a_terminal_uses_the_live_view(env, monkeypatch) -> None:
     [sid_] = store.list_ids()
     _finish_script(script)
     buf = io.StringIO()
+    # legacy_windows=False so rich uses the ANSI alt-screen sequence on every
+    # platform; a legacy Windows console would switch buffers via the Win32 API
+    # and never emit \x1b[?1049h, which is what we assert on here.
     monkeypatch.setattr(session_cli, "console", Console(file=buf, force_terminal=True, width=140,
-                                                        color_system=None))
+                                                        color_system=None, legacy_windows=False))
     r = _cli("session", "run", sid_, "--yes")
     assert r.exit_code == 0, r.output
     out = buf.getvalue()
@@ -181,8 +184,10 @@ def test_run_plain_keeps_the_spinner_output(env, monkeypatch, flag) -> None:
     [sid_] = store.list_ids()
     _finish_script(script)
     buf = io.StringIO()
+    # legacy_windows=False so "no alt-screen" is a real check (ANSI available) and
+    # not trivially true because a legacy Windows console never emits the sequence.
     monkeypatch.setattr(session_cli, "console", Console(file=buf, force_terminal=True, width=140,
-                                                        color_system=None))
+                                                        color_system=None, legacy_windows=False))
     r = _cli("session", "run", sid_, "--yes", flag)
     assert r.exit_code == 0, r.output
     out = buf.getvalue()
