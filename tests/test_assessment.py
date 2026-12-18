@@ -318,6 +318,26 @@ def test_missing_required_param(state) -> None:
     assert "missing required parameter: apk" in r.summary
 
 
+def test_tool_invoked_event_carries_the_summary_and_args(state, fake_tools) -> None:
+    """The live view reads the tool summary and args from the event to show what ran."""
+    r = ToolGateway(state, prereq_check=_ok_prereqs).invoke("test.echo", {"n": 2})
+    assert r.status is ToolStatus.OK
+    ev = state.events(action="tool.invoked")[-1]
+    assert ev.correlation_id == r.invocation_id
+    assert ev.data.get("summary") == r.summary == "echoed"
+    assert ev.data.get("args") == "n=2"
+
+
+def test_arg_preview_is_a_compact_bounded_kv() -> None:
+    from droidreaver.assessment.store import _arg_preview
+
+    assert _arg_preview({"cmd": "pm list packages", "device": "emulator-5554"}) == (
+        "cmd=pm list packages  device=emulator-5554")
+    assert _arg_preview({}) == ""
+    assert _arg_preview({"nested": {"a": 1}, "empty": "", "none": None}) == ""  # skips non-scalars/blanks
+    assert len(_arg_preview({"path": "x" * 500})) <= 140  # bounded
+
+
 def test_device_outside_scope_is_denied(state, fake_tools) -> None:
     g = ToolGateway(state, prereq_check=_ok_prereqs)
     denied = g.invoke("test.echo", {"device": "attacker-phone"})

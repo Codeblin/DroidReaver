@@ -155,39 +155,81 @@ ChatMessage {
 }
 ChatMessage.user     { border: round #2b4b73; background: #0f1826; }
 ChatMessage.root     { border: round #1f4f49; background: #0e1a1c; }
+ChatMessage.thinks   { border: round #1f4f49; background: #0e1a1c; }
 ChatMessage.delegation { border: round #3b3470; background: #141222; }
 ChatMessage.agent    { border: round #2b3545; background: #121926; }
-ChatMessage.finding  { border: round #1f5a33; background: #0e1d13; }
-ChatMessage.approval { border: round #6b5212; background: #1c1709; }
-ChatMessage.error    { border: round #7a2b28; background: #1d1111; }
 
-/* Tool executions collapse to a one-line summary and expand on click. */
-ToolEvent {
+/* Nested sub-steps (tool runs, observations, findings, coverage, approvals): compact
+   icon lines indented under the preceding narration, joined by a left connector so a
+   turn reads as one grouped block (like a tree). */
+StepLine {
     height: auto;
     width: 1fr;
-    margin: 0 0 1 0;
-    background: #0f1a1c;
-    border: round #1f4f49;
-    padding: 0;
-}
-ToolEvent > CollapsibleTitle {
-    color: #2dd4bf;
-    text-style: bold;
+    margin: 0 0 0 2;
     padding: 0 1;
-    background: #0f1a1c;
+    border-left: wide #273040;
 }
-ToolEvent > CollapsibleTitle:hover {
-    background: #13262a;
-}
-ToolEvent > Contents {
-    padding: 0 2 1 2;
-    background: #0b1416;
-    color: #c9d1d9;
-}
+StepLine.tool        { border-left: wide #1f4f49; }
+StepLine.observation { border-left: wide #2b4b73; }
+StepLine.finding     { border-left: wide #6b5212; }
+StepLine.approval    { border-left: wide #6b5212; }
+StepLine.coverage    { border-left: wide #273040; }
+StepLine.error       { border-left: wide #7a2b28; }
+/* a little breathing room after the last sub-step of a group is handled by the next
+   heading's own top margin; keep sub-steps tight so a group stays visually together. */
 
 #conv-empty {
     color: #6e7681;
     padding: 1 1;
+}
+
+/* -- findings toggle button + panel ------------------------------------------ */
+
+#findings-toggle {
+    width: auto;
+    height: 1;
+    min-width: 12;
+    margin-left: 1;
+    border: none;
+    background: #1f2a3a;
+    color: #c9d1d9;
+}
+#findings-toggle:hover {
+    background: #2a394d;
+}
+
+#findings {
+    height: 1fr;
+    padding: 1 2;
+    background: #0b0e14;
+    scrollbar-size-vertical: 1;
+    scrollbar-background: #0b0e14;
+    scrollbar-color: #273040;
+    scrollbar-color-hover: #3a4454;
+}
+FindingRow {
+    height: auto;
+    width: 1fr;
+    margin: 0 0 1 0;
+    padding: 1 2;
+    background: #121926;
+    border: round #273040;
+}
+FindingRow:hover {
+    border: round #3a4454;
+    background: #151d2b;
+}
+#findings-empty {
+    color: #6e7681;
+    padding: 1 1;
+}
+
+/* A persistent status line under the conversation: 'working...' while live, or a
+   'run complete' banner once the run ends (the view then stays open for review). */
+#activity {
+    height: 1;
+    padding: 0 1;
+    background: #0d1118;
 }
 
 /* -- command composer -------------------------------------------------------- */

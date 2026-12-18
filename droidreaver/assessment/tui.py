@@ -28,6 +28,7 @@ optional extra (``pip install droidreaver[ui]``); ``available()`` reports it.
 from __future__ import annotations
 
 import threading
+import time
 from typing import Any, Callable, Optional
 
 try:  # textual is an optional extra (droidreaver[ui])
@@ -37,7 +38,7 @@ try:  # textual is an optional extra (droidreaver[ui])
     from textual.containers import Horizontal, Vertical, VerticalScroll
     from textual.message import Message
     from textual.reactive import reactive
-    from textual.widgets import Button, Collapsible, Footer, ProgressBar, Rule, Static, TextArea
+    from textual.widgets import Button, Footer, ProgressBar, Rule, Static, TextArea
 
     HAVE_TEXTUAL = True
 except Exception:  # noqa: BLE001 - any import problem means the extra is not usable
@@ -367,20 +368,58 @@ def _conv_header_renderable(ag: dict[str, Any]):
     return grid
 
 
+_SEVERITY_COLOUR = {"critical": RED, "high": RED, "medium": YELLOW, "low": BLUE, "info": MUTED}
+
+
+def _finding_renderable(f: dict[str, Any]):
+    """One finding row: a severity chip, the state, and the title."""
+    from rich.console import Group
+    from rich.table import Table
+    from rich.text import Text
+
+    sev = f.get("severity") or f.get("suggested_severity") or "info"
+    suggested = not f.get("severity") and bool(f.get("suggested_severity"))
+    colour = _SEVERITY_COLOUR.get(sev, MUTED)
+    head = Table.grid()
+    head.add_column()
+    head.add_column()
+    label = (sev.upper() + (" (suggested)" if suggested else ""))
+    head.add_row(Text(f" {label} ", style=f"bold #06120f on {colour}"),
+                 Text(f"  {f.get('state', '')}   {f.get('id', '')}", style=MUTED))
+    return Group(head, Text(f.get("title") or "(no title)", style=TEXT))
+
+
 # -- unified conversation: merge every agent's timeline into one ordered stream ---------
 
 # kind -> (css class, source-label style accent)
 _MSG_ACCENT = {
-    "user": BLUE, "root": TEAL, "delegation": PURPLE, "agent": MUTED,
-    "finding": GREEN, "approval": YELLOW, "error": RED, "tool": TEAL,
+    "user": BLUE, "root": TEAL, "thinks": TEAL, "delegation": PURPLE, "agent": MUTED,
+    "finding": YELLOW, "approval": YELLOW, "error": RED, "tool": TEAL,
+    "observation": BLUE, "coverage": GREEN,
 }
 
 
 # css kind -> short human tag shown in a message's header
 _KIND_TAG = {
-    "user": "instruction", "root": "reasoning", "delegation": "delegation",
+    "user": "instruction", "root": "reasoning", "thinks": "thinking", "delegation": "delegation",
     "agent": "message", "finding": "finding", "approval": "approval request",
-    "error": "error", "tool": "tool call",
+    "error": "error", "tool": "tool call", "observation": "observation", "coverage": "coverage",
+}
+
+# The css kinds rendered as nested sub-steps (an icon line under the narration heading,
+# with a vertical connector), vs. the heading kinds rendered as full-width cards.
+_SUBSTEP_KINDS = frozenset({"tool", "error", "finding", "observation", "coverage", "approval"})
+
+# sub-step css kind -> (icon, colour). ASCII-free but widely supported in modern terminals
+# (the Claude Code app renders these); a status word always follows, so meaning survives
+# even where a glyph does not.
+_STEP_ICON = {
+    "tool": ("\u2713", GREEN),         # check
+    "error": ("\u2717", RED),          # ballot x
+    "finding": ("\u26a0", YELLOW),     # warning
+    "observation": ("\u2139", BLUE),   # info
+    "coverage": ("\u2713", MUTED),     # check (muted)
+    "approval": ("\u26a0", YELLOW),    # warning
 }
 
 
@@ -392,7 +431,8 @@ def _conversation_entries(snap: dict[str, Any]) -> list[dict[str, Any]]:
         aid = ag.get("id")
         for e in ag.get("timeline", []):
             entries.append({"seq": e.get("seq", 0), "actor": aid, "label": label,
-                            "kind": e.get("kind"), "text": e.get("text") or ""})
+                            "kind": e.get("kind"), "text": e.get("text") or "",
+                            "detail": e.get("detail") or "", "status": e.get("status") or ""})
     entries.sort(key=lambda x: (x["seq"], str(x["actor"])))
     return entries
 
@@ -406,31 +446,53 @@ def _badge_text(css_kind: str, label: str) -> str:
     if css_kind == "user":
         return "YOU"
     if css_kind in ("root", "delegation"):
-        return "ROOT"
+        return "Orchestrator"
     return label
 
 
+def _strip_prefix(text: str, *prefixes: str) -> str:
+    for p in prefixes:
+        if text.startswith(p):
+            return text[len(p):].strip()
+    return text
+
+
 def _classify(entry: dict[str, Any]) -> tuple[str, str, str]:
-    """Return (css_kind, source_label, body) for a conversation entry."""
+    """Return (css_kind, source_label, body) for a conversation entry.
+
+    Heading kinds (user, thinks/root, delegation, agent) render as full-width cards;
+    the sub-step kinds (tool, observation, finding, coverage, approval, error) render as
+    nested icon lines under the preceding heading."""
     actor, label = entry["actor"], entry["label"]
     kind, text = entry.get("kind"), entry["text"]
     low = text.lower()
     is_root = actor in ("root", "ROOT")
 
     if kind == "tell" and text.startswith("operator:"):
-        return "user", "You", text[len("operator:"):].strip()
+        return "user", "You", _strip_prefix(text, "operator:")
+    # the agent's plain-language narration for the turn: the heading of the group
+    if kind == "thinks" or text.startswith("thinks:"):
+        return "thinks", label, _strip_prefix(text, "thinks:")
     if kind == "tool":
-        if "denied" in low or "error" in low:
-            return "error", f"{label} - tool", text
+        status = (entry.get("status") or "").lower()
+        if (status and status != "ok") or "denied" in low or "error" in low:
+            return "error", label, text
         return "tool", label, text
     if ("finding" in low) and kind in ("mark", "tell"):
         return "finding", label, text
     if kind == "ask":
         return "approval", label, text
+    if kind == "tell":
+        if text.startswith(("notes:", "observation:", "asks:")):
+            return "observation", label, text
+        if text.startswith("replies:"):
+            return "agent", label, _strip_prefix(text, "replies:")
+    if kind == "mark":
+        return "coverage", label, text
     if is_root:
         if text.startswith("Delegated"):
-            return "delegation", "ROOT - delegation", text
-        return "root", "ROOT", text
+            return "delegation", "Orchestrator - delegation", text
+        return "root", "Orchestrator", text
     return "agent", label, text
 
 
@@ -462,6 +524,21 @@ if HAVE_TEXTUAL:
         def on_click(self) -> None:
             self.post_message(self.Clicked(self._index))
 
+    class FindingRow(Static):
+        """One finding in the findings panel."""
+
+        class Clicked(Message):
+            def __init__(self, index: int) -> None:
+                self.index = index
+                super().__init__()
+
+        def __init__(self, index: int, renderable: Any = "") -> None:
+            super().__init__(renderable, id=f"finding-{index}", classes="finding-row")
+            self._index = index
+
+        def on_click(self) -> None:
+            self.post_message(self.Clicked(self._index))
+
     def _message_renderable(css_kind: str, badge: str, body: str, accent: str):
         from rich.console import Group
         from rich.table import Table
@@ -486,14 +563,28 @@ if HAVE_TEXTUAL:
             super().__init__(_message_renderable(css_kind, badge, body, accent),
                              id=f"msg-{key}", classes=css_kind)
 
-    class ToolEvent(Collapsible):
-        """A tool execution, collapsed to a one-line summary and expandable on click."""
+    def _step_renderable(css_kind: str, body: str, detail: str):
+        """One nested sub-step: an icon, the concrete action, and (for a tool) a dim line
+        with what it returned - so the operator sees what actually happened, inline."""
+        from rich.console import Group
+        from rich.text import Text
 
-        def __init__(self, key: str, summary: str, details: str) -> None:
-            # ASCII-safe toggle markers - the default arrow glyphs tofu on some
-            # Windows consoles.
-            super().__init__(Static(details), title=summary, collapsed=True, id=f"msg-{key}",
-                             collapsed_symbol="[+]", expanded_symbol="[-]")
+        icon, colour = _STEP_ICON.get(css_kind, ("\u2022", MUTED))
+        head = Text()
+        head.append(f"{icon} ", style=f"bold {colour}")
+        head.append(body, style=TEXT)
+        if detail:
+            return Group(head, Text(detail, style=DIM))
+        return head
+
+    class StepLine(Static):
+        """A nested sub-step under a narration heading: a tool run, observation, finding,
+        coverage mark or approval - shown as an icon line with a left connector."""
+
+        def __init__(self, key: str, css_kind: str, body: str, detail: str = "") -> None:
+            self.body = body  # plain text, for tests and copy
+            super().__init__(_step_renderable(css_kind, body, detail),
+                             id=f"msg-{key}", classes=f"substep {css_kind}")
 
     class ChatInput(TextArea):
         """Multiline composer: Enter sends, Shift+Enter (or Ctrl+J) adds a newline,
@@ -565,10 +656,12 @@ if HAVE_TEXTUAL:
             Binding("ctrl+d", "deny", "Deny", priority=True),
             Binding("ctrl+p", "pause", "Pause", priority=True),
             Binding("ctrl+s", "stop", "Stop", priority=True),
+            Binding("ctrl+f", "toggle_findings", "Findings", priority=True),
             Binding("ctrl+q", "quit_view", "Quit", priority=True),
         ]
 
         selected: "reactive[int]" = reactive(0)
+        show_findings: "reactive[bool]" = reactive(False)
 
         def __init__(self, source: Any, *, worker: Optional[Callable[[], Any]] = None,
                      cancel: Any = None, close_when_worker_done: bool = True,
@@ -588,6 +681,10 @@ if HAVE_TEXTUAL:
             self._seen_msgs: set[str] = set()
             self._conv_agent: Any = None  # whose stream the conversation currently shows
             self._last_snap: dict[str, Any] = {}
+            self._worker_done = False
+            self._quit_requested = False  # operator pressed quit while the run was live
+            self._last_activity_mono = time.monotonic()  # wall clock of the last new timeline entry
+            self._tick_count = 0
 
         # -- composition ----------------------------------------------------------
 
@@ -606,7 +703,10 @@ if HAVE_TEXTUAL:
                         yield Static(id="conv-agent")
                         yield ProgressBar(id="conv-progress", total=100, show_eta=False,
                                           show_percentage=False)
+                        yield Button("Findings", id="findings-toggle")
                     yield VerticalScroll(id="conversation")
+                    yield VerticalScroll(id="findings")
+                    yield Static(id="activity")
                     with Vertical(id="composer"):
                         yield Static(id="composer-label")
                         with Horizontal(id="composer-row"):
@@ -615,6 +715,10 @@ if HAVE_TEXTUAL:
             yield Footer()
 
         def on_mount(self) -> None:
+            try:
+                self.query_one("#findings", VerticalScroll).display = False
+            except Exception:  # noqa: BLE001
+                pass
             if self._worker is not None:
                 self._worker_running = True
                 self._thread = threading.Thread(target=self._run_worker, name="engage-run", daemon=True)
@@ -642,9 +746,24 @@ if HAVE_TEXTUAL:
                 self._worker_exc = e
             finally:
                 self._worker_running = False
+                self._worker_done = True
                 if self._close_when_done:
                     try:
                         self.call_from_thread(self._finish)
+                    except Exception:  # noqa: BLE001 - app already shutting down
+                        pass
+                elif self._quit_requested:
+                    # The operator asked to quit while the run was still going: honour it
+                    # now that the run has actually stopped.
+                    try:
+                        self.call_from_thread(self._finish)
+                    except Exception:  # noqa: BLE001 - app already shutting down
+                        pass
+                else:
+                    # Keep the view open so the operator can inspect the whole run and the
+                    # findings; refresh once so the completion banner shows immediately.
+                    try:
+                        self.call_from_thread(self._tick)
                     except Exception:  # noqa: BLE001 - app already shutting down
                         pass
 
@@ -654,6 +773,7 @@ if HAVE_TEXTUAL:
         # -- periodic refresh -----------------------------------------------------
 
         def _tick(self) -> None:
+            self._tick_count += 1
             try:
                 snap = self.source.snapshot()
             except Exception:  # noqa: BLE001 - a busy mid-write read; try next tick
@@ -668,9 +788,45 @@ if HAVE_TEXTUAL:
                 self.query_one("#target", Static).update(_target_renderable(snap))
                 self._render_roster()
                 self._render_conversation(snap)
+                self._render_findings(snap)
+                self._render_activity(snap)
                 self._update_composer_label()
             except Exception:  # noqa: BLE001 - mid-mount; the next tick fills it
                 pass
+
+        def _render_activity(self, snap: dict[str, Any]) -> None:
+            """A persistent status line under the conversation: an animated 'working...'
+            while the run is live (so the long model pauses read as activity, not a
+            frozen screen), or a 'run complete' banner once it ends so the view stays
+            open for review instead of closing itself."""
+            try:
+                line = self.query_one("#activity", Static)
+            except Exception:  # noqa: BLE001 - before first mount
+                return
+            from rich.text import Text
+
+            active = bool(snap.get("active"))
+            if active and not self._worker_done:
+                dots = "." * (1 + self._tick_count % 3)
+                idle = int(time.monotonic() - self._last_activity_mono)
+                t = Text()
+                t.append("  working", style=f"bold {GREEN}")
+                t.append(dots, style=GREEN)
+                if idle >= 2:
+                    # The model is almost certainly mid-call; name the wait so a long
+                    # pause is legible rather than looking like nothing is happening.
+                    t.append(f"   thinking for {idle}s", style=YELLOW)
+                line.update(t)
+                line.display = True
+                return
+            # Ended: show how it finished and that the operator closes the view.
+            if self._worker_exc is not None:
+                msg, colour = f"  run ended with an error: {type(self._worker_exc).__name__}", RED
+            else:
+                status = (snap.get("session") or {}).get("status", "") or "ended"
+                msg, colour = f"  run {status} - review below, then press Ctrl+Q to close", GREEN
+            line.update(Text(msg, style=f"bold {colour}"))
+            line.display = True
 
         def _render_roster(self) -> None:
             # Reconcile in place: only mount newly-appeared agents (Textual removal is
@@ -733,11 +889,45 @@ if HAVE_TEXTUAL:
                 key = f"{e['actor']}-{e['seq']}"
                 self._seen_msgs.add(key)
                 css_kind, source, body = _classify(e)
-                if css_kind == "tool":
-                    conv.mount(ToolEvent(key, f"tool call  {body}", body))
+                if css_kind in _SUBSTEP_KINDS:
+                    # A nested icon line (tool run, observation, finding, ...) under the
+                    # preceding narration; a tool also shows what it returned, inline.
+                    conv.mount(StepLine(key, css_kind, body, e.get("detail") or ""))
                 else:
                     conv.mount(ChatMessage(key, css_kind, source, body))
+            self._last_activity_mono = time.monotonic()
             conv.scroll_end(animate=False)
+
+        def _render_findings(self, snap: dict[str, Any]) -> None:
+            """Fill the findings panel with every finding recorded so far. Rebuilt each
+            tick (the list is short and bounded) so counts and new findings stay fresh."""
+            try:
+                panel = self.query_one("#findings", VerticalScroll)
+            except Exception:  # noqa: BLE001 - before first mount
+                return
+            if not panel.display:  # hidden: don't spend work building it
+                return
+            items = snap.get("finding_list") or []
+            # Reconcile in place (like the roster): Textual defers removal, so a
+            # remove-then-remount would collide on ids. Mount only new rows, drop any
+            # extras, and update the rest - so counts and states stay fresh.
+            empty = panel.query("#findings-empty")
+            if not items:
+                if not empty:
+                    panel.mount(Static("No findings recorded yet.", id="findings-empty"))
+                return
+            if empty:
+                empty.remove()
+            existing = list(panel.query(FindingRow))
+            for i in range(len(existing), len(items)):
+                panel.mount(FindingRow(i, _finding_renderable(items[i])))
+            for row in existing[len(items):]:  # findings never shrink in practice
+                row.remove()
+            for i, f in enumerate(items):
+                try:
+                    panel.query_one(f"#finding-{i}", FindingRow).update(_finding_renderable(f))
+                except Exception:  # noqa: BLE001 - mounted this tick, not queryable yet
+                    continue
 
         def _update_composer_label(self) -> None:
             label = self._agents[self.selected]["label"] if self._agents else "the selected agent"
@@ -762,9 +952,27 @@ if HAVE_TEXTUAL:
 
         # -- interactions ---------------------------------------------------------
 
+        def action_toggle_findings(self) -> None:
+            self.show_findings = not self.show_findings
+
+        def watch_show_findings(self, _old: bool, show: bool) -> None:
+            try:
+                self.query_one("#findings", VerticalScroll).display = show
+                self.query_one("#conversation", VerticalScroll).display = not show
+            except Exception:  # noqa: BLE001 - before first mount
+                return
+            if show and self._last_snap:
+                self._render_findings(self._last_snap)
+
         def on_agent_row_clicked(self, message: "AgentRow.Clicked") -> None:
             if 0 <= message.index < len(self._agents):
                 self.selected = message.index
+
+        def on_finding_row_clicked(self, message: "FindingRow.Clicked") -> None:
+            # A finding is self-contained in the panel; a click just confirms selection.
+            items = (self._last_snap.get("finding_list") or [])
+            if 0 <= message.index < len(items):
+                self.notify(f"finding {items[message.index].get('id', '')}", timeout=3)
 
         def action_select_prev(self) -> None:
             if self._agents:
@@ -803,6 +1011,8 @@ if HAVE_TEXTUAL:
         def on_button_pressed(self, event: "Button.Pressed") -> None:
             if event.button.id == "send":
                 self._send()
+            elif event.button.id == "findings-toggle":
+                self.action_toggle_findings()
 
         def _top_approval(self) -> Optional[str]:
             try:
@@ -845,11 +1055,12 @@ if HAVE_TEXTUAL:
 
         def action_quit_view(self) -> None:
             if self._worker_running and self._cancel is not None:
+                self._quit_requested = True
                 try:
                     self._cancel.cancel("operator quit (live view)")
                 except Exception:  # noqa: BLE001
                     pass
-                self.notify("stopping the run...", timeout=4)
+                self.notify("stopping the run, then closing...", timeout=4)
             else:
                 self.exit(self.result)
 
@@ -878,7 +1089,9 @@ def run_session(session_dir: Any, *, worker: Callable[[], Any], cancel: Any = No
     """
     source = RealSource(session_dir)
     try:
-        app = EngageApp(source, worker=worker, cancel=cancel, close_when_worker_done=True)
+        # The view stays open after the run finishes so the operator has time to inspect
+        # the whole process and the findings; they close it themselves with Ctrl+Q.
+        app = EngageApp(source, worker=worker, cancel=cancel, close_when_worker_done=False)
         app.run()
         if app._thread is not None and app._thread.is_alive():
             # The view ended before the run did (e.g. it crashed): stop the run and wait,

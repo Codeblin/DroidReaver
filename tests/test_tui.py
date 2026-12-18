@@ -64,14 +64,14 @@ def test_conversation_is_scoped_to_the_selected_agent() -> None:
         async with app.run_test(size=(120, 40)) as pilot:
             await pilot.pause()
             # ROOT selected: its reasoning shows, but not A-01's tool run.
-            assert len(app.query(tui.ToolEvent)) == 0
+            assert len(app.query(tui.StepLine)) == 0
             root_msgs = len(app.query(tui.ChatMessage))
             assert root_msgs >= 1
             # Switch to A-01: the pane is rebuilt with A-01's tool run + messages.
             app.selected = 1
             await pilot.pause()
             await pilot.pause()
-            assert len(app.query(tui.ToolEvent)) >= 1  # the apk.manifest run
+            assert len(app.query(tui.StepLine)) >= 1  # the apk.manifest run, as a sub-step
             app.exit()
 
     _run(scenario())
@@ -233,5 +233,113 @@ def test_worker_result_closes_the_app() -> None:
                 if not app._worker_running:
                     break
         assert app.result == "RESULT"
+
+    _run(scenario())
+
+
+def _activity_text(app) -> str:
+    from rich.text import Text
+
+    rendered = app.query_one("#activity", tui.Static).render()
+    return rendered.plain if isinstance(rendered, Text) else str(rendered)
+
+
+def test_findings_panel_toggles_and_lists_every_finding() -> None:
+    async def scenario() -> None:
+        world = _world()  # has one finding, f-0001
+        world.findings.append({"id": "f-0002", "state": "confirmed", "severity": "medium",
+                               "suggested_severity": None, "review": "reviewed",
+                               "title": "Cleartext traffic permitted"})
+        app = tui.EngageApp(world, close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            # hidden by default: the conversation shows, the findings panel does not
+            assert app.query_one("#findings").display is False
+            assert app.query_one("#conversation").display is True
+            await pilot.click("#findings-toggle")
+            await pilot.pause()
+            assert app.query_one("#findings").display is True
+            assert app.query_one("#conversation").display is False
+            assert len(app.query(tui.FindingRow)) == 2  # every finding is listed
+            # toggling back restores the conversation
+            await pilot.press("ctrl+f")
+            await pilot.pause()
+            assert app.query_one("#findings").display is False
+            assert app.query_one("#conversation").display is True
+            app.exit()
+
+    _run(scenario())
+
+
+def test_activity_line_shows_working_while_the_run_is_live() -> None:
+    async def scenario() -> None:
+        app = tui.EngageApp(_world(), close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            assert "working" in _activity_text(app)
+            app.exit()
+
+    _run(scenario())
+
+
+def test_classify_separates_narration_headings_from_icon_substeps() -> None:
+    from droidreaver.assessment.tui import _SUBSTEP_KINDS, _classify
+
+    def kind(entry):
+        return _classify(entry)[0]
+
+    assert kind({"actor": "root", "label": "Orchestrator", "kind": "thinks",
+                 "text": "thinks: planning the recon"}) == "thinks"
+    assert kind({"actor": "a", "label": "Storage", "kind": "tell",
+                 "text": "notes: world-readable prefs"}) == "observation"
+    assert kind({"actor": "a", "label": "Storage", "kind": "tool",
+                 "text": "shell.exec cmd=id", "status": "ok"}) == "tool"
+    assert kind({"actor": "a", "label": "Storage", "kind": "tool",
+                 "text": "shell.exec", "status": "denied"}) == "error"
+    assert kind({"actor": "a", "label": "Storage", "kind": "mark",
+                 "text": "coverage data-storage: done"}) == "coverage"
+    # headings are full-width cards; the rest nest as icon sub-steps
+    assert "tool" in _SUBSTEP_KINDS and "observation" in _SUBSTEP_KINDS
+    assert "thinks" not in _SUBSTEP_KINDS and "root" not in _SUBSTEP_KINDS
+
+
+def test_tool_substep_shows_the_command_and_its_result_inline() -> None:
+    async def scenario() -> None:
+        world = DemoWorld()
+        world.add_worker(_Agent(id="w1", label="Storage", role="Local storage", status="running"))
+        w = world._find("w1")
+        # a tool entry with args + a result summary (as the real snapshot produces)
+        w.timeline.append({"kind": "tool", "text": "shell.exec  cmd=pm list packages",
+                           "detail": "42 packages", "status": "ok", "seq": world._next_seq()})
+        app = tui.EngageApp(world, close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            app.selected = 1  # the worker
+            await pilot.pause()
+            await pilot.pause()
+            steps = app.query(tui.StepLine)
+            assert len(steps) >= 1
+            bodies = [s.body for s in steps]
+            assert any("pm list packages" in b for b in bodies)  # the real command is shown
+            app.exit()
+
+    _run(scenario())
+
+
+def test_view_stays_open_and_shows_completion_when_the_run_ends() -> None:
+    # Regression for the operator's request: the session must not close itself; it
+    # stays open after the worker finishes so the whole run can be reviewed.
+    async def scenario() -> None:
+        app = tui.EngageApp(_world(), worker=lambda: "RESULT", close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            for _ in range(50):
+                await pilot.pause()
+                if app._worker_done:
+                    break
+            assert app._worker_done is True
+            assert app.is_running  # did NOT auto-exit
+            assert "Ctrl+Q" in _activity_text(app)
+            app.exit()
+        assert app.result == "RESULT"  # the worker's result is still captured on quit
 
     _run(scenario())

@@ -34,7 +34,7 @@ def test_demo_snapshot_has_the_live_shape() -> None:
     for key in ("session", "run", "elapsed_s", "active", "budget", "observations", "coverage", "findings",
                 "finding_list", "pending_approvals", "workers", "agents"):
         assert key in snap, key
-    assert snap["agents"][0]["label"] == "ROOT"
+    assert snap["agents"][0]["label"] == "Orchestrator"
     assert [a["label"] for a in snap["agents"][1:]] == ["A-01", "A-02"]
     assert snap["findings"]["total"] == 1
 
@@ -42,7 +42,7 @@ def test_demo_snapshot_has_the_live_shape() -> None:
 def test_demo_dashboard_renders_named_agents_and_conversation() -> None:
     out = _text(render_dashboard(_world_midrun().snapshot(), LiveController(allow_quit=True), height=40, width=120))
     assert "DROIDREAVER" in out
-    assert "ROOT" in out and "A-01" in out and "A-02" in out
+    assert "Orchestrator" in out and "A-01" in out and "A-02" in out
     assert "Conversation" in out
     assert "[q] quit" in out  # the key legend
 

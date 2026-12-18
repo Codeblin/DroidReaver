@@ -209,7 +209,7 @@ def test_agents_snapshot_always_has_root_with_its_timeline(state) -> None:
                           data={"title": "Cleartext traffic allowed"}))
     snap = snapshot(state)
     agents = snap["agents"]
-    assert agents and agents[0]["id"] == "root" and agents[0]["label"] == "ROOT"
+    assert agents and agents[0]["id"] == "root" and agents[0]["label"] == "Orchestrator"
     kinds = [(t["kind"], t["text"]) for t in agents[0]["timeline"]]
     assert ("tool", "apk.manifest -> ok") in kinds
     assert any(k == "tell" and "Cleartext" in txt for k, txt in kinds)
@@ -228,7 +228,7 @@ def test_agent_view_renders_a_selectable_roster_and_the_selected_timeline(state)
     c = LiveController()
     assert c.mode == "agents"  # the agent view is the default
     out = _text(render(snap, pane=c.pane(snap), footer=c.footer()), width=110)
-    assert "Agents" in out and "ROOT" in out
+    assert "Agents" in out and "Orchestrator" in out
     assert "say" in out and "A noteworthy thing" in out
     assert "[g] agents" in out
 
@@ -272,7 +272,7 @@ def test_full_screen_dashboard_shows_header_sidebar_and_conversation(state) -> N
     snap = snapshot(state)
     out = _text(render_dashboard(snap, LiveController(allow_quit=True), height=40, width=120))
     assert "DROIDREAVER" in out        # status header
-    assert "Agents" in out and "ROOT" in out   # named-agent sidebar
+    assert "Agents" in out and "Orchestrator" in out   # named-agent sidebar
     assert "Conversation" in out       # big main pane
     assert "A noteworthy thing" in out
     assert "[q] quit" in out           # key legend
@@ -296,7 +296,9 @@ def test_agent_tree_colours_root_workers_and_awaiting(state) -> None:
     a3 = next(a for a in agents if a["id"] == "a-3")
     assert _agent_style(a3)[1] == "red"
     out = _text(_agents_pane(LiveController(), agents), width=110)
-    assert "ROOT" in out and "A-02" in out and "approve" in out
+    # agents get short role names (Orchestrator + area/objective-derived), not A-01
+    assert agents[0]["label"] == "Orchestrator" and a2["label"] == "Storage"
+    assert "Orchestrator" in out and "Storage" in out and "approve" in out
 
 
 def test_results_summary_is_counts_only(state) -> None:
@@ -384,3 +386,57 @@ def test_reasoning_falls_back_to_narration_when_no_thinking_channel() -> None:
               data={"narration": "Looking at exported components next."})
     line = _timeline_line(e)
     assert line["kind"] == "thinks" and "exported components" in line["text"]
+
+
+def test_tool_timeline_carries_the_tool_summary_as_detail() -> None:
+    """The live view shows what a tool actually did/returned, not only its status."""
+    from droidreaver.assessment.live import _timeline_line
+    from droidreaver.assessment.models import Event
+
+    e = Event(session_id="s", actor="root", action="tool.invoked", result="ok",
+              data={"tool": "apk.manifest", "summary": "read AndroidManifest.xml: 3 exported activities"})
+    line = _timeline_line(e)
+    assert line["kind"] == "tool"
+    assert line["text"] == "apk.manifest -> ok"
+    assert line["detail"] == "read AndroidManifest.xml: 3 exported activities"
+
+
+def test_tool_timeline_has_no_detail_when_there_is_no_summary() -> None:
+    from droidreaver.assessment.live import _timeline_line
+    from droidreaver.assessment.models import Event
+
+    e = Event(session_id="s", actor="root", action="tool.invoked", result="ok",
+              data={"tool": "apk.manifest"})
+    assert "detail" not in _timeline_line(e)
+
+
+def test_tool_timeline_shows_the_concrete_action_from_args() -> None:
+    """When the call has arguments, the timeline shows the real action (the command/file),
+    plus its status and a detail line, so the operator sees what actually ran."""
+    from droidreaver.assessment.live import _timeline_line
+    from droidreaver.assessment.models import Event
+
+    e = Event(session_id="s", actor="root", action="tool.invoked", result="ok",
+              data={"tool": "shell.exec", "args": "cmd=pm list packages", "summary": "42 packages"})
+    line = _timeline_line(e)
+    assert line["kind"] == "tool"
+    assert "shell.exec" in line["text"] and "pm list packages" in line["text"]
+    assert line["status"] == "ok"
+    assert line["detail"] == "42 packages"
+
+
+def test_short_agent_names_are_role_based_and_unique() -> None:
+    from droidreaver.assessment.live import _agents_and_timelines
+
+    run = {"stopped_at": None, "root_calls": 0, "max_steps": 5}
+    workers = [
+        {"id": "a", "status": "running", "objective": "x", "areas": ["data-storage"], "steps": 0, "max_steps": 5},
+        {"id": "b", "status": "running", "objective": "x", "areas": ["data-storage"], "steps": 0, "max_steps": 5},
+        {"id": "c", "status": "running", "objective": "Inspect the Network TLS configuration", "areas": [],
+         "steps": 0, "max_steps": 5},
+    ]
+    labels = [a["label"] for a in _agents_and_timelines([], workers, run)]
+    assert labels[0] == "Orchestrator"            # root, not ROOT
+    assert labels[1] == "Storage"                 # from the primary area
+    assert labels[2] == "Storage-2"               # deduplicated
+    assert labels[3] == "Network"                 # derived from the objective (skips the verb/article)

@@ -389,6 +389,23 @@ _WRITEUP_KEYS = ("impact", "remediation")
 MAX_WRITEUP_TEXT = 4000
 
 
+def _arg_preview(params: dict[str, Any], *, total: int = 140, each: int = 60) -> str:
+    """A compact 'k=v' rendering of a tool call's arguments, so the live view can show
+    the concrete action (the command, file or package), not just the tool name. Values
+    are truncated; this is a display hint, not the authoritative record."""
+    parts: list[str] = []
+    for k in sorted(params):
+        v = params[k]
+        if v is None or v == "" or isinstance(v, (dict, list)):
+            continue
+        s = " ".join(str(v).split())
+        if len(s) > each:
+            s = s[: each - 1] + "…"
+        parts.append(f"{k}={s}")
+    out = "  ".join(parts)
+    return out if len(out) <= total else out[: total - 1] + "…"
+
+
 def _suggestion(severity: str | None, rationale: str | None) -> dict[str, Any] | None:
     """Validate an agent's suggested severity (D13). None when no suggestion was given."""
     if not severity and not (rationale or "").strip():
@@ -769,6 +786,12 @@ class SessionState:
                     correlation_id=result.invocation_id,
                     data={
                         "tool": result.tool,
+                        # A short human summary of what the call did/returned, so the live
+                        # view can show the operator what was executed, not just a status.
+                        "summary": (result.summary or "")[:400],
+                        # The call's own arguments (the command, file or package it acted
+                        # on), so the operator sees the concrete action, not just a tool name.
+                        "args": _arg_preview(params),
                         "error_category": result.error_category.value
                         if result.error_category
                         else None,
