@@ -203,6 +203,7 @@ def _load_builtin_adapters() -> None:
         apk_inventory,
         apk_manifest,
         apk_network_config,
+        arsenal,
         artifact_read,
         code_tools,
         console_bridge,
