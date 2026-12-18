@@ -10,13 +10,31 @@ allowlist and the gateway policy are fixed before a skill is read.
 Built-in skills ship as TOML files in ``assessment/skills/``. TOML is parsed
 with the standard library (``tomllib``, or ``tomli`` on Python 3.10), so no new
 dependency is needed.
+
+Operator skills live in folders outside the package, listed in the config::
+
+    [skills]
+    dirs = ["~/droidreaver-skills"]
+
+They are untrusted operator input. Each file is checked exactly like a built-in
+skill (same format, limits, areas and tool-name rules), plus rules that only
+make sense outside the package: the folder must exist, only regular ``*.toml``
+files directly in it are read (no links, no subfolders), the number of files is
+capped, every tool a skill names must be a registered gateway tool, and an
+operator skill can never replace a built-in skill or another operator skill
+with the same ID. Any problem refuses the whole library, so a run never starts
+with a silently skipped skill. Operator skills are marked as such in the skill
+index, the ``load_skill`` result and the event log (with the file's SHA-256).
 """
 
 from __future__ import annotations
 
+import hashlib
+import os
 import re
 import sys
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +59,11 @@ ITEM_MAX = 300
 LIST_MAX = 12
 GUIDANCE_MAX = 6000
 FILE_MAX_BYTES = 32_000
+OPERATOR_DIRS_MAX = 8
+OPERATOR_FILES_MAX = 64
+
+BUILTIN = "builtin"
+OPERATOR = "operator"
 
 _REQUIRED = ("id", "version", "title", "summary", "when", "guidance")
 _LISTS = ("areas", "tools", "references", "evidence", "limitations", "safety")
@@ -65,19 +88,30 @@ class Skill:
     evidence: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
     safety: tuple[str, ...] = ()
+    # Where the skill came from: "builtin" (shipped in the package) or "operator"
+    # (a configured folder). For operator skills, the file and its SHA-256.
+    source: str = BUILTIN
+    path: str = ""
+    sha256: str = ""
 
     @property
     def ref(self) -> str:
         return f"{self.id}@{self.version}"
 
+    @property
+    def is_operator(self) -> bool:
+        return self.source == OPERATOR
+
     def index_entry(self) -> dict[str, Any]:
         """The short form shown to the agent for selection."""
-        return {"id": self.id, "version": self.version, "summary": self.summary, "areas": list(self.areas)}
+        return {"id": self.id, "version": self.version, "summary": self.summary, "areas": list(self.areas),
+                "source": self.source}
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "version": self.version,
+            "source": self.source,
             "title": self.title,
             "summary": self.summary,
             "when": self.when,
@@ -186,6 +220,103 @@ class SkillLibrary:
 
     def __len__(self) -> int:
         return len(self._skills)
+
+
+def registered_tool_names() -> frozenset[str]:
+    """Names of every registered gateway tool (operator skills may only name these)."""
+    from droidreaver.assessment.gateway import _load_builtin_adapters, list_specs
+
+    _load_builtin_adapters()
+    return frozenset(spec.name for spec in list_specs())
+
+
+def load_operator_dir(directory: Path, *, known_tools: Iterable[str] | None = None) -> list[Skill]:
+    """Load and check every skill in one operator folder. Any problem raises SkillError."""
+    where = str(directory)
+    if not directory.is_dir():
+        raise SkillError(f"skill folder {where} does not exist or is not a folder")
+    files = []
+    for p in sorted(directory.iterdir(), key=lambda q: q.name):
+        if p.suffix.lower() != ".toml":
+            continue
+        if p.is_symlink() or not p.is_file():
+            raise SkillError(f"{p}: only regular files are read from a skill folder (no links or folders)")
+        files.append(p)
+    if len(files) > OPERATOR_FILES_MAX:
+        raise SkillError(f"skill folder {where} has more than {OPERATOR_FILES_MAX} skill files")
+    known = frozenset(known_tools) if known_tools is not None else registered_tool_names()
+    out = []
+    for p in files:
+        try:
+            skill = load_skill_file(p)
+        except SkillError as e:
+            raise SkillError(f"{directory}{os.sep}{e}") from None
+        unknown = [t for t in skill.tools if t not in known]
+        if unknown:
+            raise SkillError(f"{p}: names tools that are not registered: {', '.join(unknown)}")
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        out.append(replace(skill, source=OPERATOR, path=str(p), sha256=digest))
+    return out
+
+
+def build_library(dirs: Iterable[Path] = (), *, known_tools: Iterable[str] | None = None) -> SkillLibrary:
+    """The built-in skills plus the skills from each operator folder, all checked."""
+    dirs = list(dirs)
+    if len(dirs) > OPERATOR_DIRS_MAX:
+        raise SkillError(f"at most {OPERATOR_DIRS_MAX} skill folders can be configured")
+    builtin = builtin_library().list()
+    if not dirs:
+        return builtin_library()
+    known = frozenset(known_tools) if known_tools is not None else registered_tool_names()
+    seen: dict[str, Skill] = {s.id: s for s in builtin}
+    skills = list(builtin)
+    for d in dirs:
+        for sk in load_operator_dir(d, known_tools=known):
+            other = seen.get(sk.id)
+            if other is not None:
+                origin = "a built-in skill" if other.source == BUILTIN else other.path
+                raise SkillError(f"{sk.path}: skill id {sk.id!r} is already used by {origin}; "
+                                 "operator skills cannot replace other skills, choose another id")
+            seen[sk.id] = sk
+            skills.append(sk)
+    return SkillLibrary(skills)
+
+
+def skill_dirs_from_config(config: dict[str, Any]) -> list[Path]:
+    """The operator skill folders from ``[skills] dirs``.
+
+    ``~`` is expanded; relative paths resolve against the config file's folder.
+    """
+    section = config.get("skills")
+    if section is None:
+        return []
+    if not isinstance(section, dict):
+        raise SkillError("[skills] must be a table")
+    unknown = sorted(set(section) - {"dirs"})
+    if unknown:
+        raise SkillError(f"[skills]: unknown keys {', '.join(unknown)}")
+    raw = section.get("dirs", [])
+    if not isinstance(raw, list) or not all(isinstance(v, str) and v.strip() for v in raw):
+        raise SkillError("[skills].dirs must be a list of folder paths")
+    from droidreaver.config import config_root
+
+    out: list[Path] = []
+    for v in raw:
+        p = Path(os.path.expanduser(v.strip()))
+        if not p.is_absolute():
+            p = config_root(config) / p
+        p = p.resolve()
+        if p in out:
+            raise SkillError(f"[skills].dirs lists {p} more than once")
+        if p == BUILTIN_DIR.resolve():
+            raise SkillError("[skills].dirs must not list the built-in skill folder")
+        out.append(p)
+    return out
+
+
+def library_for_config(config: dict[str, Any]) -> SkillLibrary:
+    """Built-in skills plus the operator skills the config names."""
+    return build_library(skill_dirs_from_config(config))
 
 
 _BUILTIN: SkillLibrary | None = None

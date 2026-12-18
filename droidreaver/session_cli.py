@@ -433,13 +433,18 @@ def session_tools() -> None:
 @session_group.command("skills")
 @click.argument("skill_id", required=False)
 def session_skills(skill_id: str | None) -> None:
-    """List the built-in skills, or show one skill in full."""
-    from droidreaver.assessment.skills import SkillError, builtin_library
+    """List the skills, or show one skill in full.
+
+    Lists the built-in skills plus operator skills from the folders named in
+    the config ([skills] dirs = ["~/droidreaver-skills"]). Operator skills are
+    checked like built-in ones; any invalid file is reported and refused.
+    """
+    from droidreaver.assessment.skills import SkillError, library_for_config
 
     try:
-        library = builtin_library()
+        library = library_for_config(load_config())
     except SkillError as e:
-        console.print(f"[red]Skill library is invalid:[/] {escape(str(e))}")
+        console.print(f"[red]Skill library is invalid:[/] {escape(str(e))}", soft_wrap=True)
         sys.exit(1)
     if skill_id:
         skill = library.get(skill_id)
@@ -449,6 +454,8 @@ def session_skills(skill_id: str | None) -> None:
         d = skill.to_dict()
         body = [f"[bold]{escape(skill.title)}[/]  v{skill.version}", "", escape(skill.summary), "",
                 f"[bold]Relevant:[/] {escape(skill.when)}"]
+        if skill.is_operator:
+            body[1:1] = [f"[yellow]Operator skill[/] {escape(skill.path)}", f"[dim]sha256 {skill.sha256}[/]"]
         for key in ("areas", "tools", "references", "evidence", "limitations", "safety"):
             if d[key]:
                 body.append(f"[bold]{key.capitalize()}[/]")
@@ -457,11 +464,17 @@ def session_skills(skill_id: str | None) -> None:
         console.print(Panel("\n".join(body), title=skill.id, border_style="cyan"))
         return
     table = Table(title="Skills", header_style="bold cyan")
-    for col in ("Skill", "Version", "Areas", "Summary"):
+    table.add_column("Skill", no_wrap=True)
+    for col in ("Version", "Source", "Areas", "Summary"):
         table.add_column(col, overflow="fold")
     for sk in library.list():
-        table.add_row(sk.id, sk.version, ", ".join(sk.areas) or "all", sk.summary)
+        table.add_row(escape(sk.id), sk.version, "[yellow]operator[/]" if sk.is_operator else "built-in",
+                      ", ".join(sk.areas) or "all", escape(sk.summary))
     console.print(table)
+    operator = [sk for sk in library.list() if sk.is_operator]
+    if operator:
+        folders = sorted({str(Path(sk.path).parent) for sk in operator})
+        console.print(f"[dim]{len(operator)} operator skill(s) from {escape(', '.join(folders))}[/]")
 
 
 def _coerce_params(tool: str, raw: tuple[str, ...]) -> dict[str, Any]:
@@ -728,6 +741,7 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
     from droidreaver.assessment.depth import profile_for
     from droidreaver.assessment.llm import AccountedModel
     from droidreaver.assessment.runlock import RunnerBusy
+    from droidreaver.assessment.skills import SkillError, library_for_config
     from droidreaver.providers import CancelToken, ProviderError
     from droidreaver.providers.factory import build_provider, load_agent_settings
 
@@ -739,6 +753,14 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
     except ProviderError as e:
         console.print(f"[red]{escape(str(e))}[/]")
         sys.exit(2)
+    try:
+        skills = library_for_config(cfg)
+    except SkillError as e:
+        console.print(f"[red]Skill library is invalid:[/] {escape(str(e))}\n"
+                      "Fix or remove the file, or the folder in \\[skills] dirs. Check with "
+                      "[cyan]droidreaver session skills[/].", soft_wrap=True)
+        sys.exit(2)
+    operator_skills = [sk for sk in skills.list() if sk.is_operator]
 
     with _open(store, session_id) as state:
         limits = Ledger(state).limits()
@@ -770,6 +792,9 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                    "log lines and, for any approved action, its output (e.g. provider rows or private file "
                    "contents)" if devices else "")
                 + ", redacted for secrets and e-mail addresses. Each request is kept as a transcript artifact.",
+            ] + ([f"[bold]Skills[/]    {len(operator_skills)} operator skill(s) from outside DroidReaver "
+                  "(the index is in the briefing, a skill's text is sent when the agent loads it): "
+                  + escape(", ".join(sk.ref for sk in operator_skills))] if operator_skills else []) + [
                 "[bold]Tools[/]     " + ", ".join(_agent_tools(state))
                 + (f" (device tools on {', '.join(devices)}; read-only tools run directly, the app-driving "
                    + ("actions run without asking (lab auto mode, each one logged)" if lab_auto
@@ -804,7 +829,7 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
         signal.signal(signal.SIGINT, on_interrupt)
         try:
             model = AccountedModel(state, provider, pricing=settings.pricing)
-            agent = SupervisedAgent(state, model, cancel=cancel, limits=AgentLimits(
+            agent = SupervisedAgent(state, model, cancel=cancel, skills=skills, limits=AgentLimits(
                 max_steps=max_steps, max_workers=max_workers, max_parallel_workers=max_parallel,
                 max_finish_nudges=3, max_gather_streak=12))
             from droidreaver.assessment import tui

@@ -6,6 +6,7 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 
 ### Added
 
+- Operator skill folders: `[skills] dirs` in the config adds skill files from outside the package. They are checked like built-in skills (plus: registered tools only, no links, no replacing an existing skill id), marked as operator-provided to the agent, in the event log (with SHA-256) and in the report, and listed by `session skills`. An invalid skill stops `session run` before it starts.
 - Assessment sessions with explicit scope, a policy gateway and read-only APK tools (`droidreaver session ...`), a provider abstraction with a session budget ledger, and a supervised analysis agent with deterministic reports (milestones M1–M3).
 - Depth profiles (Basic / Extended / Deep) that set which coverage areas a run is expected to answer, without changing scope, tools or limits.
 - A versioned skill library loaded on demand by the agent (`droidreaver session skills`), and coverage records shown in `session show` and in the report (report format 2).
