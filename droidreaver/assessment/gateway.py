@@ -52,6 +52,7 @@ PARAM_TYPES: dict[str, type | tuple[type, ...]] = {
     "bool": bool,
     "artifact": str,
     "device": str,
+    "package": str,
 }
 
 # Sessions in these states accept new tool work. Paused/stopping/terminal do not.
@@ -381,6 +382,13 @@ class ToolGateway:
                 return deny(
                     ErrorCategory.OUT_OF_SCOPE,
                     f"{pname}: device {value!r} is not in the session scope",
+                    v,
+                )
+            elif p.type == "package" and not session.scope.permits_package(value):
+                return deny(
+                    ErrorCategory.OUT_OF_SCOPE,
+                    f"{pname}: package {value!r} is not in the session scope "
+                    "(add it with another --also-package at session init)",
                     v,
                 )
 

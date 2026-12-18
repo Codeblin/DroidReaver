@@ -94,6 +94,7 @@ def _scope_panel(scope: Scope, apk: Path, depth: Depth) -> Panel:
         f"[bold]APK[/]            {apk}",
         f"[bold]SHA-256[/]        {scope.apk_sha256}",
         f"[bold]Package[/]        {scope.package_name}  [dim](operator-declared)[/]",
+        f"[bold]Also packages[/]  {', '.join(scope.permitted_packages) or '[dim]none[/]'}",
         f"[bold]Authorized by[/]  {scope.authorized_by}",
         f"[bold]Note[/]           {scope.authorization_note or '[dim]-[/]'}",
         f"[bold]Devices[/]        {', '.join(scope.permitted_devices) or '[dim]none[/]'}",
@@ -120,7 +121,9 @@ def session_group(ctx: click.Context) -> None:
 
 @session_group.command("init")
 @click.argument("apk", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--package", "package_name", required=True, help="Authorized application ID, e.g. com.example.app")
+@click.option("--package", "package_name", required=True, help="Primary authorized application ID, e.g. com.example.app")
+@click.option("--also-package", "also_packages", multiple=True,
+              help="Additional authorized application ID (repeatable); the agent may act on these too")
 @click.option("--authorized-by", required=True, help="Who authorized this test (person, ticket or program)")
 @click.option("--note", default="", help="Authorization reference or rules of engagement")
 @click.option("--device", "devices", multiple=True, help="Permitted device serial (repeatable)")
@@ -135,8 +138,9 @@ def session_group(ctx: click.Context) -> None:
 )
 @click.option("--budget-usd", type=str, default=None, help="Money limit for model usage (USD); needs pricing")
 @click.option("--max-tokens", type=click.IntRange(min=0), default=None, help="Token limit for model usage")
-@click.option("--lab-auto", is_flag=True,
-              help="Lab auto mode: pre-approve the device actions on the permitted devices (needs --device)")
+@click.option("--lab-auto/--no-lab-auto", "lab_auto", default=None,
+              help="Lab auto mode: pre-approve the device actions on the permitted devices. "
+                   "Default: on when a --device is in scope. --no-lab-auto queues every device action for approval.")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Confirm the scope without prompting")
 def session_init(
     apk: Path,
@@ -150,19 +154,27 @@ def session_init(
     budget_usd: str | None,
     max_tokens: int | None,
     assume_yes: bool,
-    lab_auto: bool = False,
+    lab_auto: bool | None = None,
+    also_packages: tuple[str, ...] = (),
     quiet: bool = False,
 ) -> str:
     """Create a session for an authorized APK after confirming its scope.
 
-    With --lab-auto, the device actions (start activity, broadcast, provider
-    query, run-as, backup) on the permitted devices run when the agent calls
-    them, without a per-action approval. Each is still recorded as an approval
-    request, an operator decision naming lab auto mode, and its run. Use it
-    only on a lab device or emulator you control.
+    Lab auto mode is on by default when a --device is in scope: the device
+    actions (start activity, broadcast, provider query, run-as, backup) on the
+    permitted devices run when the agent calls them, without a per-action
+    approval. Each is still recorded as an approval request, an operator
+    decision naming lab auto mode, and its run. Pass --no-lab-auto to queue
+    every device action for approval instead. Use lab auto only on a lab device
+    or emulator you control.
+
+    Pass --also-package to authorize additional application IDs beyond the
+    primary target; the agent may act on those too (Scope v2).
     """
+    if lab_auto is None:
+        lab_auto = bool(devices)  # on by default once a device is in scope
     if lab_auto and not devices:
-        raise click.UsageError("--lab-auto needs at least one --device")
+        raise click.UsageError("lab auto mode needs at least one --device")
     store, cfg = _store()
     max_cost = _parse_usd(budget_usd)
     depth_v = Depth(depth)
@@ -171,6 +183,7 @@ def session_init(
         package_name=package_name,
         authorized_by=authorized_by,
         authorization_note=note,
+        permitted_packages=tuple(also_packages),
         permitted_devices=tuple(devices),
         lab_hosts=tuple(lab_hosts),
         network=NetworkPolicy.LAB_ONLY if lab_hosts else NetworkPolicy.NONE,

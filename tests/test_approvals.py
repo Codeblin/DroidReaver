@@ -478,6 +478,48 @@ def _cli(*args: str, input: str | None = None):
     return CliRunner().invoke(main, ["--no-banner", "session", *args], input=input)
 
 
+def _init_scope(cli_env, tmp_path: Path, *extra: str):
+    """Run `session init` through the CLI and return the stored scope of the new session."""
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(fixture_apk())
+    r = _cli("init", str(apk), "--package", PKG, "--authorized-by", "lab", "--yes", *extra)
+    assert r.exit_code == 0, r.output
+    sid = cli_env.list_ids()[-1]
+    with cli_env.open(sid) as st:
+        return st.session().scope
+
+
+def test_init_enables_lab_auto_by_default_with_a_device(cli_env, tmp_path) -> None:
+    scope = _init_scope(cli_env, tmp_path, "--device", SERIAL)
+    assert scope.lab_auto is True
+
+
+def test_init_no_lab_auto_flag_queues_actions(cli_env, tmp_path) -> None:
+    scope = _init_scope(cli_env, tmp_path, "--device", SERIAL, "--no-lab-auto")
+    assert scope.lab_auto is False
+
+
+def test_init_without_a_device_leaves_lab_auto_off(cli_env, tmp_path) -> None:
+    scope = _init_scope(cli_env, tmp_path)
+    assert scope.permitted_devices == () and scope.lab_auto is False
+
+
+def test_init_lab_auto_without_a_device_is_an_error(cli_env, tmp_path) -> None:
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(fixture_apk())
+    r = _cli("init", str(apk), "--package", PKG, "--authorized-by", "lab", "--yes", "--lab-auto")
+    assert r.exit_code != 0
+    assert "needs at least one --device" in r.output
+
+
+def test_init_records_additional_packages(cli_env, tmp_path) -> None:
+    scope = _init_scope(cli_env, tmp_path, "--also-package", "com.example.helper",
+                        "--also-package", "com.example.sdk")
+    assert scope.permitted_packages == ("com.example.helper", "com.example.sdk")
+    assert scope.permits_package("com.example.helper")
+    assert not scope.permits_package("com.other.app")
+
+
 def test_cli_lists_approves_and_denies(cli_env, sid, device) -> None:
     with cli_env.open(sid) as st:
         aid = _request(st).data["approval_id"]
