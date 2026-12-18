@@ -126,6 +126,47 @@ def _ready(ctx: ToolContext, params: dict) -> ToolOutcome:
     return ToolOutcome(summary=summary, data={"verb": "ready", **st})
 
 
+def _setup_frida(ctx: ToolContext, params: dict) -> ToolOutcome:
+    """Download and select a Frida runtime on the host (the `use` command / `droidreaver use`).
+
+    A host change (it creates a venv and installs Frida), so it is consequential and runs under
+    lab-auto. It needs no device: it is the step that lets console.ready push frida-server later.
+    """
+    from droidreaver.versions import get_active_frida_version, use_frida_version
+
+    version = (params.get("version") or "latest").strip()
+    try:
+        venv = use_frida_version(_config(), version, pin=True)
+    except Exception as e:  # noqa: BLE001 - surface install/network failures as a tool error
+        raise ToolFailure(f"frida setup failed: {e}", ErrorCategory.TOOL_ERROR) from None
+    active = get_active_frida_version(_config())
+    if not active:
+        raise ToolFailure("frida setup ran but no active runtime is reported; the operator should "
+                          "check `droidreaver doctor`", ErrorCategory.TOOL_ERROR)
+    return ToolOutcome(
+        summary=f"Frida runtime {active} installed and selected on the host; the device can now be made frida-ready",
+        data={"frida_version": active, "venv": str(venv)},
+    )
+
+
+register(ToolSpec(
+    name="console.setup_frida",
+    version=VERSION,
+    description=("Download and set up a Frida runtime on the host (the `use` command), so the device can "
+                 "then be made frida-ready with console.ready. Use this when console.ready reports no active "
+                 "Frida runtime. Changes the host (creates a venv, downloads Frida); consequential, runs under "
+                 "lab auto."),
+    risk=Risk.CONSEQUENTIAL,
+    lab_auto=True,
+    handler=_setup_frida,
+    params={
+        "version": ParamSpec("str", required=False,
+                             description="Frida version to install, or 'latest' (the default)"),
+    },
+    timeout_s=600.0,
+))
+
+
 register(ToolSpec(
     name="console.ready",
     version=VERSION,

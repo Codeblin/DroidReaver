@@ -240,3 +240,49 @@ def test_ready_denies_a_device_outside_scope(lab_state, monkeypatch) -> None:
     r = ToolGateway(lab_state, prereq_check=_ok_prereqs).invoke(
         "console.ready", {"device": "attacker-phone"})
     assert r.status is ToolStatus.DENIED and r.error_category is ErrorCategory.OUT_OF_SCOPE
+
+
+# -- console.setup_frida adapter (host install, consequential, lab-auto) ------
+
+
+def _stub_setup(monkeypatch, *, active="16.1.4") -> dict:
+    """Make console.setup_frida hit fakes instead of downloading Frida. Returns a recorder."""
+    calls: dict = {}
+    monkeypatch.setattr("droidreaver.versions.use_frida_version",
+                        lambda cfg, version, *, pin=True: calls.update(version=version, pin=pin) or Path("/venv"))
+    monkeypatch.setattr("droidreaver.versions.get_active_frida_version", lambda cfg: active)
+    return calls
+
+
+def test_setup_frida_is_consequential_and_lab_auto() -> None:
+    from droidreaver.assessment.gateway import get_spec
+    from droidreaver.assessment.models import Risk
+    spec = get_spec("console.setup_frida")
+    assert spec.risk is Risk.CONSEQUENTIAL and spec.lab_auto is True
+
+
+def test_setup_frida_installs_latest_by_default(lab_state, monkeypatch) -> None:
+    calls = _stub_setup(monkeypatch)
+    r = ToolGateway(lab_state, prereq_check=_ok_prereqs).invoke("console.setup_frida", {})
+    assert r.status is ToolStatus.OK
+    assert calls == {"version": "latest", "pin": True}
+    assert r.data["frida_version"] == "16.1.4"
+
+
+def test_setup_frida_passes_a_specific_version(lab_state, monkeypatch) -> None:
+    calls = _stub_setup(monkeypatch, active="16.0.0")
+    r = ToolGateway(lab_state, prereq_check=_ok_prereqs).invoke(
+        "console.setup_frida", {"version": "16.0.0"})
+    assert r.status is ToolStatus.OK and calls["version"] == "16.0.0"
+
+
+def test_setup_frida_errors_when_no_runtime_results(lab_state, monkeypatch) -> None:
+    _stub_setup(monkeypatch, active=None)
+    r = ToolGateway(lab_state, prereq_check=_ok_prereqs).invoke("console.setup_frida", {})
+    assert r.status is ToolStatus.ERROR and r.error_category is ErrorCategory.TOOL_ERROR
+
+
+def test_setup_frida_is_queued_without_lab_auto(manual_state, monkeypatch) -> None:
+    _stub_setup(monkeypatch)
+    r = ToolGateway(manual_state, prereq_check=_ok_prereqs).invoke("console.setup_frida", {})
+    assert r.status is ToolStatus.PENDING

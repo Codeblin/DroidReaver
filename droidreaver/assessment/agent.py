@@ -133,6 +133,7 @@ DEVICE_ACTION_TOOLS = (
 # lab-auto approves it). console.ready gets the device frida-ready (push & start
 # frida-server) so the agent can self-prepare before instrumenting.
 DYNAMIC_TOOLS = (
+    "console.setup_frida",
     "console.ready",
     "arsenal.run_dynamic",
 )
@@ -480,10 +481,11 @@ DEVICE_RULES = """- With an authorized device in scope you also have read-only d
   send_broadcast, query_provider (read-only content query of an exported provider), run_as (read a debuggable
   app's private files, no root) and backup (adb backup where allowBackup is set).
 - Dynamic workflow: when static evidence takes a finding as far as it can and confirming it needs the running
-  app, go dynamic. First get the device frida-ready with console.ready (it pushes and starts frida-server,
-  matching the host's Frida runtime - the `ready` console verb). Check console.exec status first if unsure;
-  if console.ready reports frida-server is not running as root on a rooted device, Frida hooks will fail and
-  you should say so and fall back to the read-only device actions. Only then instrument.
+  app, go dynamic. Get the device frida-ready with console.ready (it pushes and starts frida-server, matching
+  the host's Frida runtime - the `ready` console verb). If console.ready reports there is no active Frida
+  runtime on the host, install one yourself with console.setup_frida, then call console.ready again. If
+  console.ready reports frida-server is not running as root on a rooted device, Frida hooks will fail and you
+  should say so and fall back to the read-only device actions. Only then instrument.
 - You can run dynamic instrumentation against the in-scope target app with arsenal.run_dynamic (frida,
   objection, medusa): author a script with script.write (for example a Frida hook) and pass it as
   script=<a-...>; in the args {package} and {device} are bound to the session scope, so you cannot target

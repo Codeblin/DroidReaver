@@ -173,10 +173,12 @@ def test_default_tools_wire_in_the_arsenal_and_scripts() -> None:
         assert t in static, t
     assert "arsenal.run_dynamic" not in static  # dynamic execution needs a device
     assert "console.ready" not in static  # frida-prep needs a device too
+    assert "console.setup_frida" not in static
 
     with_device = default_tools(_Scope(device=True))
     assert "arsenal.run_dynamic" in with_device
     assert "console.ready" in with_device  # the agent can get the device frida-ready itself
+    assert "console.setup_frida" in with_device  # ...and install the host Frida runtime itself
 
 
 def test_prompt_describes_the_arsenal_and_permits_scripts() -> None:
