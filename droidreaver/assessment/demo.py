@@ -70,7 +70,7 @@ class DemoWorld:
         self.findings: list[dict[str, Any]] = []
         self.approvals: list[_Approval] = []
         self._seq = 0
-        self.root = _Agent(id="root", label="ROOT", role="Coordinator", status="running",
+        self.root = _Agent(id="root", label="Orchestrator", role="Coordinator", status="running",
                            max_steps=40, world=self)
         self.workers: list[_Agent] = []
         self.finished = False
@@ -253,9 +253,9 @@ def _script(world: DemoWorld, stop: threading.Event) -> None:
         return
 
     plan = [
-        ("A-01", "Manifest & exported components"),
-        ("A-02", "Local storage & logs"),
-        ("A-03", "Network & TLS configuration"),
+        ("Components", "Manifest & exported components"),
+        ("Storage", "Local storage & logs"),
+        ("Network", "Network & TLS configuration"),
     ]
     for i, (label, role) in enumerate(plan, start=1):
         if wait(1.4):

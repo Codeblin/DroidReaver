@@ -38,7 +38,7 @@ try:  # textual is an optional extra (droidreaver[ui])
     from textual.containers import Horizontal, Vertical, VerticalScroll
     from textual.message import Message
     from textual.reactive import reactive
-    from textual.widgets import Button, Collapsible, Footer, ProgressBar, Rule, Static, TextArea
+    from textual.widgets import Button, Footer, ProgressBar, Rule, Static, TextArea
 
     HAVE_TEXTUAL = True
 except Exception:  # noqa: BLE001 - any import problem means the extra is not usable
@@ -393,16 +393,33 @@ def _finding_renderable(f: dict[str, Any]):
 
 # kind -> (css class, source-label style accent)
 _MSG_ACCENT = {
-    "user": BLUE, "root": TEAL, "delegation": PURPLE, "agent": MUTED,
-    "finding": GREEN, "approval": YELLOW, "error": RED, "tool": TEAL,
+    "user": BLUE, "root": TEAL, "thinks": TEAL, "delegation": PURPLE, "agent": MUTED,
+    "finding": YELLOW, "approval": YELLOW, "error": RED, "tool": TEAL,
+    "observation": BLUE, "coverage": GREEN,
 }
 
 
 # css kind -> short human tag shown in a message's header
 _KIND_TAG = {
-    "user": "instruction", "root": "reasoning", "delegation": "delegation",
+    "user": "instruction", "root": "reasoning", "thinks": "thinking", "delegation": "delegation",
     "agent": "message", "finding": "finding", "approval": "approval request",
-    "error": "error", "tool": "tool call",
+    "error": "error", "tool": "tool call", "observation": "observation", "coverage": "coverage",
+}
+
+# The css kinds rendered as nested sub-steps (an icon line under the narration heading,
+# with a vertical connector), vs. the heading kinds rendered as full-width cards.
+_SUBSTEP_KINDS = frozenset({"tool", "error", "finding", "observation", "coverage", "approval"})
+
+# sub-step css kind -> (icon, colour). ASCII-free but widely supported in modern terminals
+# (the Claude Code app renders these); a status word always follows, so meaning survives
+# even where a glyph does not.
+_STEP_ICON = {
+    "tool": ("\u2713", GREEN),         # check
+    "error": ("\u2717", RED),          # ballot x
+    "finding": ("\u26a0", YELLOW),     # warning
+    "observation": ("\u2139", BLUE),   # info
+    "coverage": ("\u2713", MUTED),     # check (muted)
+    "approval": ("\u26a0", YELLOW),    # warning
 }
 
 
@@ -415,7 +432,7 @@ def _conversation_entries(snap: dict[str, Any]) -> list[dict[str, Any]]:
         for e in ag.get("timeline", []):
             entries.append({"seq": e.get("seq", 0), "actor": aid, "label": label,
                             "kind": e.get("kind"), "text": e.get("text") or "",
-                            "detail": e.get("detail") or ""})
+                            "detail": e.get("detail") or "", "status": e.get("status") or ""})
     entries.sort(key=lambda x: (x["seq"], str(x["actor"])))
     return entries
 
@@ -429,31 +446,53 @@ def _badge_text(css_kind: str, label: str) -> str:
     if css_kind == "user":
         return "YOU"
     if css_kind in ("root", "delegation"):
-        return "ROOT"
+        return "Orchestrator"
     return label
 
 
+def _strip_prefix(text: str, *prefixes: str) -> str:
+    for p in prefixes:
+        if text.startswith(p):
+            return text[len(p):].strip()
+    return text
+
+
 def _classify(entry: dict[str, Any]) -> tuple[str, str, str]:
-    """Return (css_kind, source_label, body) for a conversation entry."""
+    """Return (css_kind, source_label, body) for a conversation entry.
+
+    Heading kinds (user, thinks/root, delegation, agent) render as full-width cards;
+    the sub-step kinds (tool, observation, finding, coverage, approval, error) render as
+    nested icon lines under the preceding heading."""
     actor, label = entry["actor"], entry["label"]
     kind, text = entry.get("kind"), entry["text"]
     low = text.lower()
     is_root = actor in ("root", "ROOT")
 
     if kind == "tell" and text.startswith("operator:"):
-        return "user", "You", text[len("operator:"):].strip()
+        return "user", "You", _strip_prefix(text, "operator:")
+    # the agent's plain-language narration for the turn: the heading of the group
+    if kind == "thinks" or text.startswith("thinks:"):
+        return "thinks", label, _strip_prefix(text, "thinks:")
     if kind == "tool":
-        if "denied" in low or "error" in low:
-            return "error", f"{label} - tool", text
+        status = (entry.get("status") or "").lower()
+        if (status and status != "ok") or "denied" in low or "error" in low:
+            return "error", label, text
         return "tool", label, text
     if ("finding" in low) and kind in ("mark", "tell"):
         return "finding", label, text
     if kind == "ask":
         return "approval", label, text
+    if kind == "tell":
+        if text.startswith(("notes:", "observation:", "asks:")):
+            return "observation", label, text
+        if text.startswith("replies:"):
+            return "agent", label, _strip_prefix(text, "replies:")
+    if kind == "mark":
+        return "coverage", label, text
     if is_root:
         if text.startswith("Delegated"):
-            return "delegation", "ROOT - delegation", text
-        return "root", "ROOT", text
+            return "delegation", "Orchestrator - delegation", text
+        return "root", "Orchestrator", text
     return "agent", label, text
 
 
@@ -524,14 +563,28 @@ if HAVE_TEXTUAL:
             super().__init__(_message_renderable(css_kind, badge, body, accent),
                              id=f"msg-{key}", classes=css_kind)
 
-    class ToolEvent(Collapsible):
-        """A tool execution, collapsed to a one-line summary and expandable on click."""
+    def _step_renderable(css_kind: str, body: str, detail: str):
+        """One nested sub-step: an icon, the concrete action, and (for a tool) a dim line
+        with what it returned - so the operator sees what actually happened, inline."""
+        from rich.console import Group
+        from rich.text import Text
 
-        def __init__(self, key: str, summary: str, details: str) -> None:
-            # ASCII-safe toggle markers - the default arrow glyphs tofu on some
-            # Windows consoles.
-            super().__init__(Static(details), title=summary, collapsed=True, id=f"msg-{key}",
-                             collapsed_symbol="[+]", expanded_symbol="[-]")
+        icon, colour = _STEP_ICON.get(css_kind, ("\u2022", MUTED))
+        head = Text()
+        head.append(f"{icon} ", style=f"bold {colour}")
+        head.append(body, style=TEXT)
+        if detail:
+            return Group(head, Text(detail, style=DIM))
+        return head
+
+    class StepLine(Static):
+        """A nested sub-step under a narration heading: a tool run, observation, finding,
+        coverage mark or approval - shown as an icon line with a left connector."""
+
+        def __init__(self, key: str, css_kind: str, body: str, detail: str = "") -> None:
+            self.body = body  # plain text, for tests and copy
+            super().__init__(_step_renderable(css_kind, body, detail),
+                             id=f"msg-{key}", classes=f"substep {css_kind}")
 
     class ChatInput(TextArea):
         """Multiline composer: Enter sends, Shift+Enter (or Ctrl+J) adds a newline,
@@ -836,11 +889,10 @@ if HAVE_TEXTUAL:
                 key = f"{e['actor']}-{e['seq']}"
                 self._seen_msgs.add(key)
                 css_kind, source, body = _classify(e)
-                if css_kind == "tool":
-                    # The collapsible opens to the tool's own summary (what it executed
-                    # and returned) when there is one, so the operator can see the detail.
-                    detail = e.get("detail") or body
-                    conv.mount(ToolEvent(key, f"tool call  {body}", detail))
+                if css_kind in _SUBSTEP_KINDS:
+                    # A nested icon line (tool run, observation, finding, ...) under the
+                    # preceding narration; a tool also shows what it returned, inline.
+                    conv.mount(StepLine(key, css_kind, body, e.get("detail") or ""))
                 else:
                     conv.mount(ChatMessage(key, css_kind, source, body))
             self._last_activity_mono = time.monotonic()

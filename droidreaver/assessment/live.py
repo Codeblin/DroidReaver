@@ -131,13 +131,21 @@ def _timeline_line(e) -> dict[str, Any] | None:
         text = d.get("reasoning") or d.get("narration") or ""
         return {"kind": "thinks", "text": f"thinks: {_cap(text, 600)}"}
     if a == "tool.invoked":
-        line: dict[str, Any] = {"kind": "tool", "text": f"{d.get('tool', '?')} -> {e.result}"}
+        tool = d.get("tool", "?")
+        args = _cap(d.get("args"), 140)
+        # Show the concrete action (the command/file/package), not just the tool name.
+        text = f"{tool}  {args}" if args else f"{tool} -> {e.result}"
+        line: dict[str, Any] = {"kind": "tool", "text": text, "status": e.result}
         detail = _cap(d.get("summary"), 400)
         if detail:
             line["detail"] = detail
         return line
     if a == "tool.denied":
-        line = {"kind": "tool", "text": f"{d.get('tool', '?')} denied ({d.get('error_category') or 'policy'})"}
+        tool = d.get("tool", "?")
+        args = _cap(d.get("args"), 140)
+        base = f"{tool}  {args}" if args else tool
+        text = f"{base} denied ({d.get('error_category') or 'policy'})"
+        line = {"kind": "tool", "text": text, "status": "denied"}
         detail = _cap(d.get("summary"), 400)
         if detail:
             line["detail"] = detail
@@ -208,19 +216,61 @@ def _agents_and_timelines(events, workers, run, awaiting=()):
         timelines.setdefault(e.actor, []).append(line)
 
     agents = [{
-        "id": "root", "label": "ROOT", "role": "Coordinator", "status": "running" if run and run.get(
+        "id": "root", "label": "Orchestrator", "role": "Coordinator", "status": "running" if run and run.get(
             "stopped_at") is None else "done",
         "steps": (run or {}).get("root_calls", 0), "max_steps": (run or {}).get("max_steps"),
         "timeline": timelines.get("root", [])[-AGENT_TIMELINE:],
     }]
+    used: set[str] = set()
     for i, w in enumerate(workers, start=1):
         agents.append({
-            "id": w["id"], "label": f"A-{i:02d}", "role": _cap(w["objective"], 60) or "Worker",
+            "id": w["id"], "label": _short_agent_name(w.get("objective"), w.get("areas"), i, used),
+            "role": _cap(w["objective"], 60) or "Worker",
             "status": w["status"], "steps": w["steps"], "max_steps": w["max_steps"],
             "awaiting": w["id"] in awaiting,
             "timeline": timelines.get(w["id"], [])[-AGENT_TIMELINE:],
         })
     return agents
+
+
+# A short role word per coverage area, so a worker gets a descriptive name (e.g.
+# "Components", "Storage") instead of "A-01". Falls back to the objective's own words.
+_AREA_NAME = {
+    "identity": "Identity", "app-flags": "Flags", "exported-components": "Components",
+    "permissions": "Permissions", "package-structure": "Structure", "signing": "Signing",
+    "native-code": "Native", "network-config": "Network", "component-code": "CodeAudit",
+    "data-storage": "Storage", "webviews": "WebViews", "crypto": "Crypto",
+}
+
+_NAME_STOP = {"the", "and", "for", "of", "a", "an", "to", "in", "on", "with", "check", "audit",
+              "analyze", "analyse", "examine", "review", "assess", "app", "application", "its",
+              "inspect", "enumerate", "scan", "test", "probe", "find", "verify", "validate", "map",
+              "look", "investigate", "gather", "collect", "identify"}
+
+
+def _short_agent_name(objective: Any, areas: Any, index: int, used: set[str]) -> str:
+    """A short, descriptive worker name derived from its areas (preferred) or objective.
+    Deduplicated across workers; falls back to ``A-NN`` if nothing usable is found."""
+    name = ""
+    for a in (areas or []):
+        if a in _AREA_NAME:
+            name = _AREA_NAME[a]
+            break
+    if not name:
+        for word in str(objective or "").replace("-", " ").split():
+            w = "".join(ch for ch in word if ch.isalnum())
+            if len(w) >= 3 and w.lower() not in _NAME_STOP:
+                name = w[:1].upper() + w[1:]
+                break
+    if not name:
+        name = f"A-{index:02d}"
+    base = name
+    n = 2
+    while name in used:
+        name = f"{base}-{n}"
+        n += 1
+    used.add(name)
+    return name
 
 
 def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = RECENT_EVENTS) -> dict[str, Any]:
