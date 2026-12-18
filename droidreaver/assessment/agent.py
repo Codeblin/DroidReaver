@@ -130,8 +130,10 @@ DEVICE_ACTION_TOOLS = (
 )
 # Consequential dynamic instrumentation of the in-scope app (M9.3), offered only when a
 # device is authorized. Like the device actions, every call is queued for approval (or
-# lab-auto approves it).
+# lab-auto approves it). console.ready gets the device frida-ready (push & start
+# frida-server) so the agent can self-prepare before instrumenting.
 DYNAMIC_TOOLS = (
+    "console.ready",
     "arsenal.run_dynamic",
 )
 
@@ -477,6 +479,11 @@ DEVICE_RULES = """- With an authorized device in scope you also have read-only d
   operator-approved device actions against the target app: start_activity (an exported activity or deep link),
   send_broadcast, query_provider (read-only content query of an exported provider), run_as (read a debuggable
   app's private files, no root) and backup (adb backup where allowBackup is set).
+- Dynamic workflow: when static evidence takes a finding as far as it can and confirming it needs the running
+  app, go dynamic. First get the device frida-ready with console.ready (it pushes and starts frida-server,
+  matching the host's Frida runtime - the `ready` console verb). Check console.exec status first if unsure;
+  if console.ready reports frida-server is not running as root on a rooted device, Frida hooks will fail and
+  you should say so and fall back to the read-only device actions. Only then instrument.
 - You can run dynamic instrumentation against the in-scope target app with arsenal.run_dynamic (frida,
   objection, medusa): author a script with script.write (for example a Frida hook) and pass it as
   script=<a-...>; in the args {package} and {device} are bound to the session scope, so you cannot target

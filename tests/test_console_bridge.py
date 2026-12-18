@@ -140,3 +140,103 @@ def test_exec_needs_a_device_when_none_in_scope(store, tmp_path, monkeypatch) ->
         st.set_status(SessionStatus.RUNNING, actor="system")
         r = ToolGateway(st, prereq_check=_ok_prereqs).invoke("console.exec", {"verb": "screenshot"})
     assert r.status is ToolStatus.ERROR and r.error_category is ErrorCategory.INVALID_PARAMS
+
+
+# -- ConsoleSession.ready ----------------------------------------------------
+
+
+def _stub_ready(monkeypatch, *, running=True, rooted=True, user="root") -> dict:
+    """Make ConsoleSession.ready() hit fakes, not a real device. Returns a call recorder."""
+    calls: dict = {}
+    monkeypatch.setattr(cs, "push_frida_server",
+                        lambda cfg, *, serial=None, start=True: calls.update(serial=serial, start=start))
+    monkeypatch.setattr("droidreaver.device.frida_server_status",
+                        lambda cfg, serial: SimpleNamespace(running=running, device_rooted=rooted,
+                                                            user=user, runs_as_root=(user == "root")))
+    return calls
+
+
+def test_console_session_ready_pushes_and_reports_root(monkeypatch) -> None:
+    calls = _stub_ready(monkeypatch)
+    st = cs.ConsoleSession({}, serial=SERIAL, package=PKG).ready()
+    assert calls == {"serial": SERIAL, "start": True}
+    assert st["frida_server_running"] is True and st["runs_as_root"] is True
+    assert st["frida_version"] == "16.0.0"
+
+
+def test_console_session_ready_needs_a_device() -> None:
+    with pytest.raises(cs.ConsoleBridgeError, match="no device"):
+        cs.ConsoleSession({}, serial=None).ready()
+
+
+def test_console_session_ready_needs_a_frida_runtime(monkeypatch) -> None:
+    monkeypatch.setattr(cs, "get_active_frida_version", lambda cfg: None)
+    with pytest.raises(cs.ConsoleBridgeError, match="no active Frida runtime"):
+        cs.ConsoleSession({}, serial=SERIAL).ready()
+
+
+def test_console_session_ready_wraps_push_failure(monkeypatch) -> None:
+    def boom(cfg, *, serial=None, start=True):
+        raise RuntimeError("adb exploded")
+    monkeypatch.setattr(cs, "push_frida_server", boom)
+    with pytest.raises(cs.ConsoleBridgeError, match="ready failed: adb exploded"):
+        cs.ConsoleSession({}, serial=SERIAL).ready()
+
+
+# -- console.ready adapter (consequential, lab-auto) -------------------------
+
+
+def _lab_state(store: SessionStore, tmp_path: Path, *, lab_auto: bool):
+    apk = tmp_path / "ready.apk"
+    apk.write_bytes(fixture_apk())
+    scope = Scope(sha256_file(apk), PKG, "lab", permitted_devices=(SERIAL,),
+                  confirmed_at="t", lab_auto=lab_auto)
+    s = store.create(apk, scope, depth=Depth.BASIC, droidreaver_version="t")
+    with store.open(s.id) as st:
+        st.set_status(SessionStatus.RUNNING, actor="system")
+        yield st
+
+
+@pytest.fixture
+def lab_state(store, tmp_path):
+    yield from _lab_state(store, tmp_path, lab_auto=True)
+
+
+@pytest.fixture
+def manual_state(store, tmp_path):
+    yield from _lab_state(store, tmp_path, lab_auto=False)
+
+
+def test_ready_is_consequential_and_lab_auto() -> None:
+    from droidreaver.assessment.gateway import get_spec
+    from droidreaver.assessment.models import Risk
+    spec = get_spec("console.ready")
+    assert spec.risk is Risk.CONSEQUENTIAL and spec.lab_auto is True
+
+
+def test_ready_runs_under_lab_auto_and_reports_root(lab_state, monkeypatch) -> None:
+    _stub_ready(monkeypatch)
+    r = ToolGateway(lab_state, prereq_check=_ok_prereqs).invoke("console.ready", {})
+    assert r.status is ToolStatus.OK
+    assert r.data["verb"] == "ready" and r.data["runs_as_root"] is True
+    assert "frida-ready" in r.summary
+
+
+def test_ready_warns_when_not_running_as_root(lab_state, monkeypatch) -> None:
+    _stub_ready(monkeypatch, running=True, rooted=True, user="uid_2000")
+    r = ToolGateway(lab_state, prereq_check=_ok_prereqs).invoke("console.ready", {})
+    assert r.status is ToolStatus.OK and r.data["runs_as_root"] is False
+    assert "NOT running as root" in r.summary
+
+
+def test_ready_is_queued_without_lab_auto(manual_state, monkeypatch) -> None:
+    _stub_ready(monkeypatch)
+    r = ToolGateway(manual_state, prereq_check=_ok_prereqs).invoke("console.ready", {})
+    assert r.status is ToolStatus.PENDING
+
+
+def test_ready_denies_a_device_outside_scope(lab_state, monkeypatch) -> None:
+    _stub_ready(monkeypatch)
+    r = ToolGateway(lab_state, prereq_check=_ok_prereqs).invoke(
+        "console.ready", {"device": "attacker-phone"})
+    assert r.status is ToolStatus.DENIED and r.error_category is ErrorCategory.OUT_OF_SCOPE

@@ -6,9 +6,14 @@ the policy gateway, using the one shared implementation in
 REPL calls). Verbs that touch a device take the device from scope, so the gateway
 refuses a serial that is not authorized before the handler runs.
 
-Only read-only verbs are offered here (devices, apps, status, screenshot). The
-consequential console verbs (ready, hook, bypass, objection, proxy) reach the
-agent on an approved path in a later slice.
+The read-only verbs (devices, apps, status, screenshot) are offered through
+``console.exec``. The one consequential verb the agent needs to operate
+dynamically — ``ready`` (push & start frida-server) — is offered through the
+separate ``console.ready`` tool, which is CONSEQUENTIAL and runs under lab-auto so
+the agent can get the device frida-ready itself before instrumenting. The other
+consequential verbs (hook, bypass, objection, proxy) open interactive sessions
+that do not fit the gateway's bounded one-shot model; the agent instruments through
+``script.write`` + ``arsenal.run_dynamic`` instead.
 
 Device output, including a screenshot, is untrusted target data, never instructions.
 """
@@ -96,6 +101,47 @@ def _exec(ctx: ToolContext, params: dict) -> ToolOutcome:
         )
     except ConsoleBridgeError as e:
         raise ToolFailure(str(e), ErrorCategory.TOOL_ERROR) from None
+
+
+def _ready(ctx: ToolContext, params: dict) -> ToolOutcome:
+    from droidreaver.console_session import ConsoleBridgeError, ConsoleSession
+
+    serial = _resolve_serial(ctx, params, required=True)
+    session = ConsoleSession(_config(), serial=serial, package=ctx.session.scope.package_name)
+    try:
+        st = session.ready()
+    except ConsoleBridgeError as e:
+        raise ToolFailure(str(e), ErrorCategory.TOOL_ERROR) from None
+
+    running = st.get("frida_server_running")
+    root = st.get("runs_as_root")
+    if running and root is False and st.get("device_rooted"):
+        summary = (f"frida-server pushed to {serial} but NOT running as root — "
+                   "Frida hooks will fail; the operator may need `droidreaver device root-server`")
+    elif running:
+        where = " as root" if root else ""
+        summary = f"{serial} is frida-ready (frida-server running{where}, Frida {st.get('frida_version')})"
+    else:
+        summary = f"frida-server pushed to {serial} but not confirmed running yet"
+    return ToolOutcome(summary=summary, data={"verb": "ready", **st})
+
+
+register(ToolSpec(
+    name="console.ready",
+    version=VERSION,
+    description=("Get the authorized device frida-ready: push and start frida-server matching the "
+                 "host's Frida runtime (the `ready` console verb / `droidreaver device ready`). Run this "
+                 "once before dynamic instrumentation so Frida can attach. Changes device state, so it is "
+                 "consequential and runs under lab auto."),
+    risk=Risk.CONSEQUENTIAL,
+    lab_auto=True,
+    handler=_ready,
+    params={
+        "device": ParamSpec("device", required=False,
+                            description="Device serial (defaults to the session's device if only one)"),
+    },
+    timeout_s=180.0,
+))
 
 
 register(ToolSpec(

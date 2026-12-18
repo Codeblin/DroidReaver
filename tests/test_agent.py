@@ -172,9 +172,11 @@ def test_default_tools_wire_in_the_arsenal_and_scripts() -> None:
     for t in ("arsenal.list", "arsenal.run", "console.exec", "script.write"):
         assert t in static, t
     assert "arsenal.run_dynamic" not in static  # dynamic execution needs a device
+    assert "console.ready" not in static  # frida-prep needs a device too
 
     with_device = default_tools(_Scope(device=True))
     assert "arsenal.run_dynamic" in with_device
+    assert "console.ready" in with_device  # the agent can get the device frida-ready itself
 
 
 def test_prompt_describes_the_arsenal_and_permits_scripts() -> None:
@@ -188,6 +190,8 @@ def test_prompt_describes_the_arsenal_and_permits_scripts() -> None:
     device = " ".join(_with_device_rules(SYSTEM_PROMPT).lower().split())
     assert "arsenal.run_dynamic" in device and "frida" in device
     assert "arsenal.run_dynamic" in " ".join(DEVICE_RULES.lower().split())
+    # the device variant teaches the self-prep step: get the device frida-ready first
+    assert "console.ready" in device
 
 
 def test_system_prompt_requires_per_turn_narration() -> None:

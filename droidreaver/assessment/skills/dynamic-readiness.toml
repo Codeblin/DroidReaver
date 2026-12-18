@@ -7,8 +7,8 @@ areas = []
 tools = ["device.list", "device.probe", "device.network", "device.dumpsys", "device.logcat"]
 references = [
   "OWASP MASTG (dynamic analysis methodology, not proof of exploitability)",
-  "DroidReaver decision D11 (validation methods and when each is possible)",
-  "DroidReaver decision D15 (the capability probe records what a device allows)",
+  "DroidReaver: the validation methods and when each is possible on a given device",
+  "DroidReaver: the capability probe records what a device allows and why not",
 ]
 evidence = [
   "The invocation ID (i-...) of the device.probe call whose result you read.",
