@@ -119,6 +119,10 @@ class RealSource:
             pass
 
 
+# Agent statuses after which an agent takes no more steps (it will not read a new message).
+_ENDED_STATUSES = frozenset({"completed", "done", "failed", "cancelled", "budget-exhausted", "incomplete"})
+
+
 # -- palette ---------------------------------------------------------------------------
 # These hex values mirror engage.tcss. The .tcss styles the widgets; these are only for
 # the Rich renderables that fill a widget's content (status words, meters, headings).
@@ -478,6 +482,7 @@ if HAVE_TEXTUAL:
         def __init__(self, key: str, css_kind: str, source: str, body: str) -> None:
             accent = _MSG_ACCENT.get(css_kind, MUTED)
             badge = _badge_text(css_kind, source)
+            self.body = body  # plain text, for tests and copy
             super().__init__(_message_renderable(css_kind, badge, body, accent),
                              id=f"msg-{key}", classes=css_kind)
 
@@ -776,11 +781,21 @@ if HAVE_TEXTUAL:
                 return
             inp.push_history(text)
             inp.text = ""
-            target = self._agents[self.selected]["id"]
+            agent = self._agents[self.selected]
+            target = agent["id"]
             try:
                 self.source.send_instruction(target, text)
             except Exception as e:  # noqa: BLE001 - a successful send shows in the timeline
                 self.notify(f"could not send: {e}", severity="error", timeout=4)
+                return
+            # The note is read by the agent before its next model call; say so when that
+            # call will not come (agent done, or the run is over), instead of a silent wait.
+            status = agent.get("status") or ""
+            if not self._last_snap.get("active", True) or status in _ENDED_STATUSES:
+                self.notify(f"{agent.get('label', target)} is not running, so it will not read this message",
+                            severity="warning", timeout=6)
+            # Show it at once rather than on the next poll.
+            self._tick()
 
         def on_chat_input_submitted(self, event: "ChatInput.Submitted") -> None:
             self._send()

@@ -309,3 +309,53 @@ def test_results_summary_is_counts_only(state) -> None:
     assert any("Coverage:" in l for l in lines)
     out = _text(render_summary(snap))
     assert "Results" in out
+
+
+# -- operator messages in the live view (engage regression, 2026-12-18) --------------
+
+
+def test_operator_message_and_agent_reply_show_in_the_addressed_agents_timeline(state) -> None:
+    """Regression: a message typed in the engage view was stored but never shown, and the
+    agent's answer was not recorded, so the operator saw neither."""
+    from droidreaver.assessment.agent import OPERATOR_INSTRUCTION
+    from droidreaver.assessment.models import Event
+
+    apk = _apk(state)
+    sent: list[dict] = []
+
+    def send_note(_req):
+        state.add_event(Event(session_id=state.session().id, actor="operator",
+                              action=OPERATOR_INSTRUCTION, result="root", data={"text": "check the webviews"}))
+        sent.append(snapshot(state))
+        return Reply(tool_calls=(_call("apk_inventory", 1, apk=apk),))
+
+    script = [
+        send_note,
+        Reply(content="Understood: I will look at the WebView settings next.",
+              tool_calls=(_call("apk_inventory", 2, apk=apk),)),
+        Reply(content="unrelated narration", tool_calls=(_call("finish", 3, summary="done"),)),
+    ]
+    agent, _ = _agent(state, script)
+    agent.run()
+
+    # Shown right after sending, before the agent has read it.
+    [mid] = sent
+    root_mid = [e["text"] for e in mid["agents"][0]["timeline"]]
+    assert "operator: check the webviews" in root_mid
+
+    texts = [e["text"] for e in snapshot(state)["agents"][0]["timeline"]]
+    assert "received your message" in texts
+    assert "replies: Understood: I will look at the WebView settings next." in texts
+    assert not any("unrelated narration" in t for t in texts)  # only the answering turn is kept
+
+
+def test_a_message_to_all_agents_shows_in_every_agents_timeline(state) -> None:
+    from droidreaver.assessment.live import _agents_and_timelines
+    from droidreaver.assessment.models import Event
+
+    state.add_event(Event(session_id=state.session().id, actor="operator", action="operator.instruction",
+                          result="all", data={"text": "stay on static analysis"}))
+    workers = [{"id": "w-1", "objective": "manifest", "status": "running", "steps": 0, "max_steps": 5}]
+    agents = _agents_and_timelines(state.events(), workers, None)
+    for ag in agents:
+        assert [e["text"] for e in ag["timeline"]] == ["operator: stay on static analysis"]

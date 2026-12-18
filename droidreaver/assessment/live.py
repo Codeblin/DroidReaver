@@ -110,6 +110,7 @@ def _feed_line(e) -> str:
 
 
 AGENT_TIMELINE = 40  # timeline entries kept per agent for the conversation pane
+OPERATOR_INSTRUCTION = "operator.instruction"  # same action name as agent.OPERATOR_INSTRUCTION
 
 
 def _timeline_line(e) -> dict[str, Any] | None:
@@ -150,6 +151,14 @@ def _timeline_line(e) -> dict[str, Any] | None:
         return {"kind": "mark", "text": "steered to consolidate before finishing"}
     if a == "agent.consolidation_cadence":
         return {"kind": "mark", "text": "steered to consolidate after a run of reads"}
+    if a == OPERATOR_INSTRUCTION:
+        # The operator's own words, shown in the addressed agent's stream (the live
+        # view renders "operator: ..." as a YOU message).
+        return {"kind": "tell", "text": f"operator: {_cap(d.get('text'), 600)}"}
+    if a == "operator.instruction_received":
+        return {"kind": "mark", "text": "received your message"}
+    if a == "operator.reply":
+        return {"kind": "tell", "text": f"replies: {_cap(d.get('text'), 600)}"}
     return None
 
 
@@ -157,6 +166,7 @@ _TIMELINE_ACTIONS = frozenset({
     "tool.invoked", "tool.denied", "observation.recorded", "finding.proposed", "finding.revised",
     "question.opened", "coverage.recorded", "skill.loaded", "approval.requested", "approval.executed",
     "agent.consolidation_nudge", "agent.consolidation_cadence",
+    OPERATOR_INSTRUCTION, "operator.instruction_received", "operator.reply",
 })
 
 
@@ -173,6 +183,13 @@ def _agents_and_timelines(events, workers, run, awaiting=()):
         # A global sequence so the unified conversation timeline can merge every
         # agent's entries back into one ordered stream.
         line["seq"] = e.seq
+        if e.action == OPERATOR_INSTRUCTION:
+            # Written by the operator, addressed to an agent: file it under the target
+            # ("all" reaches the root and every worker).
+            targets = ["root", *(w["id"] for w in workers)] if e.result == "all" else [e.result]
+            for t in targets:
+                timelines.setdefault(t, []).append(dict(line))
+            continue
         timelines.setdefault(e.actor, []).append(line)
 
     agents = [{
