@@ -399,9 +399,9 @@ def session_watch(session_id: str | None, interval: float, once: bool) -> None:
     from droidreaver.keys import KeyReader
 
     try:
-        with KeyReader() as keys, Live(render(snap), console=console, refresh_per_second=4) as live, \
+        with KeyReader() as keys, Live(console=console, auto_refresh=False, screen=True) as live, \
                 LiveObserver(session_dir, live, interval=interval, controller=LiveController(allow_quit=True),
-                             keys=keys) as observer:
+                             keys=keys, dashboard=True) as observer:
             while not observer.quit and (observer.last is None or observer.last["active"]):
                 time.sleep(0.2)
     except KeyboardInterrupt:
@@ -807,19 +807,25 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             agent = SupervisedAgent(state, model, cancel=cancel, limits=AgentLimits(
                 max_steps=max_steps, max_workers=max_workers, max_parallel_workers=max_parallel,
                 max_finish_nudges=3, max_gather_streak=12))
+            from droidreaver.assessment import tui
+
             if plain or not console.is_terminal:
                 with console.status("[cyan]Agent working…[/]"):
                     result = agent.run()
+            elif tui.available():
+                # The full-screen Textual view; the agent runs on a worker thread.
+                result = tui.run_session(state.dir, worker=agent.run, cancel=cancel)
             else:
+                # Fallback when the `ui` extra is not installed: the rich live view.
                 from rich.live import Live
 
                 from droidreaver.assessment.live import LiveObserver
                 from droidreaver.assessment.live_controls import LiveController
                 from droidreaver.keys import KeyReader
 
-                with KeyReader() as keys, Live(Text("Starting the agent…", style="cyan"), console=console,
-                                               refresh_per_second=4, transient=False) as live, \
-                        LiveObserver(state.dir, live, controller=LiveController(), keys=keys):
+                with KeyReader() as keys, \
+                        Live(console=console, auto_refresh=False, screen=True) as live, \
+                        LiveObserver(state.dir, live, controller=LiveController(), keys=keys, dashboard=True):
                     result = agent.run()
         except RunnerBusy as e:
             console.print(f"[red]{escape(str(e))}[/]")

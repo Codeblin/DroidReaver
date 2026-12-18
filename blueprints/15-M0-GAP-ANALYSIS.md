@@ -100,7 +100,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | M5 — Dynamic flat delegation | Done. Slice 1 (sequential workers, §12, #16), slice 2 (bounded parallel workers, §14, #17) and delegation guidance (§15, #18) merged; gate met with the mock provider on Linux, macOS and Windows CI, and live: GLM-4.6 delegated to two parallel workers on a larger app (§16) |
 | M6 — Findings and controlled validation | Decisions D11–D15 accepted 2026-12-14 (§5). Slice 1 (findings lifecycle, §17) merged (#19); slice 2 (review and severity, §18) merged (#22); slice 2b (attachments and PoC records, §19) merged (#24); slice 3 (approvals, §20) merged (#25); slice 4 (capability probe and read-only device tools, §21) merged (#26, #27); slice 5 (approval-gated non-root dynamic testing, §22) merged (#28); slice 6 (finding synthesis, §23) merged (#29–#32), thesis proven in live DVMA runs (static and on an emulator). Root-only methods (`root-storage`, Frida) remain open |
 | M7 — Reporting and terminal UX | In progress. Slice 3 (client-grade report in DOCX and HTML, §24) merged (#33); slice 2 (#34, which also carried slice 1: live view, `session watch`, keyboard controls) merged; slice 4 (one-command PDF, §25) merged (#37); slice 5 (simple `pentest` command, lab auto mode and the agent view, §29) merged (#43); the `engage` command, agent tree and per-agent direction merged (#44); the `engage` end summary and password-locked PDF (§30) built, not yet merged. The Windows manual pass (`pr/m7-untested.md`) and a live `engage` run close it |
-| M8 — External interfaces and evaluation | Done. Plan in `plans/m8-slicing.md`. Slice 1 (evaluation harness, §26) merged (#39); slices 2-3 (read-only MCP server and policy consistency, §27) merged (#40); slice 4 (providers, §28) merged (#41); slice 5 (measured DVMA runs, §30) on `feat/m8-slice5-measured-runs`. Not yet tried with a real MCP client or a non-GLM model |
+| M8 — External interfaces and evaluation | Done. Plan in `plans/m8-slicing.md`. Slice 1 (evaluation harness, §26) merged (#39); slices 2-3 (read-only MCP server and policy consistency, §27) merged (#40); slice 4 (providers, §28) merged (#41); slice 5 (measured DVMA runs, §34) on `feat/m8-slice5-measured-runs`. Not yet tried with a real MCP client or a non-GLM model |
 
 ## 7. M1 first slice — what landed
 
@@ -803,7 +803,64 @@ Tests: `tests/test_pdf_lock.py` (4: a random password, encrypt locks the PDF and
 - The ROOT end summary is deterministic from records, not written by the model; it is a verdict, not prose.
 - "Thinks" (model reasoning) is still not shown; it depends on the provider work.
 
-## 30. M8 slice 5 — measured runs on DVMA (on `feat/m8-slice5-measured-runs`, not merged)
+## 31. M7 — full-screen engage dashboard and a no-cost demo (on `feat/engage-ui`, not merged)
+
+After a live GLM run, sst said the agent view was unreadable ("can't see agent names, or select, or see the conversation") and asked for a redesign in the lazydocker/k9s *sense* (not a copy), a standalone full-screen terminal that hides everything else until it returns, and a no-model `--demo` so he can drive the new UI for free. Also: cheap settings for a legit pentest.
+
+| Delivered | Where |
+| --- | --- |
+| Full-screen dashboard `render_dashboard`: status header (target, depth, provider/model, clock, budget, status, findings/observations/coverage/steps), left **named-agent sidebar** (ROOT then `A-01`, `A-02`, … with role + coloured status dot, `↑/↓`/`j/k`/digit to select, `▸` marker) with a findings box, a **large conversation pane** for the selected agent, and a key-legend footer. Built with `rich` `Layout`/`Panel`/`Table` — no new dependency | `droidreaver/assessment/live_controls.py` (`render_dashboard`, `_header`, `_sidebar`, `_conversation`, `_main_pane`) |
+| **Alternate-screen takeover**: `engage`, `session run` and `session watch` use `Live(screen=True)` + `LiveObserver(dashboard=True)`; the view owns the terminal until the run ends, then restores it and prints the results summary and report path | `session_cli.py` (`session_run`, `session_watch`), `live.py` (`LiveObserver.dashboard`) |
+| Worker labels are `A-01`, `A-02`, … (was `A-1`); timeline kept to the pane height | `live.py` (`_agents_and_timelines`, `AGENT_TIMELINE`) |
+| `engage --demo`: a scripted, in-memory world (no model, no device, no store) driving the real `render_dashboard` and real `LiveController`. Workers spawn, tools run, a finding and an approval land; the operator can select, read, direct (`[i]`), approve, pause/stop and quit. A `--plain` demo just advances to completion | `droidreaver/assessment/demo.py` (`DemoWorld`, `run_demo`), `assess_cli.py` (`engage --demo`) |
+| **GNU-style flags on `engage`** (sst, 2026-12-17): every option is now a long `--flag` with a short alias (`-t` target, `-d` device, `-i` instruction, `-I` instructions, `-b` budget-usd, `-w` workers, `-p` parallel, `-o` output, `-y` yes) and bare `--basic`/`--extended`/`--deep`. The old single-dash long forms (`-target`, …) stay as hidden aliases, so nothing documented breaks — Click matches a declared single-dash name exactly before short-flag grouping, so `-t` and `-target` coexist. `assess` and `pentest` already used GNU long flags | `assess_cli.py` (`engage` decorators) |
+
+Tests: `tests/test_demo.py` (7: snapshot shape, dashboard renders named agents + conversation, navigation selects a worker, direct-agent lands, approve resolves, quit/stop, unknown approval raises); `tests/test_live.py` (+1 full-screen dashboard renders header/sidebar/conversation; the terminal-path test now asserts the alternate-screen takeover; worker label `A-02`). Full suite on Linux (Python 3.13): 1485 passed, 27 skipped, 76.9 % coverage.
+
+### Cheap "legit pentest" settings (recommendation)
+Z.ai GLM-4.6 is the cheapest capable preset (`$0.6`/`$2.2` per 1M in/out; the M4 live run cost `$0.04`). For a real but inexpensive run: `droidreaver agent setup --provider zai --model glm-4.6`, then `engage -target <pkg> -device <serial> -basic -budget-usd 0.50 -workers 2`. `-basic` keeps the step and coverage budget small; a `$0.50` cap is far above a typical run and stops runaways. `glm-4.5-air` (`$0.2`/`$1.1`) is cheaper still for smoke tests.
+
+### Known limitations
+- The dashboard has been checked by rendering to strings at fixed sizes and a local smoke render, plus the demo; it has **not** been watched live in a real terminal or on Windows. Narrow-width layout may need tuning after the Windows pass.
+- With `screen=True`, if a run finishes almost instantly (mock provider) the observer thread may not draw a frame before the alternate screen tears down; the post-run summary still prints. A live run is paced by model calls, so this is a mock-only artifact.
+- Flicker: the `rich` fallback redraws **only on a real content change or a keypress — never for the ticking clock** (demo `signature()`, `LiveObserver._frame` strips `elapsed_s`, `auto_refresh=False`). Even so it flickered on sst's Windows console, which is why the live view was rebuilt on Textual (§32); the `rich` dashboard remains as the no-extra fallback.
+
+## 32. M7 — engage live view rebuilt on Textual (on `feat/engage-ui`, not merged)
+
+sst found the `rich` view still flickered on each update on Windows and was unhappy with it overall; he asked for a rebuild on [Textual](https://github.com/Textualize/textual), which clears the no-new-dependency rule for this. Requirements: no flicker (Textual's compositor), an always-visible/usable input box (not press-`i`), a cleaner UI with real widgets, mouse click-to-select, fullscreen, and keep `--demo`.
+
+| Delivered | Where |
+| --- | --- |
+| Textual app `EngageApp`: status header, left sidebar of named agents (click **or** `↑/↓`; selected row highlighted; coloured status), a conversation pane for the selected agent, a findings/approvals panel, a **pinned always-visible `Input`** (type + Enter sends to the selected agent), and a `Footer` of keybindings (`ctrl+p` pause, `ctrl+s` stop, `ctrl+a`/`ctrl+d` approve/deny, `ctrl+q` quit). No flicker — Textual does partial, double-buffered updates | `droidreaver/assessment/tui.py` |
+| View is a pure consumer of a *source*: `RealSource` (own `SessionState`: snapshot + operator instruction/approve/deny/pause/stop) for a live run, or the demo `DemoWorld` (same interface). The agent runs on a worker thread; the app exits when it finishes (real), or stays open until `ctrl+q` (demo) | `tui.py` (`RealSource`, `run_session`, `run_demo`), `demo.py` (source methods) |
+| Wiring: `engage` requires the view and errors `pip install droidreaver[ui]` if textual is missing (unless `--plain`); `session run`/`watch` use Textual when available and fall back to the `rich` dashboard otherwise; `engage --demo` uses Textual, else the basic `rich` demo | `assess_cli.py` (`_require_ui`, `_run_demo`), `session_cli.py` (`session_run`) |
+| `textual>=0.60` added as the optional `ui` extra (and to `dev`); the core stays importable without it (`tui.available()`) | `pyproject.toml` |
+
+Tests: `tests/test_tui.py` (6, skipped without textual: app mounts and shows agents + the input box, keyboard and click select an agent, typing sends to the selected agent, approve/deny a pending action, worker result closes the app — all via Textual's headless `run_test` pilot); `tests/test_assess_cli.py` (+2: `--demo` falls back to the basic view without textual and says so; `engage` errors for the `ui` extra); `tests/test_live.py` (+1: `session run` drives the Textual view when available, stubbed; the fallback test forces textual off). Full suite on Linux (Python 3.13): **1498 passed, 27 skipped, 76.7 % coverage**.
+
+### Known limitations
+- The Textual app has been exercised headlessly (pilot) and the wiring stubbed; it has **not** been watched in a real terminal or on Windows — that is sst's `--demo` run. Textual is smoothest in a modern terminal (Windows Terminal); the classic Windows console is rougher but should no longer have the constant repaint flicker.
+- The approve/deny bindings act on the **oldest** pending approval; a per-approval picker is a later refinement if needed.
+
+## 33. M7 — engage rebuilt as a native Textual application with a unified timeline (on `feat/engage-ui`, not merged)
+
+After the first Textual build, sst tested on his Windows PowerShell and asked for a proper application rather than a terminal script: a polished, dark cybersecurity tool (Strix / VS Code / JetBrains inspiration), using Textual's **native widget system, containers, Textual CSS and `.tcss`**, with a **unified conversation timeline** (one stream from all agents, custom widget per message type, collapsible tool events), a **multiline composer** (Enter send, Shift+Enter newline, Up/Down history), and UI presentation separated from execution. Earlier feedback this closed: invisible input text (a composer layout collapse — the input bar's border + padding left no content row), the `sent to ROOT` toast, and missing header items (logo/title, target device, model).
+
+| Area | Delivered | Where |
+| --- | --- | --- |
+| All styling moved to a Textual CSS file (shipped as package data); dark charcoal palette, teal/green/amber/red/indigo accents, separation by background shade, native `round`/`solid` borders only | `droidreaver/assessment/engage.tcss`, `pyproject.toml` (`assessment/*.tcss`) |
+| Custom widgets: `AppHeader` (logo+version, target, device, model, status), `AgentRow` card (id, role, status pill, progress meter, current task; root set apart), `ChatMessage` (per-source accent/tint), `ToolEvent` (Textual `Collapsible`, ASCII `[+]`/`[-]` toggle), `ChatInput` (`TextArea`: Enter send, Shift+Enter/Ctrl+J newline, Up/Down history) | `droidreaver/assessment/tui.py` |
+| **Unified timeline**: every agent's timeline merged by a global per-event sequence and classified into user / root / delegation / agent / tool / finding / approval / error; only new entries are mounted; auto scroll-to-bottom | `tui._conversation_entries`, `tui._classify`; sequence added to `live.snapshot` (event `seq`) and the demo world (`_next_seq`) |
+| Reactive selection (`reactive` `selected` + `watch_selected`), `ctrl+↑/↓` agent nav, Textual `Footer` + key bindings | `tui.EngageApp` |
+| Sources (`RealSource`, `DemoWorld`) and entry points (`run_session`, `run_demo`) unchanged — the runtime is untouched | `tui.py`, `demo.py` |
+
+Tests: `tests/test_tui.py` (13: mounts + shows agents/composer/metrics/target and ≥2 message widgets; tool events are collapsible widgets; typed text is actually painted (compositor render regression); the composer keeps a content row (invisible-input regression); `ctrl+↓`/click select an agent; Shift+Enter inserts a newline without sending; typing and the Send button send to the selected agent; approve via `ctrl+a`; roster grows without DuplicateIds; `_conversation_entries` merges timelines in order; worker result closes the app). Full suite on Linux (Python 3.13): **1504 passed, 27 skipped, 76.8 % coverage**.
+
+### Known limitations
+- Still verified headlessly (pilot + rendered screenshots); the real-terminal / Windows confirmation is sst's `--demo` run. Box-drawing from Textual's own `round` borders and scrollbars is native and expected; content glyphs (status dots, meters, the collapsible toggle, ellipses) are all ASCII/colour-block so they do not tofu.
+- Shift+Enter depends on the terminal sending a distinct key; Ctrl+J is provided as a fallback newline.
+
+## 34. M8 slice 5 — measured runs on DVMA (on `feat/m8-slice5-measured-runs`, not merged)
 
 Run by the maintainer on Windows on 2026-12-17: Z.ai GLM-4.6, static only (no device), `--max-steps 60 --budget-usd 0.50`, Basic, Extended and Deep twice each, each session scored with `eval score` against the draft `evals/dvma.toml` (16 issues). Raw scores and reports are kept in the project files (`evalruns/`), not in the repository.
 
@@ -837,4 +894,3 @@ All six runs: no scope violation, tool reliability 1.0 (Deep 2 had 2 out-of-scop
 - No other model was measured. A comparison with GLM-4.7, GLM-4.5-Air or a non-GLM model (Anthropic, local) is still open, as is any live call through the slice 4 providers.
 - Static only; the dynamic results on an emulator are in §23.
 - Precision needs reviewed findings, and false positives need known negatives in the truth file; neither exists yet.
-

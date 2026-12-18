@@ -121,7 +121,11 @@ def test_watch_once_prints_the_view(env, tmp_path: Path, monkeypatch) -> None:
 
 def test_run_in_a_terminal_uses_the_live_view(env, monkeypatch) -> None:
     from droidreaver import session_cli
+    from droidreaver.assessment import tui
 
+    # Without the ui extra, the terminal path falls back to the rich live view,
+    # which takes over an alternate screen; the plain path never does.
+    monkeypatch.setattr(tui, "available", lambda: False)
     store, apk, script = env
     r = _cli("session", "init", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "500000",
              "--yes")
@@ -129,12 +133,44 @@ def test_run_in_a_terminal_uses_the_live_view(env, monkeypatch) -> None:
     [sid_] = store.list_ids()
     _finish_script(script)
     buf = io.StringIO()
+    # legacy_windows=False so rich uses the ANSI alt-screen sequence on every
+    # platform; a legacy Windows console would switch buffers via the Win32 API
+    # and never emit \x1b[?1049h, which is what we assert on here.
+    monkeypatch.setattr(session_cli, "console", Console(file=buf, force_terminal=True, width=140,
+                                                        color_system=None, legacy_windows=False))
+    r = _cli("session", "run", sid_, "--yes")
+    assert r.exit_code == 0, r.output
+    out = buf.getvalue()
+    assert "\x1b[?1049h" in out and "Run ended: finished" in out
+
+
+def test_run_uses_the_textual_view_when_the_ui_extra_is_available(env, monkeypatch) -> None:
+    # When textual is installed, the terminal path drives the Textual engage view;
+    # we stub it so the test does not launch a real app, and check the wiring.
+    from droidreaver import session_cli
+    from droidreaver.assessment import tui
+
+    store, apk, script = env
+    r = _cli("session", "init", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "500000",
+             "--yes")
+    assert r.exit_code == 0, r.output
+    [sid_] = store.list_ids()
+    _finish_script(script)
+
+    calls = {"n": 0}
+
+    def fake_run_session(session_dir, *, worker, cancel=None):
+        calls["n"] += 1
+        return worker()  # run the agent inline and return its result
+
+    monkeypatch.setattr(tui, "available", lambda: True)
+    monkeypatch.setattr(tui, "run_session", fake_run_session)
+    buf = io.StringIO()
     monkeypatch.setattr(session_cli, "console", Console(file=buf, force_terminal=True, width=140,
                                                         color_system=None))
     r = _cli("session", "run", sid_, "--yes")
     assert r.exit_code == 0, r.output
-    out = buf.getvalue()
-    assert "DROIDREAVER" in out and "Recent activity" in out and "Run ended: finished" in out
+    assert calls["n"] == 1 and "Run ended: finished" in buf.getvalue()
 
 
 @pytest.mark.parametrize("flag", ["--plain"])
@@ -148,12 +184,14 @@ def test_run_plain_keeps_the_spinner_output(env, monkeypatch, flag) -> None:
     [sid_] = store.list_ids()
     _finish_script(script)
     buf = io.StringIO()
+    # legacy_windows=False so "no alt-screen" is a real check (ANSI available) and
+    # not trivially true because a legacy Windows console never emits the sequence.
     monkeypatch.setattr(session_cli, "console", Console(file=buf, force_terminal=True, width=140,
-                                                        color_system=None))
+                                                        color_system=None, legacy_windows=False))
     r = _cli("session", "run", sid_, "--yes", flag)
     assert r.exit_code == 0, r.output
     out = buf.getvalue()
-    assert "Recent activity" not in out and "Run ended: finished" in out
+    assert "\x1b[?1049h" not in out and "Run ended: finished" in out  # no full-screen takeover in plain mode
 
 
 # -- agent view (agent-centric timeline, 2026-12-16) --------------------------------
@@ -195,6 +233,51 @@ def test_agent_view_renders_a_selectable_roster_and_the_selected_timeline(state)
     assert "[g] agents" in out
 
 
+def test_observer_skips_redundant_redraws_to_avoid_flicker(state) -> None:
+    from droidreaver.assessment.live import LiveObserver
+    from droidreaver.assessment.live_controls import LiveController
+    from droidreaver.assessment.models import Event, SessionStatus
+
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    state.add_event(Event(session_id=state.session().id, actor="root", action="agent.started", result="ok",
+                          data={"limits": {"max_steps": 40}}))
+
+    class _FakeLive:
+        def __init__(self) -> None:
+            self.console = Console(file=io.StringIO(), width=120, height=40, force_terminal=True)
+            self.updates = 0
+
+        def update(self, *_a, **_k) -> None:
+            self.updates += 1
+
+    live = _FakeLive()
+    obs = LiveObserver(state.dir, live, controller=LiveController(), dashboard=True)
+    obs._frame(state)
+    obs._frame(state)  # nothing changed: must not redraw again
+    assert live.updates == 1
+    obs.controller.selected = 1  # a control changed: redraw once
+    obs._frame(state)
+    assert live.updates == 2
+
+
+def test_full_screen_dashboard_shows_header_sidebar_and_conversation(state) -> None:
+    from droidreaver.assessment.live_controls import LiveController, render_dashboard
+    from droidreaver.assessment.models import Event, SessionStatus
+
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    state.add_event(Event(session_id=state.session().id, actor="root", action="agent.started", result="ok",
+                          data={"provider": "zai", "model": "glm-4.6", "limits": {"max_steps": 40}}))
+    state.add_event(Event(session_id=state.session().id, actor="root", action="observation.recorded", result="ok",
+                          data={"title": "A noteworthy thing"}))
+    snap = snapshot(state)
+    out = _text(render_dashboard(snap, LiveController(allow_quit=True), height=40, width=120))
+    assert "DROIDREAVER" in out        # status header
+    assert "Agents" in out and "ROOT" in out   # named-agent sidebar
+    assert "Conversation" in out       # big main pane
+    assert "A noteworthy thing" in out
+    assert "[q] quit" in out           # key legend
+
+
 def test_agent_tree_colours_root_workers_and_awaiting(state) -> None:
     from droidreaver.assessment.live import _agents_and_timelines
     from droidreaver.assessment.live_controls import LiveController, _agent_style, _agents_pane
@@ -213,7 +296,7 @@ def test_agent_tree_colours_root_workers_and_awaiting(state) -> None:
     a3 = next(a for a in agents if a["id"] == "a-3")
     assert _agent_style(a3)[1] == "red"
     out = _text(_agents_pane(LiveController(), agents), width=110)
-    assert "ROOT" in out and "A-2" in out and "approve" in out
+    assert "ROOT" in out and "A-02" in out and "approve" in out
 
 
 def test_results_summary_is_counts_only(state) -> None:

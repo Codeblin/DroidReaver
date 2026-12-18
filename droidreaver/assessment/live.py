@@ -109,7 +109,7 @@ def _feed_line(e) -> str:
     return f"{a}: {e.result}"
 
 
-AGENT_TIMELINE = 14  # timeline entries kept per agent
+AGENT_TIMELINE = 40  # timeline entries kept per agent for the conversation pane
 
 
 def _timeline_line(e) -> dict[str, Any] | None:
@@ -170,6 +170,9 @@ def _agents_and_timelines(events, workers, run, awaiting=()):
         if line is None:
             continue
         line["ts"] = e.ts
+        # A global sequence so the unified conversation timeline can merge every
+        # agent's entries back into one ordered stream.
+        line["seq"] = e.seq
         timelines.setdefault(e.actor, []).append(line)
 
     agents = [{
@@ -178,9 +181,9 @@ def _agents_and_timelines(events, workers, run, awaiting=()):
         "steps": (run or {}).get("root_calls", 0), "max_steps": (run or {}).get("max_steps"),
         "timeline": timelines.get("root", [])[-AGENT_TIMELINE:],
     }]
-    for w in workers:
+    for i, w in enumerate(workers, start=1):
         agents.append({
-            "id": w["id"], "label": w["id"].upper(), "role": _cap(w["objective"], 50),
+            "id": w["id"], "label": f"A-{i:02d}", "role": _cap(w["objective"], 60) or "Worker",
             "status": w["status"], "steps": w["steps"], "max_steps": w["max_steps"],
             "awaiting": w["id"] in awaiting,
             "timeline": timelines.get(w["id"], [])[-AGENT_TIMELINE:],
@@ -396,13 +399,16 @@ class LiveObserver:
     hands them to the controller, which acts through this thread's connection.
     """
 
-    def __init__(self, session_dir: Path, live, *, interval: float = 1.0, controller=None, keys=None) -> None:
+    def __init__(self, session_dir: Path, live, *, interval: float = 1.0, controller=None, keys=None,
+                 dashboard: bool = False) -> None:
         self.session_dir = Path(session_dir)
         self.live = live
         self.interval = interval
         self.controller = controller
         self.keys = keys
+        self.dashboard = dashboard  # full-screen lazydocker-style layout (alternate screen)
         self.last: dict[str, Any] | None = None
+        self._last_sig: Any = None  # skip redundant redraws (they cause flicker)
         self.quit = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._loop, name="droidreaver-live", daemon=True)
@@ -415,10 +421,31 @@ class LiveObserver:
         self._stop.set()
         self._thread.join(timeout=max(self.interval * 3, 2.0))
 
+    def _controller_sig(self) -> Any:
+        c = self.controller
+        if c is None:
+            return None
+        return (c.mode, c.selected, c.input_target, c.input_buffer, c.message, c.confirm)
+
     def _frame(self, state: SessionState) -> None:
         try:
             self.last = snapshot(state)
-            if self.controller is None:
+            # Redraw only when content or a control changed — never for the
+            # ticking clock alone. A full repaint every second is what flickers
+            # on a legacy Windows console; an idle screen must not repaint.
+            volatile = {"elapsed_s"}
+            content = {k: v for k, v in self.last.items() if k not in volatile}
+            sig = (content, self._controller_sig())
+            if sig == self._last_sig:
+                return
+            self._last_sig = sig
+            if self.dashboard and self.controller is not None:
+                from droidreaver.assessment.live_controls import render_dashboard
+
+                size = self.live.console.size
+                self.live.update(render_dashboard(self.last, self.controller,
+                                                  height=size.height, width=size.width))
+            elif self.controller is None:
                 self.live.update(render(self.last))
             else:
                 self.live.update(render(self.last, pane=self.controller.pane(self.last),

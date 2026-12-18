@@ -264,6 +264,61 @@ def test_engage_with_an_apk_path_runs_and_reports(env, tmp_path: Path, monkeypat
         assert st.session().depth.value == "basic"
 
 
+def test_engage_accepts_gnu_style_and_short_flags(env, tmp_path: Path, monkeypatch) -> None:
+    from droidreaver.assessment import pdf
+
+    store, apk, script = env
+    _finish_script(script)
+    monkeypatch.setattr(pdf, "find_browser", lambda explicit=None: None)
+    monkeypatch.chdir(tmp_path)
+    # Long GNU flags and short aliases: -t target, --basic depth, -w workers, -y yes.
+    r = _cli("engage", "-t", str(apk), "--basic", "--max-tokens", "500000",
+             "--authorized-by", "lab", "-w", "0", "-y")
+    assert r.exit_code == 0, r.output
+    [sid] = store.list_ids()
+    with store.open(sid) as st:
+        assert st.session().scope.package_name == PKG and st.session().depth.value == "basic"
+
+
+def test_engage_demo_needs_no_model_or_device(cfg_path, monkeypatch) -> None:
+    # --demo runs the scripted dashboard without a configured model; --plain just advances it.
+    from droidreaver.assessment import demo as demo_mod
+
+    ran = {"plain": None}
+
+    def fake_run_demo(console, *, plain=False):
+        ran["plain"] = plain
+
+    monkeypatch.setattr(demo_mod, "run_demo", fake_run_demo)
+    r = _cli("engage", "--demo", "--plain")
+    assert r.exit_code == 0, r.output
+    assert ran["plain"] is True
+
+
+def test_engage_demo_falls_back_to_basic_view_without_textual(cfg_path, monkeypatch) -> None:
+    # If the ui extra is missing, --demo still runs (the basic rich view) and says so.
+    from droidreaver.assessment import demo as demo_mod
+    from droidreaver.assessment import tui
+
+    monkeypatch.setattr(tui, "available", lambda: False)
+    calls = {"n": 0}
+    monkeypatch.setattr(demo_mod, "run_demo", lambda console, *, plain=False: calls.__setitem__("n", calls["n"] + 1))
+    r = _cli("engage", "--demo")
+    assert r.exit_code == 0, r.output
+    assert calls["n"] == 1 and "pip install droidreaver[ui]" in r.output
+
+
+def test_engage_requires_the_ui_extra_for_the_live_view(env, monkeypatch) -> None:
+    # A real engagement without --plain needs Textual; error clearly if it is missing.
+    from droidreaver.assessment import tui
+
+    store, apk, script = env
+    monkeypatch.setattr(tui, "available", lambda: False)
+    r = _cli("engage", "-t", str(apk), "--basic", "--max-tokens", "500000", "--authorized-by", "lab", "-y")
+    assert r.exit_code != 0
+    assert "pip install droidreaver[ui]" in r.output
+
+
 def test_engage_writes_a_password_locked_pdf_when_a_browser_is_present(env, tmp_path: Path, monkeypatch) -> None:
     import io
 

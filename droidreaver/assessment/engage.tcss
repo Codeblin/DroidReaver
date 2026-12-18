@@ -1,0 +1,259 @@
+/* DroidReaver engage view - Textual CSS.
+
+   A dark, understated developer-tooling look: a very dark charcoal base, panels
+   separated by slightly different background shades (not heavy borders), a muted
+   cyan/teal primary accent, green for running/ok, amber for waiting/approval,
+   red for errors, and indigo/purple for selection. Layout is done entirely with
+   containers and fr units - no manual coordinates, no box-drawing characters. */
+
+Screen {
+    background: #0b0e14;
+    color: #c9d1d9;
+    layout: vertical;
+}
+
+/* -- header ------------------------------------------------------------------ */
+
+AppHeader {
+    height: 4;
+    padding: 1 2 0 2;
+    background: #11161f;
+    color: #c9d1d9;
+    border-bottom: solid #1c2432;
+}
+
+/* -- main body: sidebar + workspace ----------------------------------------- */
+
+#body {
+    height: 1fr;
+    background: #0b0e14;
+}
+
+#sidebar {
+    width: 34;
+    min-width: 28;
+    max-width: 46;
+    height: 1fr;
+    background: #0d1118;
+}
+
+#workspace {
+    width: 1fr;
+    height: 1fr;
+    background: #0b0e14;
+}
+
+/* -- agent sidebar ----------------------------------------------------------- */
+
+.section-label {
+    height: 1;
+    padding: 0 2;
+    margin-top: 1;
+    color: #6e7681;
+    text-style: bold;
+}
+
+#sidebar > Rule {
+    height: 1;
+    margin: 0 1;
+    color: #1c2432;
+}
+
+#roster {
+    height: 1fr;
+    padding: 1 1 0 1;
+    background: #0d1118;
+    scrollbar-size-vertical: 1;
+    scrollbar-background: #0d1118;
+    scrollbar-color: #273040;
+}
+
+AgentRow {
+    height: auto;
+    padding: 1 1;
+    margin: 0 0 1 0;
+    background: #141a25;
+    color: #c9d1d9;
+    border-left: thick #273040;
+}
+AgentRow:hover {
+    background: #182031;
+}
+AgentRow.root {
+    border-left: thick #2dd4bf;
+}
+AgentRow.selected {
+    background: #1d2742;
+    color: #ffffff;
+    border-left: thick #8b7cff;
+}
+
+/* -- metrics / target under the roster -------------------------------------- */
+
+#metrics {
+    height: auto;
+    padding: 1 2;
+    background: #0d1118;
+    border-top: solid #1c2432;
+}
+#target {
+    height: auto;
+    padding: 1 2;
+    background: #0d1118;
+    border-top: solid #1c2432;
+}
+
+/* -- conversation workspace -------------------------------------------------- */
+
+/* A header bar naming the agent whose stream is shown (the pane is scoped to the
+   selected agent, not a mixed feed). */
+#conv-header {
+    height: 3;
+    padding: 1 2 0 2;
+    background: #11161f;
+    border-bottom: solid #1c2432;
+}
+#conv-agent {
+    width: 1fr;
+    height: 1;
+}
+#conv-progress {
+    width: 24;
+    height: 1;
+    margin-top: 0;
+}
+#conv-progress > Bar {
+    width: 24;
+}
+#conv-progress > Bar > .bar--bar {
+    color: #2dd4bf;
+    background: #273040;
+}
+#conv-progress > Bar > .bar--complete {
+    color: #3fb950;
+}
+
+#conversation {
+    height: 1fr;
+    padding: 1 2;
+    background: #0b0e14;
+    scrollbar-size-vertical: 1;
+    scrollbar-background: #0b0e14;
+    scrollbar-color: #273040;
+    scrollbar-color-hover: #3a4454;
+}
+
+/* Each message is an elevated card with a rounded, source-tinted border and an
+   avatar chip + tag header, so the stream reads like a chat application. */
+ChatMessage {
+    height: auto;
+    width: 1fr;
+    margin: 0 0 1 0;
+    padding: 1 2;
+    background: #121926;
+    border: round #273040;
+}
+ChatMessage.user     { border: round #2b4b73; background: #0f1826; }
+ChatMessage.root     { border: round #1f4f49; background: #0e1a1c; }
+ChatMessage.delegation { border: round #3b3470; background: #141222; }
+ChatMessage.agent    { border: round #2b3545; background: #121926; }
+ChatMessage.finding  { border: round #1f5a33; background: #0e1d13; }
+ChatMessage.approval { border: round #6b5212; background: #1c1709; }
+ChatMessage.error    { border: round #7a2b28; background: #1d1111; }
+
+/* Tool executions collapse to a one-line summary and expand on click. */
+ToolEvent {
+    height: auto;
+    width: 1fr;
+    margin: 0 0 1 0;
+    background: #0f1a1c;
+    border: round #1f4f49;
+    padding: 0;
+}
+ToolEvent > CollapsibleTitle {
+    color: #2dd4bf;
+    text-style: bold;
+    padding: 0 1;
+    background: #0f1a1c;
+}
+ToolEvent > CollapsibleTitle:hover {
+    background: #13262a;
+}
+ToolEvent > Contents {
+    padding: 0 2 1 2;
+    background: #0b1416;
+    color: #c9d1d9;
+}
+
+#conv-empty {
+    color: #6e7681;
+    padding: 1 1;
+}
+
+/* -- command composer -------------------------------------------------------- */
+
+#composer {
+    height: auto;
+    min-height: 6;
+    background: #0d1118;
+    border-top: solid #1c2432;
+    padding: 1 2;
+}
+#composer-label {
+    height: 1;
+    color: #8b949e;
+}
+#composer-row {
+    height: auto;
+    min-height: 3;
+}
+ChatInput {
+    width: 1fr;
+    height: auto;
+    min-height: 3;
+    max-height: 10;
+    background: #141a25;
+    color: #e6edf3;
+    border: round #273040;
+    padding: 0 1;
+    scrollbar-size-vertical: 1;
+}
+ChatInput:focus {
+    border: round #8b7cff;
+    background: #161d2b;
+}
+#send {
+    width: 12;
+    height: 3;
+    margin-left: 1;
+    background: #2dd4bf;
+    color: #06231f;
+    text-style: bold;
+    border: none;
+    content-align: center middle;
+}
+#send:hover {
+    background: #4ee4d1;
+}
+#send.-interrupt {
+    background: #f85149;
+    color: #230b0b;
+}
+#send.-interrupt:hover {
+    background: #ff6a60;
+}
+
+/* -- footer ------------------------------------------------------------------ */
+
+Footer {
+    background: #0d1118;
+    color: #8b949e;
+}
+Footer > .footer--key {
+    background: #1c2432;
+    color: #2dd4bf;
+}
+Footer > .footer--highlight {
+    background: #1c2432;
+    color: #8b7cff;
+}
