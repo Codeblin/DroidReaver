@@ -809,13 +809,25 @@ if HAVE_TEXTUAL:
             if active and not self._worker_done:
                 dots = "." * (1 + self._tick_count % 3)
                 idle = int(time.monotonic() - self._last_activity_mono)
+                in_flight = snap.get("in_flight")
                 t = Text()
-                t.append("  working", style=f"bold {GREEN}")
-                t.append(dots, style=GREEN)
-                if idle >= 2:
-                    # The model is almost certainly mid-call; name the wait so a long
-                    # pause is legible rather than looking like nothing is happening.
-                    t.append(f"   thinking for {idle}s", style=YELLOW)
+                if in_flight and idle >= 1:
+                    # A concrete tool is running right now; show the action and a timer so a long
+                    # call (e.g. a Frida hook) reads as work, not a freeze.
+                    tool = in_flight.get("tool") or "tool"
+                    args = (in_flight.get("args") or "").strip()
+                    t.append("  running ", style=f"bold {GREEN}")
+                    t.append(tool, style=f"bold {GREEN}")
+                    if args:
+                        t.append(f": {args}", style=GREEN)
+                    t.append(f"   {idle}s", style=YELLOW)
+                else:
+                    t.append("  working", style=f"bold {GREEN}")
+                    t.append(dots, style=GREEN)
+                    if idle >= 2:
+                        # The model is almost certainly mid-call; name the wait so a long
+                        # pause is legible rather than looking like nothing is happening.
+                        t.append(f"   thinking for {idle}s", style=YELLOW)
                 line.update(t)
                 line.display = True
                 return
@@ -1092,7 +1104,10 @@ def run_session(session_dir: Any, *, worker: Callable[[], Any], cancel: Any = No
         # The view stays open after the run finishes so the operator has time to inspect
         # the whole process and the findings; they close it themselves with Ctrl+Q.
         app = EngageApp(source, worker=worker, cancel=cancel, close_when_worker_done=False)
-        app.run()
+        # The view is entirely keyboard-driven (see BINDINGS). Mouse support is disabled so that
+        # terminals which echo mouse-motion reports instead of consuming them (seen on the Windows
+        # console) cannot flood the view with escape sequences and break input over a long run.
+        app.run(mouse=False)
         if app._thread is not None and app._thread.is_alive():
             # The view ended before the run did (e.g. it crashed): stop the run and wait,
             # so the caller never closes the session while the agent still uses it.
@@ -1109,4 +1124,4 @@ def run_session(session_dir: Any, *, worker: Callable[[], Any], cancel: Any = No
 def run_demo(world: Any, *, script: Callable[[], Any], stop_event: Any = None) -> None:
     """Run the engage view over the scripted demo world; ``script`` advances it on a thread."""
     app = EngageApp(world, worker=script, cancel=None, close_when_worker_done=False, stop_event=stop_event)
-    app.run()
+    app.run(mouse=False)

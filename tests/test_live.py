@@ -215,6 +215,26 @@ def test_agents_snapshot_always_has_root_with_its_timeline(state) -> None:
     assert any(k == "tell" and "Cleartext" in txt for k, txt in kinds)
 
 
+def test_snapshot_reports_a_tool_in_flight_until_it_completes(state) -> None:
+    from droidreaver.assessment.models import Event, SessionStatus
+
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    state.add_event(Event(session_id=state.session().id, actor="root", action="agent.started", result="ok",
+                          data={"provider": "zai", "model": "glm-4.6", "limits": {"max_steps": 40}}))
+    # A tool has started but not yet produced any further event: it is running now.
+    state.add_event(Event(session_id=state.session().id, actor="root", action="agent.tool_start", result="ok",
+                          data={"tool": "arsenal.run_dynamic", "args": "tool=frida  args=-U -f com.example.app"}))
+    snap = snapshot(state)
+    assert snap["in_flight"] is not None
+    assert snap["in_flight"]["tool"] == "arsenal.run_dynamic"
+    assert "frida" in snap["in_flight"]["args"]
+
+    # Once the call completes (a newer event for that actor), nothing is in flight.
+    state.add_event(Event(session_id=state.session().id, actor="root", action="tool.invoked", result="ok",
+                          data={"tool": "arsenal.run_dynamic"}))
+    assert snapshot(state)["in_flight"] is None
+
+
 def test_agent_view_renders_a_selectable_roster_and_the_selected_timeline(state) -> None:
     from droidreaver.assessment.live_controls import LiveController
     from droidreaver.assessment.models import Event, SessionStatus

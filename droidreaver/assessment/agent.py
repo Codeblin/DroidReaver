@@ -1270,6 +1270,11 @@ class SupervisedAgent:
             self._event("agent.tool_refused", "refused", tool=tool, reason="repeated call", previous=previous)
             return {"status": "refused", "error": f"identical call already made: {previous}; reuse that result"}, False
 
+        # Announce the call before the (possibly long) tool runs, so the live view can show the
+        # concrete action in flight - e.g. a 120s Frida run - with a timer, instead of a blank
+        # "thinking" pause. The completion is recorded by the gateway as usual.
+        from droidreaver.assessment.store import _arg_preview
+        self._event("agent.tool_start", "ok", tool=tool, args=_arg_preview(args))
         result = self.gateway.invoke(tool, args, actor=self.actor)
         self._own_calls.add(key)
         self._calls.put(key, count + 1, result.invocation_id)
