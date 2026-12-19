@@ -53,6 +53,8 @@ PARAM_TYPES: dict[str, type | tuple[type, ...]] = {
     "artifact": str,
     "device": str,
     "package": str,
+    # A backend hostname checked against the session's program scope (bug-bounty host scope, B5).
+    "host": str,
     # A larger free-text field (e.g. an agent-authored script's body); bounded well
     # above the 512-char cap on ordinary strings but still limited (see TEXT_PARAM_MAX).
     "text": str,
@@ -399,6 +401,13 @@ class ToolGateway:
                     ErrorCategory.OUT_OF_SCOPE,
                     f"{pname}: package {value!r} is not in the session scope "
                     "(add it with another --also-package at session init)",
+                    v,
+                )
+            elif p.type == "host" and not session.scope.permits_host(value):
+                return deny(
+                    ErrorCategory.OUT_OF_SCOPE,
+                    f"{pname}: host {value!r} is not in the authorized program scope "
+                    "(add it as an in-scope host, or the network policy forbids it)",
                     v,
                 )
 

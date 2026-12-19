@@ -113,6 +113,11 @@ def _one_connected_device(package: str | None) -> tuple[str | None, bool, str]:
 @click.option("--note", default="", help="Authorization reference or rules of engagement")
 @click.option("--device", "devices", multiple=True,
               help="Authorized device or emulator serial (repeatable); enables read-only device tools")
+@click.option("--lab-host", "lab_hosts", multiple=True,
+              help="In-scope backend host for active/network work (repeatable); e.g. api.example.com or "
+                   "*.example.com. Sets network to lab-only. Default: no network.")
+@click.option("--exclude", "exclusions", multiple=True,
+              help="Explicitly out-of-scope host (repeatable); an exclusion always wins over an in-scope match")
 @click.option("--depth", type=click.Choice([d.value for d in Depth]), default=DEFAULT_DEPTH.value,
               show_default=True, help="Thoroughness intent; never changes scope")
 @click.option("--budget-usd", type=str, default=None, help="Money limit for model usage (USD); needs pricing")
@@ -135,6 +140,8 @@ def assess(
     authorized_by: str,
     note: str,
     devices: tuple[str, ...],
+    lab_hosts: tuple[str, ...],
+    exclusions: tuple[str, ...],
     depth: str,
     budget_usd: str | None,
     max_tokens: int | None,
@@ -167,8 +174,8 @@ def assess(
     console.rule("[bold cyan]1/3 Session")
     sid = ctx.invoke(
         session_init, apk=apk, package_name=package_name, authorized_by=authorized_by, note=note,
-        devices=devices, lab_hosts=(), exclusions=(), depth=depth, budget_usd=budget_usd, max_tokens=max_tokens,
-        assume_yes=assume_yes,
+        devices=devices, lab_hosts=lab_hosts, exclusions=exclusions, depth=depth, budget_usd=budget_usd,
+        max_tokens=max_tokens, assume_yes=assume_yes,
     )
 
     console.rule("[bold cyan]2/3 Agent run")

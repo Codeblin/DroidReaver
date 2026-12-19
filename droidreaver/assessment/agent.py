@@ -719,6 +719,18 @@ def _clip(value: Any, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _scope_hosts_suffix(scope: Any) -> str:
+    """Name the in-scope backend hosts (and exclusions) so the agent stays inside program scope."""
+    parts = []
+    if scope.lab_hosts:
+        parts.append("In-scope hosts: " + ", ".join(scope.lab_hosts))
+    if scope.exclusions:
+        parts.append("Out of scope: " + ", ".join(scope.exclusions))
+    if not parts:
+        return ""
+    return " " + ". ".join(parts) + ". Never send traffic to a host outside this scope."
+
+
 def _findings_lines(state: SessionState) -> list[str]:
     findings = state.findings()
     if not findings:
@@ -942,7 +954,7 @@ class SupervisedAgent:
         s = self.state.session()
         lines = [
             f"Session {s.id}. Authorized target: package {s.scope.package_name}, APK SHA-256 {s.scope.apk_sha256}.",
-            f"Network policy: {s.scope.network.value}.",
+            f"Network policy: {s.scope.network.value}." + _scope_hosts_suffix(s.scope),
         ]
         instructions = _operator_instructions(self.state, "root")
         if instructions:
@@ -1743,7 +1755,8 @@ class WorkerAgent(SupervisedAgent):
         w = self.worker
         lines = [
             f"Session {s.id}. Authorized target: package {s.scope.package_name}, APK SHA-256 {s.scope.apk_sha256}.",
-            f"Network policy: {s.scope.network.value}. Depth: {s.depth.value}. {self.profile.intent}",
+            f"Network policy: {s.scope.network.value}.{_scope_hosts_suffix(s.scope)} "
+            f"Depth: {s.depth.value}. {self.profile.intent}",
             "",
             f"Your task ({w['id']}), from the root agent:",
             w["objective"],
