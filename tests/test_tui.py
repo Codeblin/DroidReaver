@@ -343,3 +343,48 @@ def test_view_stays_open_and_shows_completion_when_the_run_ends() -> None:
         assert app.result == "RESULT"  # the worker's result is still captured on quit
 
     _run(scenario())
+
+
+def test_mouse_driver_keeps_clicks_and_wheel_but_drops_motion_flood() -> None:
+    # Regression: disabling the mouse entirely killed scroll/click. The fix keeps the
+    # mouse on and suppresses only motion reports (SET_ANY_EVENT_MOUSE, 1003h), which
+    # some terminals echo back and flood the view with.
+    from textual.drivers.linux_driver import LinuxDriver
+
+    driver_cls = tui._no_motion_driver(LinuxDriver)
+    assert issubclass(driver_cls, LinuxDriver)
+
+    writes: list[str] = []
+
+    class _Fake(driver_cls):  # type: ignore[valid-type, misc]
+        def __init__(self) -> None:
+            self._mouse = True
+
+        def write(self, s: str) -> None:
+            writes.append(s)
+
+        def flush(self) -> None:
+            pass
+
+    _Fake()._enable_mouse_support()
+    assert any("1000" in w for w in writes)  # clicks and wheel stay on
+    assert any("1006" in w for w in writes)  # SGR coordinates stay on
+    assert not any("1003" in w for w in writes)  # the motion flood is gone
+
+
+def test_pageup_pagedown_scroll_the_transcript_from_the_keyboard() -> None:
+    # Regression: the operator could not navigate without the mouse. PgUp/PgDn now
+    # page the visible transcript panel even while the composer holds focus.
+    async def scenario() -> None:
+        app = tui.EngageApp(_world(), close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            # The actions resolve against whichever panel is on screen and do not raise.
+            app.action_scroll_conv_down()
+            await pilot.pause()
+            app.action_scroll_conv_up()
+            await pilot.pause()
+            assert app._active_scroll() is app.query_one("#conversation", tui.VerticalScroll)
+            app.exit()
+
+    _run(scenario())
