@@ -428,6 +428,24 @@ def test_delegate_tool_schema_is_strict() -> None:
     assert DELEGATE_TOOL.parameters["required"] == ["objective"]
 
 
+def test_delegate_tool_advertises_the_full_worker_toolset() -> None:
+    # the old description wrongly said workers had "read-only tools"; a worker has the full toolset
+    desc = DELEGATE_TOOL.description.lower()
+    assert "same tools" in desc
+    assert "arsenal.run_dynamic" in desc  # dynamic work can be delegated
+    assert "read-only tools" not in desc
+
+
+def test_delegation_rules_make_the_root_a_coordinator_that_delegates_dynamic_work() -> None:
+    from droidreaver.assessment.agent import DELEGATION_RULES
+
+    low = " ".join(DELEGATION_RULES.lower().split())
+    assert "coordinator" in low
+    # a dedicated worker owns the dynamic/Frida flow
+    assert "dedicated worker" in low and "frida" in low
+    assert "console.setup_frida" in low and "arsenal.run_dynamic" in low
+
+
 # -- CLI ---------------------------------------------------------------------------------
 
 

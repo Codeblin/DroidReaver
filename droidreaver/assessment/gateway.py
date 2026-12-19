@@ -53,7 +53,13 @@ PARAM_TYPES: dict[str, type | tuple[type, ...]] = {
     "artifact": str,
     "device": str,
     "package": str,
+    # A larger free-text field (e.g. an agent-authored script's body); bounded well
+    # above the 512-char cap on ordinary strings but still limited (see TEXT_PARAM_MAX).
+    "text": str,
 }
+
+# Upper bound for a "text" parameter. Ordinary "str" params are capped at 512 chars.
+TEXT_PARAM_MAX = 64 * 1024
 
 # Sessions in these states accept new tool work. Paused/stopping/terminal do not.
 LAB_AUTO_REASON = "lab auto mode: pre-approved by the operator when confirming the scope"
@@ -209,6 +215,7 @@ def _load_builtin_adapters() -> None:
         console_bridge,
         device_actions,
         device_tools,
+        scripts,
     )
 
 
@@ -562,7 +569,10 @@ def _validate_params(spec: ToolSpec, params: dict[str, Any]) -> str | None:
         # bool is a subclass of int; don't accept True for an int parameter.
         if (p.type == "int" and isinstance(value, bool)) or not isinstance(value, expected):
             return f"{pname}: expected {p.type}, got {type(value).__name__}"
-        if isinstance(value, str) and (not value or len(value) > 512):
+        if p.type == "text":
+            if not value or len(value) > TEXT_PARAM_MAX:
+                return f"{pname}: must be a non-empty string of at most {TEXT_PARAM_MAX} characters"
+        elif isinstance(value, str) and (not value or len(value) > 512):
             return f"{pname}: must be a non-empty string of at most 512 characters"
     return None
 

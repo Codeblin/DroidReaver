@@ -23,7 +23,7 @@ limitations = [
   "Pinning or trust code in native libraries, hybrid frameworks or obfuscated classes may be missed by search; say so.",
 ]
 safety = [
-  "Do not propose bypassing pinning or intercepting traffic. That is dynamic testing and needs an approved lab (M6).",
+  "Do not propose bypassing pinning or intercepting traffic. That is dynamic testing and needs an authorized lab device.",
   "Do not contact any host named in the config or code.",
 ]
 guidance = """

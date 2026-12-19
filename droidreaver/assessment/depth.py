@@ -79,29 +79,50 @@ _BASIC = ("identity", "app-flags", "exported-components", "permissions")
 _EXTENDED = _BASIC + ("package-structure", "signing", "native-code", "network-config", "component-code")
 _DEEP = _EXTENDED + ("data-storage", "webviews", "crypto")
 
+# DroidReaver is an Android penetration-testing tool that hunts for exploitable bugs (bug-bounty /
+# authorized exploitation), not compliance coverage. The skill is JUDGEMENT, not brute force: it does
+# not check everything. It forms a plan, decides what matters, and picks the technique each lead needs -
+# static analysis to work out the exact question to answer, dynamic analysis to answer it, and reverse
+# engineering or patching only when a lead actually calls for it. Reverse engineering is one tool among
+# many, never the default. Every depth aims at the same goal - a validated, exploitable finding with a
+# proof of concept - and differs only in how far it will go. A finding is claimed only with evidence; an
+# untriggered lead is an observation with a precise question, never a confirmed bug. All depths stay
+# strictly within the authorized scope.
 DEPTH_PROFILES: dict[Depth, DepthProfile] = {
     Depth.BASIC: DepthProfile(
         Depth.BASIC,
-        "Rapid triage.",
-        "Establish package identity, SDK levels, security-relevant flags, permissions and exposed components, "
-        "record coverage for each expected area, then finish. Do not go into detail beyond the overview.",
+        "Low-hanging fruit.",
+        "Hunt for the quick, high-probability exploitable issues and prove the cheap ones. Map the attack "
+        "surface fast (flags, exported components that take caller input, obvious hardcoded or live secrets, "
+        "cleartext traffic, world-reachable providers), then confirm the ones you can cheaply trigger. Stay "
+        "mostly static and shallow: do not reverse-engineer or chase deep leads here. Stay within the "
+        "authorized scope. Record coverage for each expected area so nothing is silently skipped.",
         _BASIC,
     ),
     Depth.EXTENDED: DepthProfile(
         Depth.EXTENDED,
-        "Standard assessment.",
-        "Establish the overview, then examine each exposed component and security-relevant configuration in "
-        "detail, and the package structure, signing and native code. Record coverage for every expected area; "
-        "where a tool you do not have is needed, record a gap and a precise question.",
+        "Go a bit deeper, with a plan.",
+        "Hunt harder and more deliberately. After mapping the surface, use static analysis to decide which "
+        "components, deep links, providers, storage and network behaviour are worth testing and what exact "
+        "question each raises, then answer the ones that matter at runtime where a device is in scope (a crafted "
+        "intent, a provider query, a focused Frida hook). Drive a lead to a PoC rather than only noting it; an "
+        "untriggered lead is an observation with a precise question. Do not test everything - pick what matters "
+        "and think about chaining. Record coverage for every expected area; where a tool you do not have is "
+        "needed, record a gap and a precise question.",
         _EXTENDED,
     ),
     Depth.DEEP: DepthProfile(
         Depth.DEEP,
-        "Comprehensive assessment within the available tools.",
-        "Be thorough: examine every exposed component, permission and configuration detail, revisit "
-        "uncertainties and contradictions between tool results, and record coverage for every expected area. "
-        "Deep does not widen scope or permit other actions; record gaps and precise questions for everything "
-        "that needs code-level or dynamic review.",
+        "Full exploitation with whatever technique the lead needs.",
+        "Do the real work to find and prove a bug, choosing the method each lead calls for rather than "
+        "reverse-engineering by reflex. Plan each lead: use static analysis to pin down the exact question, then "
+        "answer it the cheapest way that proves impact - usually dynamic (Frida hooks and custom scripts, crafted "
+        "inputs, control bypasses such as SSL pinning or root detection), and reverse engineering of native, "
+        "managed or obfuscated code, or patch/repackage/re-sign, only when the lead genuinely needs it. Push the "
+        "hardest and chained leads (libraries, native code) to a validated, repro-able PoC, and revisit "
+        "contradictions between tool results. Deep means it will go as far as the lead requires, not that it "
+        "digs everywhere. Deep does not widen scope; record coverage for every expected area and a precise "
+        "question for anything that cannot be reached here.",
         _DEEP,
     ),
 }

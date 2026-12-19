@@ -643,6 +643,38 @@ if HAVE_TEXTUAL:
                 self.text = self._history[self._hist_idx]
             self.move_cursor(self.document.end)
 
+    _NO_MOTION_DRIVERS: "dict[type, type]" = {}
+
+    def _no_motion_driver(base: type) -> type:
+        """Return a driver subclass of ``base`` that enables the mouse without motion tracking.
+
+        Textual normally requests SET_ANY_EVENT_MOUSE (``\\x1b[?1003h``), which reports every
+        pointer *movement*. Some terminals - notably the legacy Windows console - echo those
+        motion reports back as text instead of consuming them, so over a long run they flood the
+        view with escape sequences and break input. We keep clicks and wheel scrolling (1000h)
+        and the SGR coordinate extensions (1015h/1006h) but drop 1003h, which only drives hover
+        highlighting. The subclass is cached per base class so repeated runs reuse it.
+        """
+        cached = _NO_MOTION_DRIVERS.get(base)
+        if cached is not None:
+            return cached
+
+        class NoMotionDriver(base):  # type: ignore[valid-type, misc]
+            def _enable_mouse_support(self) -> None:
+                if not getattr(self, "_mouse", True):
+                    return
+                write = self.write
+                write("\x1b[?1000h")  # SET_VT200_MOUSE - clicks and wheel
+                write("\x1b[?1015h")  # urxvt extended coordinates
+                write("\x1b[?1006h")  # SGR extended coordinates
+                # Intentionally NOT 1003h (SET_ANY_EVENT_MOUSE): motion reports are the flood.
+                self.flush()
+
+        NoMotionDriver.__name__ = f"NoMotion{base.__name__}"
+        NoMotionDriver.__qualname__ = NoMotionDriver.__name__
+        _NO_MOTION_DRIVERS[base] = NoMotionDriver
+        return NoMotionDriver
+
     class EngageApp(App):
         """The engage view: a native Textual application over an assessment source."""
 
@@ -652,6 +684,8 @@ if HAVE_TEXTUAL:
         BINDINGS = [
             Binding("ctrl+up", "select_prev", "Prev agent", priority=True),
             Binding("ctrl+down", "select_next", "Next agent", priority=True),
+            Binding("pageup", "scroll_conv_up", "Scroll up", priority=True),
+            Binding("pagedown", "scroll_conv_down", "Scroll down", priority=True),
             Binding("ctrl+a", "approve", "Approve", priority=True),
             Binding("ctrl+d", "deny", "Deny", priority=True),
             Binding("ctrl+p", "pause", "Pause", priority=True),
@@ -659,6 +693,11 @@ if HAVE_TEXTUAL:
             Binding("ctrl+f", "toggle_findings", "Findings", priority=True),
             Binding("ctrl+q", "quit_view", "Quit", priority=True),
         ]
+
+        def get_driver_class(self) -> type:
+            # Keep mouse clicks and wheel scrolling, but suppress motion reports so terminals
+            # that echo them back can't flood the view (see _no_motion_driver).
+            return _no_motion_driver(super().get_driver_class())
 
         selected: "reactive[int]" = reactive(0)
         show_findings: "reactive[bool]" = reactive(False)
@@ -809,13 +848,25 @@ if HAVE_TEXTUAL:
             if active and not self._worker_done:
                 dots = "." * (1 + self._tick_count % 3)
                 idle = int(time.monotonic() - self._last_activity_mono)
+                in_flight = snap.get("in_flight")
                 t = Text()
-                t.append("  working", style=f"bold {GREEN}")
-                t.append(dots, style=GREEN)
-                if idle >= 2:
-                    # The model is almost certainly mid-call; name the wait so a long
-                    # pause is legible rather than looking like nothing is happening.
-                    t.append(f"   thinking for {idle}s", style=YELLOW)
+                if in_flight and idle >= 1:
+                    # A concrete tool is running right now; show the action and a timer so a long
+                    # call (e.g. a Frida hook) reads as work, not a freeze.
+                    tool = in_flight.get("tool") or "tool"
+                    args = (in_flight.get("args") or "").strip()
+                    t.append("  running ", style=f"bold {GREEN}")
+                    t.append(tool, style=f"bold {GREEN}")
+                    if args:
+                        t.append(f": {args}", style=GREEN)
+                    t.append(f"   {idle}s", style=YELLOW)
+                else:
+                    t.append("  working", style=f"bold {GREEN}")
+                    t.append(dots, style=GREEN)
+                    if idle >= 2:
+                        # The model is almost certainly mid-call; name the wait so a long
+                        # pause is legible rather than looking like nothing is happening.
+                        t.append(f"   thinking for {idle}s", style=YELLOW)
                 line.update(t)
                 line.display = True
                 return
@@ -982,6 +1033,24 @@ if HAVE_TEXTUAL:
             if self._agents:
                 self.selected = min(self.selected + 1, len(self._agents) - 1)
 
+        def _active_scroll(self) -> Any:
+            # Scroll whichever transcript panel is currently on screen.
+            panel = "#findings" if self.show_findings else "#conversation"
+            try:
+                return self.query_one(panel, VerticalScroll)
+            except Exception:  # noqa: BLE001
+                return None
+
+        def action_scroll_conv_up(self) -> None:
+            panel = self._active_scroll()
+            if panel is not None:
+                panel.scroll_page_up()
+
+        def action_scroll_conv_down(self) -> None:
+            panel = self._active_scroll()
+            if panel is not None:
+                panel.scroll_page_down()
+
         def _send(self) -> None:
             inp = self.query_one("#message", ChatInput)
             text = inp.text.strip()
@@ -1092,6 +1161,9 @@ def run_session(session_dir: Any, *, worker: Callable[[], Any], cancel: Any = No
         # The view stays open after the run finishes so the operator has time to inspect
         # the whole process and the findings; they close it themselves with Ctrl+Q.
         app = EngageApp(source, worker=worker, cancel=cancel, close_when_worker_done=False)
+        # Mouse clicks and wheel scrolling stay on; the custom driver (see EngageApp.get_driver_class)
+        # drops only motion tracking so terminals that echo it back can't flood the view. PgUp/PgDn
+        # scroll from the keyboard as well.
         app.run()
         if app._thread is not None and app._thread.is_alive():
             # The view ended before the run did (e.g. it crashed): stop the run and wait,

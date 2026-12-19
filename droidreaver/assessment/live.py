@@ -326,6 +326,20 @@ def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = 
     awaiting = {a.get('requested_by') for a in pending}
     agents = _agents_and_timelines(run_events, workers, run, awaiting)
     limits = usage["limits"]
+    # A tool whose start event is still an actor's latest event is running right now (the gateway
+    # call blocks until it finishes). Surface the most recent one so the live view can show the
+    # concrete action in flight - e.g. a 120s Frida run - instead of a blank "thinking" pause.
+    in_flight = None
+    if active:
+        last_by_actor: dict[str, Any] = {}
+        for e in run_events:
+            last_by_actor[e.actor] = e
+        best_seq = -1
+        for e in last_by_actor.values():
+            if e.action == "agent.tool_start" and (e.seq or 0) > best_seq:
+                best_seq = e.seq or 0
+                in_flight = {"actor": e.actor, "tool": e.data.get("tool"),
+                             "args": e.data.get("args") or "", "ts": e.ts}
     return {
         "session": {"id": s.id, "package": s.scope.package_name, "depth": s.depth.value, "status": s.status.value,
                     "devices": list(s.scope.permitted_devices)},
@@ -358,6 +372,7 @@ def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = 
                                "preview": _cap(a.get("preview"), 300)} for a in pending],
         "recent": [{"ts": e.ts, "actor": e.actor, "text": _feed_line(e)} for e in feed[-recent:]],
         "agents": agents,
+        "in_flight": in_flight,
     }
 
 

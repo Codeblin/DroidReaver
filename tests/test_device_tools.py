@@ -324,7 +324,7 @@ def test_device_tools_are_offered_only_with_a_device_in_scope(store, tmp_path) -
     with store.open(_session(store, tmp_path, devices=())) as st:
         assert default_tools(st.session().scope) == DEFAULT_TOOLS
         agent, _ = _agent(st, [])
-        assert not agent.device_tools and "touch devices" in agent._system_prompt()
+        assert not agent.device_tools and "needs an authorized device" in agent._system_prompt()
 
 
 def test_run_probes_the_device_first_and_briefs_the_agent(state, adb) -> None:
@@ -395,7 +395,11 @@ def test_assess_with_a_device_probes_it_and_reports_it(env, tmp_path, monkeypatc
     r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--device", SERIAL,
              "--max-tokens", "100000", "--yes", "-o", str(out))
     assert r.exit_code == 0, r.output
-    assert "capability probe" in r.output and f"device tools on {SERIAL}" in r.output
+    # The run panel renders inside a Rich box, which soft-wraps long lines (the tool list) and puts
+    # box-drawing borders between the wrapped pieces. Drop the non-ASCII box chars and collapse
+    # whitespace before checking the content is present.
+    flat = " ".join("".join(c if c.isascii() else " " for c in r.output).split())
+    assert "capability probe" in flat and f"device tools on {SERIAL}" in flat
     [sid] = store.list_ids()
     with store.open(sid) as st:
         s = st.session()

@@ -46,6 +46,10 @@ VERSION = "1"
 LOG_KIND = "arsenal-log"
 OUTPUT_KIND = "arsenal-output"
 RUN_TIMEOUT_S = 900.0
+# A live Frida/objection hook stays attached until it is stopped; it has no natural exit. So a
+# dynamic run is time-boxed to a short window and the window elapsing is the expected end, not a
+# failure - the captured -o log is the evidence (see _bundle's time_box_ok path).
+DYNAMIC_RUN_TIMEOUT_S = 120.0
 MAX_ARGS = 40
 ARG_MAX = 512
 MAX_OUTPUT_FILES = 200_000
@@ -62,6 +66,21 @@ AGENT_RUNNABLE: dict[str, dict[str, Any]] = {
         "risk": "read-only static decompilation of an in-scope artifact",
         "needs_apk": True,
     },
+}
+
+
+# Dynamic arsenal tools the agent may execute through the *consequential* path
+# (``arsenal.run_dynamic``): they reach the target app on an authorized device, so the
+# gateway queues them for operator approval (or lab-auto approves them in a lab session),
+# exactly like the device.* actions. The target {package} and {device} come from scope,
+# so a dynamic run can never touch anything the operator did not authorize.
+AGENT_RUNNABLE_DYNAMIC: dict[str, dict[str, Any]] = {
+    "frida": {"risk": "dynamic instrumentation of the in-scope app on an authorized device",
+              "needs_device": True},
+    "objection": {"risk": "runtime exploration of the in-scope app on an authorized device",
+                  "needs_device": True},
+    "medusa": {"risk": "Frida-based instrumentation of the in-scope app on an authorized device",
+               "needs_device": True},
 }
 
 
@@ -105,40 +124,47 @@ def _list(ctx: ToolContext, params: dict) -> ToolOutcome:
             "description": tool.description or "",
             "installed": _installed(name),
             "agent_runnable": name in AGENT_RUNNABLE,
+            "agent_runnable_dynamic": name in AGENT_RUNNABLE_DYNAMIC,
         }
         tools.append(entry)
         by_category[tool.category] = by_category.get(tool.category, 0) + 1
     installed = sum(1 for t in tools if t["installed"])
-    runnable = sorted(n for n in AGENT_RUNNABLE if not category or TOOLS.get(n) and TOOLS[n].category == category)
+
+    def _in_cat(n: str) -> bool:
+        return not category or (TOOLS.get(n) is not None and TOOLS[n].category == category)
+
+    runnable = sorted(n for n in AGENT_RUNNABLE if _in_cat(n))
+    runnable_dynamic = sorted(n for n in AGENT_RUNNABLE_DYNAMIC if _in_cat(n))
     summary = (
         f"{len(tools)} arsenal tool(s)"
         + (f" in category {category!r}" if category else "")
-        + f": {installed} installed. Enabled for agent execution via arsenal.run: "
-        + (", ".join(runnable) if runnable else "none yet")
+        + f": {installed} installed. Run with arsenal.run (read-only static): "
+        + (", ".join(runnable) if runnable else "none")
+        + ". Run with arsenal.run_dynamic (consequential, on the in-scope target): "
+        + (", ".join(runnable_dynamic) if runnable_dynamic else "none")
         + "."
     )
     return ToolOutcome(summary=summary, data={"tools": tools, "by_category": by_category,
-                                               "agent_runnable": sorted(AGENT_RUNNABLE)})
+                                              "agent_runnable": sorted(AGENT_RUNNABLE),
+                                              "agent_runnable_dynamic": sorted(AGENT_RUNNABLE_DYNAMIC)})
 
 
-def _substitute(token: str, apk_path: Path | None, out_dir: Path) -> str:
-    if "{apk}" in token:
-        if apk_path is None:
-            raise ToolFailure("args use {apk} but no apk artifact was given", ErrorCategory.INVALID_PARAMS)
-        token = token.replace("{apk}", str(apk_path))
-    return token.replace("{out}", str(out_dir))
+def _substitute(token: str, values: dict[str, str | None]) -> str:
+    """Replace ``{name}`` placeholders in one argv token from ``values``. A placeholder
+    whose value is ``None`` (e.g. ``{apk}`` with no apk, ``{script}`` with no script) is
+    refused, so a tool never runs with an unresolved placeholder."""
+    for name, value in values.items():
+        token_key = "{" + name + "}"
+        if token_key in token:
+            if value is None:
+                raise ToolFailure(
+                    f"args use {token_key} but no {name} was given", ErrorCategory.INVALID_PARAMS
+                )
+            token = token.replace(token_key, value)
+    return token
 
 
-def _run(ctx: ToolContext, params: dict) -> ToolOutcome:
-    tool_name = params["tool"]
-    policy = AGENT_RUNNABLE.get(tool_name)
-    if policy is None:
-        raise ToolFailure(
-            f"{tool_name!r} is not enabled for agent execution yet. arsenal.list shows what is; "
-            "only read-only static tools are enabled in this slice.",
-            ErrorCategory.POLICY_DENIED,
-        )
-
+def _parse_args(params: dict) -> list[str]:
     try:
         raw_args = shlex.split(params.get("args", "") or "")
     except ValueError as e:
@@ -148,25 +174,19 @@ def _run(ctx: ToolContext, params: dict) -> ToolOutcome:
     for a in raw_args:
         if len(a) > ARG_MAX:
             raise ToolFailure(f"an argument exceeds {ARG_MAX} characters", ErrorCategory.INVALID_PARAMS)
+    return raw_args
 
-    apk_path: Path | None = None
-    if "apk" in ctx.artifacts:
-        ref = ctx.artifacts["apk"]
-        require_apk(ref)
-        apk_path = ctx.state.artifact_path(ref)
-    elif policy.get("needs_apk"):
-        raise ToolFailure(f"{tool_name} needs an apk artifact; pass apk=<a-...>", ErrorCategory.INVALID_PARAMS)
 
-    work = ctx.state.dir / "work" / ctx.invocation_id
-    out_dir = work / "out"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    exe, env = _resolve(tool_name)
-    argv = [*exe, *(_substitute(a, apk_path, out_dir) for a in raw_args)]
+def _bundle(ctx: ToolContext, tool_name: str, proc: Any, args_str: str, work: Path,
+            out_dir: Path, *, time_box_ok: bool = False) -> ToolOutcome:
+    """Turn a finished subprocess into a ToolOutcome: capture its log, bundle any files it
+    wrote under {out} as an artifact, enforce output limits, and summarise. Shared by the
+    read-only (``arsenal.run``) and consequential (``arsenal.run_dynamic``) paths.
 
-    proc = run_argv(argv, timeout_s=ctx.timeout_s, cwd=work, env=env)
-
+    With ``time_box_ok`` (the dynamic path), a timeout is the expected end of a live hook, not a
+    failure: the captured log and any output files are returned with a note instead of raising."""
     files: list[OutputFile] = []
-    log = f"$ {tool_name} {params.get('args', '')}\n\n[stdout]\n{proc.stdout}\n\n[stderr]\n{proc.stderr}\n"
+    log = f"$ {tool_name} {args_str}\n\n[stdout]\n{proc.stdout}\n\n[stderr]\n{proc.stderr}\n"
     files.append(OutputFile(filename="arsenal-run.log", payload=log.encode("utf-8", "replace"), kind=LOG_KIND))
 
     produced = sorted(p for p in out_dir.rglob("*") if p.is_file()) if out_dir.is_dir() else []
@@ -186,15 +206,22 @@ def _run(ctx: ToolContext, params: dict) -> ToolOutcome:
         files.append(OutputFile(filename=f"{tool_name}-output.zip", path=bundle, kind=OUTPUT_KIND))
         bundle_note = f", {n_output} output file(s) bundled"
 
-    if proc.timed_out:
+    if proc.timed_out and not time_box_ok:
         raise ToolFailure(f"{tool_name} did not finish within {ctx.timeout_s:.0f}s", ErrorCategory.TIMEOUT)
 
     tail = (proc.stderr or proc.stdout).strip()[-SUMMARY_TAIL:]
     warnings = []
-    if proc.returncode not in (0, None):
-        warnings.append(f"{tool_name} exited with status {proc.returncode}")
-    summary = (f"{tool_name} finished in {proc.duration_s:.1f}s (exit {proc.returncode}){bundle_note}. "
-               + (f"Output tail: {tail}" if tail else "No output on stdout/stderr."))
+    if proc.timed_out:
+        # A live hook ran for the whole time-boxed window and was stopped; this is the normal end.
+        warnings.append(f"{tool_name} ran for the full {ctx.timeout_s:.0f}s instrumentation window and was "
+                        "stopped; the captured log is the evidence")
+        summary = (f"{tool_name} ran for the {ctx.timeout_s:.0f}s instrumentation window, then was stopped"
+                   f"{bundle_note}. " + (f"Log tail: {tail}" if tail else "No output captured yet."))
+    else:
+        if proc.returncode not in (0, None):
+            warnings.append(f"{tool_name} exited with status {proc.returncode}")
+        summary = (f"{tool_name} finished in {proc.duration_s:.1f}s (exit {proc.returncode}){bundle_note}. "
+                   + (f"Output tail: {tail}" if tail else "No output on stdout/stderr."))
     return ToolOutcome(
         summary=summary,
         data={"tool": tool_name, "returncode": proc.returncode, "duration_s": proc.duration_s,
@@ -204,6 +231,82 @@ def _run(ctx: ToolContext, params: dict) -> ToolOutcome:
         exit_status=proc.returncode,
         cleanup=[work],
     )
+
+
+def _apk_value(ctx: ToolContext, *, needed: bool, tool_name: str) -> str | None:
+    if "apk" in ctx.artifacts:
+        ref = ctx.artifacts["apk"]
+        require_apk(ref)
+        return str(ctx.state.artifact_path(ref))
+    if needed:
+        raise ToolFailure(f"{tool_name} needs an apk artifact; pass apk=<a-...>", ErrorCategory.INVALID_PARAMS)
+    return None
+
+
+def _run(ctx: ToolContext, params: dict) -> ToolOutcome:
+    tool_name = params["tool"]
+    policy = AGENT_RUNNABLE.get(tool_name)
+    if policy is None:
+        hint = (" Dynamic tools (frida, objection, medusa) run through arsenal.run_dynamic."
+                if tool_name in AGENT_RUNNABLE_DYNAMIC else "")
+        raise ToolFailure(
+            f"{tool_name!r} is not enabled for arsenal.run. arsenal.list shows what is; "
+            "arsenal.run executes read-only static tools only." + hint,
+            ErrorCategory.POLICY_DENIED,
+        )
+
+    raw_args = _parse_args(params)
+    apk_path = _apk_value(ctx, needed=bool(policy.get("needs_apk")), tool_name=tool_name)
+    work = ctx.state.dir / "work" / ctx.invocation_id
+    out_dir = work / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exe, env = _resolve(tool_name)
+    values = {"apk": apk_path, "out": str(out_dir)}
+    argv = [*exe, *(_substitute(a, values) for a in raw_args)]
+
+    proc = run_argv(argv, timeout_s=ctx.timeout_s, cwd=work, env=env)
+    return _bundle(ctx, tool_name, proc, params.get("args", ""), work, out_dir)
+
+
+def _run_dynamic(ctx: ToolContext, params: dict) -> ToolOutcome:
+    """Run a dynamic arsenal tool (Frida, objection, medusa) against the in-scope target on an
+    authorized device. Consequential: the gateway only reaches this handler after approval (or
+    lab-auto). The target ``{package}`` and ``{device}`` come from the session scope, not from
+    free-form args, so the agent cannot point the tool at anything outside scope; ``{script}``
+    is an agent-authored script artifact."""
+    tool_name = params["tool"]
+    policy = AGENT_RUNNABLE_DYNAMIC.get(tool_name)
+    if policy is None:
+        raise ToolFailure(
+            f"{tool_name!r} is not enabled for dynamic execution. arsenal.list shows what is; "
+            f"arsenal.run_dynamic runs: {', '.join(sorted(AGENT_RUNNABLE_DYNAMIC))}.",
+            ErrorCategory.POLICY_DENIED,
+        )
+    raw_args = _parse_args(params)
+
+    # {device}: validated against scope by the gateway's "device" param type before we run.
+    device = str(params.get("device") or "").strip()
+    if policy.get("needs_device") and not device:
+        raise ToolFailure(f"{tool_name} needs device=<authorized serial>", ErrorCategory.INVALID_PARAMS)
+    # {package}: always the in-scope primary target; never taken from free-form args.
+    package = ctx.session.scope.package_name
+    # {script}: an agent-authored script artifact, when referenced.
+    script_path: str | None = None
+    if "script" in ctx.artifacts:
+        script_path = str(ctx.state.artifact_path(ctx.artifacts["script"]))
+    apk_path = _apk_value(ctx, needed=bool(policy.get("needs_apk")), tool_name=tool_name)
+
+    work = ctx.state.dir / "work" / ctx.invocation_id
+    out_dir = work / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exe, env = _resolve(tool_name)
+    values = {"package": package, "device": device or None, "script": script_path,
+              "apk": apk_path, "out": str(out_dir)}
+    argv = [*exe, *(_substitute(a, values) for a in raw_args)]
+
+    proc = run_argv(argv, timeout_s=ctx.timeout_s, cwd=work, env=env)
+    # A live hook never exits on its own, so the time-boxed window elapsing is the normal end.
+    return _bundle(ctx, tool_name, proc, params.get("args", ""), work, out_dir, time_box_ok=True)
 
 
 register(ToolSpec(
@@ -224,7 +327,7 @@ register(ToolSpec(
     description=("Run one installed, enabled arsenal tool (see arsenal.list) with a bounded argument list. "
                  "In args, {apk} is replaced by the in-scope APK path (pass apk=<a-...>) and {out} by a fresh "
                  "output directory; files the tool writes under {out} are stored as an artifact. "
-                 "Only read-only static tools are enabled for now."),
+                 "Read-only static tools only; dynamic tools run through arsenal.run_dynamic."),
     risk=Risk.READ_ONLY,
     handler=_run,
     params={
@@ -234,4 +337,34 @@ register(ToolSpec(
         "apk": ParamSpec("artifact", required=False, description="The APK artifact to expose as {apk}"),
     },
     timeout_s=RUN_TIMEOUT_S,
+))
+
+register(ToolSpec(
+    name="arsenal.run_dynamic",
+    version=VERSION,
+    description=(
+        "Run one installed dynamic arsenal tool (frida, objection, medusa) against the in-scope target app "
+        "on an authorized device. CONSEQUENTIAL: calling it does not run it - the call is queued for operator "
+        "approval (auto-approved in a lab-auto session). In args, {package} is the in-scope target package, "
+        "{device} the authorized serial you pass, {script} an agent-authored script artifact (pass "
+        "script=<a-...>, e.g. a Frida hook from script.write), {out} a fresh output directory. {package} and "
+        "{device} are bound to the session scope, so you cannot target anything outside it. A live hook has "
+        f"no natural exit, so the run is time-boxed to {DYNAMIC_RUN_TIMEOUT_S:.0f}s: write the hook to log to "
+        "{out} as events happen, trigger the code path within the window (for example device.start_activity), "
+        "and read the captured log afterwards - the window elapsing is the normal end, not an error. "
+        "Example args:  -U -f {package} -l {script} -o {out}/frida.log"
+    ),
+    risk=Risk.CONSEQUENTIAL,
+    lab_auto=True,
+    handler=_run_dynamic,
+    params={
+        "tool": ParamSpec("str", description="Dynamic tool name from arsenal.list: frida, objection or medusa"),
+        "device": ParamSpec("device", description="Serial of a device authorized in the session scope"),
+        "args": ParamSpec("str", required=False, default="",
+                          description="Arguments; use {package} {device} {script} {out} placeholders"),
+        "script": ParamSpec("artifact", required=False,
+                           description="An agent-authored script artifact (from script.write) to expose as {script}"),
+        "apk": ParamSpec("artifact", required=False, description="An APK artifact to expose as {apk}"),
+    },
+    timeout_s=DYNAMIC_RUN_TIMEOUT_S,
 ))
