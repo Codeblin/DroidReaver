@@ -125,7 +125,7 @@ def test_full_run_records_evidence_backed_observations(state) -> None:
     assert PKG in first.messages[1].content and _apk(state) in first.messages[1].content
     names = {t.name for t in first.tools}
     base = {
-        "apk_inventory", "apk_manifest", "apk_network_config", "artifact_read", "record_observation",
+        "apk_inventory", "apk_manifest", "apk_network_config", "apk_runtime", "artifact_read", "record_observation",
         "add_question", "finish", "load_skill", "record_coverage", "resolve_question", "propose_finding",
         "update_finding",
         # the arsenal execution plane is always offered (M9.1/M9.2/M9.3)

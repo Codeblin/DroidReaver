@@ -98,6 +98,7 @@ DEFAULT_TOOLS = (
     "apk.inventory",
     "apk.manifest",
     "apk.network_config",
+    "apk.runtime",
     "artifact.read",
     "code.decompile",
     "code.list",
