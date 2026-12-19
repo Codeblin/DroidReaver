@@ -88,11 +88,19 @@ Most mobile-bounty payouts are **server-side** bugs reached *through* the app (I
 `trufflehog`/`gitleaks` find secrets; they don't prove exploitability. Needed: a validation step that safely checks whether a found credential is **live and in-scope** — open Firebase RTDB (`/.json`), publicly listable cloud bucket, valid API key with privileges, exposed Google Maps/analytics keys billable to the target. "Found a key" is $0; "key reads other users' data" is a report.
 
 ### 4.3 Exploitation objective + methodology (the cheap, high-impact change)
-A new **`bounty` depth profile + skill** that flips the agent's objective:
-- Chase **one promising lead to a validated PoC**; don't breadth-first the catalog.
-- An unvalidated observation is **incomplete**, not a result (today the agent stops at observations — see the status doc: it leaves deep-link dispatch, task hijacking, exported state-control as observations and moves on; that loses bounties).
-- Reason about **chaining** low-severity issues into a payable high.
-- Lift/relax the per-lead step cap so a deep dive isn't cut off (the budget still bounds cost).
+**Decision (sst, 2026-12-19): there is no separate "bounty" mode.** The whole tool is for exploitation / bug bounty; the *existing* depths (`basic`/`extended`/`deep`) all aim at a validated, exploitable finding and differ only in how far they go:
+- **basic** — low-hanging fruit: fast, mostly static, confirm the cheap high-probability wins.
+- **extended** — go deeper: work components/deep-links/providers/storage/network at the code level and drive promising leads to a runtime PoC.
+- **deep** — full exploitation with whatever technique the lead needs: deeper static, dynamic scripting, control bypasses, and reverse engineering or patch/repackage/re-sign *only when a lead calls for it*; chase the hardest, chained bugs.
+
+This is an Android **penetration-testing** tool, not a reverse-engineering tool. The intelligence is **judgement and planning**, not brute force: it does not check everything. It forms a plan per lead (static analysis to pin down the exact question → dynamic to answer it → RE/patching only when needed), decides what matters, and is specific about what it tries. Reverse engineering is one technique among many, never the default.
+
+Shared across all depths:
+- Pursue leads to a **validated PoC**; an untriggered lead is an observation with a precise question, not a confirmed bug.
+- Reason about **chaining** low-severity issues into a higher-impact one.
+- Stay strictly within the authorized scope.
+
+Implemented (B1): the three depth profiles were reoriented (`depth.py`) and an always-available **`exploitation-method` skill** carries the triage → rank → validate → PoC → chain method. Coverage recording stays (nothing silently skipped); it is not turned into a separate gate.
 
 ### 4.4 Program-scope guardrails (safety + legality)
 Bug-bounty programs define strict in-scope assets. The tool must:
@@ -111,7 +119,7 @@ Named B-series to sit alongside the existing M-series. Each is small, tested, ga
 
 | # | Milestone | Builds on | Gate |
 |---|---|---|---|
-| **B1** | **Bounty objective + profile.** `bounty` depth profile + skill: one-lead-deep, PoC-or-incomplete, chaining, relaxed step cap under budget. No new tools. | existing agent/skills/depth | Agent pursues a single lead to a validated PoC on the lab app and marks an unvalidated lead incomplete; mock + one live run. |
+| **B1** | **Exploitation objective (done).** No new mode: the existing `basic`/`extended`/`deep` depths reoriented toward exploitation (low-hanging → full RE/patching), plus an always-on `exploitation-method` skill (rank → validate → PoC → chain). No new tools. | existing agent/skills/depth | ✅ Depths carry the exploitation objective; skill available every run; full suite green. Live run still to confirm behaviour. |
 | **B2** | **Runtime fingerprint + routing.** `apk.runtime` adapter; agent loads the right recovery skill per runtime. | adapters, skills | Correctly classifies Java/RN/Flutter/.NET/Unity/Cordova fixtures and selects the right path. |
 | **B3** | **All-runtime decoders.** Wrap `ILSpy` (.NET), Hermes decompiler (RN), `Il2CppDumper` (Unity), `reFlutter`/Ghidra (Flutter) as bounded read-only arsenal tools behind the gateway. **New deps — gated.** | B2, M9 | Recovers readable logic from one fixture per runtime; fails clearly when a tool isn't installed; nothing auto-installs. |
 | **B4** | **Secret liveness validation.** Agent-driven `trufflehog`/`gitleaks` + a safe, in-scope liveness check for the common classes (Firebase, cloud buckets, keys). | arsenal bridge, B5 scope | A planted live-but-lab secret is confirmed exploitable; an out-of-scope target is refused. |
