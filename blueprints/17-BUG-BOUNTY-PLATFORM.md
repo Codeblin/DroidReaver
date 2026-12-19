@@ -1,0 +1,145 @@
+# 17 — Bug-bounty platform: making DroidReaver find exploitable bugs in any Android app
+
+Status: **proposed roadmap (sst set the goal 2026-12-19). No production code written for it yet.** Grounded on the current tree (`feat/m9-3-dynamic-arsenal` @ `040c4a8`, master @ `502626f`/#56), read from the code and the arsenal registry, not the stale "where we are" snapshot in the project instructions.
+
+This blueprint reframes the product around one goal sst stated plainly:
+
+> "I care about what is most efficient in finding **actual exploitable** findings … for **bug bounty**, not just a company audit. It should be able to find bug bounties in **ALL** Android apps — native, React Native, .NET, cross-platform. Everything."
+
+It is an **overlay** on the existing roadmap (blueprint 12), not a replacement. Where M9–M11 already cover a piece, this doc says so and does not duplicate it. It adds the bug-bounty–specific capabilities, the all-runtime coverage, and a sequencing that puts payout impact first.
+
+---
+
+## 1. North star
+
+Turn DroidReaver from a **guided static-triage auditor** into a **human-steered exploitation copilot** that, for a given in-scope Android app of any runtime, drives the arsenal to produce a **validated, submission-ready proof of concept**.
+
+Three principles, in priority order, because they decide every trade-off below:
+
+1. **Exploitable over exhaustive.** A bounty pays for one confirmed, triggerable bug — not for covering every manifest flag. Depth on one lead beats breadth across twenty.
+2. **Validated over theoretical.** Triage rejects "possible." The deliverable is a working PoC (a Frida script, a crafted intent, an HTTP request, a repackaged APK) with repro steps, not an observation.
+3. **Any runtime.** Java/Kotlin, React Native, Flutter, .NET (Xamarin/MAUI), Unity/native, Cordova/WebView. The tool must recover and reason about the app's real code regardless of how it was built.
+
+Non-goals (kept from blueprint 08): never test out-of-scope or production backends without authorization, never auto-install on the host or device without explicit operator approval, never claim a finding without recorded evidence.
+
+---
+
+## 2. Reality check — most of the tooling already exists; the agent just can't reach it
+
+The single most important fact for this plan: **the arsenal (`droidreaver/registry.py`) already ships the tools a bug-bounty workflow needs.** They are driven today only by the manual CLI. The agent's universe is still the ~18 read-only adapter tools.
+
+Arsenal tools already present, grouped by bug-bounty use:
+
+| Need | Already in the arsenal |
+|---|---|
+| **Traffic interception / API testing** | `mitmproxy`, `apk-mitm` (pinning bypass + repackage), `httptoolkit`, `burp-suite`, `tcpdump`, `wireshark` |
+| **Secret discovery** | `trufflehog`, `gitleaks` |
+| **Vuln / recon** | `nuclei`, `nmap`, `mobsf`, `drozer` |
+| **Static / unpack** | `jadx`, `apktool`, `smali`/`baksmali`, `dex2jar`, `enjarify`, `androguard` |
+| **Native / binary** | `ghidra`, `radare2`/`r2`, `r2frida`, `binwalk` |
+| **Dynamic / instrumentation** | `frida`, `objection`, `medusa`, `r2frida`, `scrcpy`, `pidcat` |
+| **Repackage / re-sign** | `apktool`, `uber-apk-signer`, `apksigner`, `zipalign` |
+| **Data** | `sqlitebrowser` |
+
+So the bug-bounty build is **mostly a bridging-and-steering problem, not a new-tooling problem** — with four genuine tool gaps (see §3) and three genuine capability gaps (see §4).
+
+What else already exists and this plan reuses (do not rebuild):
+
+- The **agent↔arsenal bridge** is actively being built this session (`console.ready`, `console.setup_frida`, `arsenal.run_dynamic`, time-boxed dynamic runs, dedicated dynamic worker via delegation). M10/M11 (blueprint 12) already scope exploitation, repackage/re-sign/install, and teaching the agent to drive the real `doctor → fix --bootstrap → console/bypass` flow.
+- The **harness**: gateway (Risk / lab-auto / approvals), per-call USD accounting, budgets, delegation with per-worker budgets, skills + depth profiles, findings lifecycle, CVSS, live view. All of this is what keeps an autonomous run on rails and is *more* valuable for an exploitation tool, not less.
+
+---
+
+## 3. "Any runtime" — the coverage matrix and its gaps
+
+To find bugs in *any* app, the agent must first recover the app's real logic. Each runtime hides it differently. This is the concrete meaning of sst's "native, React, .NET, cross-platform, everything."
+
+| Runtime | How to detect it | Recover logic with | In arsenal? |
+|---|---|---|---|
+| **Java / Kotlin** (classic) | `classes*.dex`, normal manifest | `jadx`, `apktool`, `androguard` | ✅ yes — this is today's strength |
+| **React Native** | `assets/index.android.bundle`, `libhermes.so` | plain JS bundle → read directly; **Hermes bytecode → needs a Hermes decompiler (`hermes-dec`/`hbctool`)** | ⚠️ **gap** — no Hermes tool |
+| **Flutter** | `libflutter.so` + `libapp.so` | Dart recovery from `libapp.so` (`reFlutter`, or Ghidra + Dart analysis) | ⚠️ partial — Ghidra present; M9 scopes Dart-from-`libapp.so`; **no `reFlutter`** |
+| **.NET (Xamarin / MAUI)** | `assemblies/*.dll` (often LZ4-compressed), `libmonodroid.so` | .NET IL decompile (**`ILSpy`/`ilspycmd` or `monodis`**); de-LZ4 the assembly blob first | ❌ **gap** — no .NET decompiler |
+| **Unity (IL2CPP)** | `libil2cpp.so` + `global-metadata.dat` | **`Il2CppDumper`** → symbols → Ghidra/IDA | ❌ **gap** — no IL2CPP dumper (Ghidra present for the `.so`) |
+| **Cordova / Ionic** | `assets/www/*` | read HTML/JS directly | ✅ yes (static read) |
+| **Native NDK (C/C++)** | `lib/*/*.so`, JNI exports | `ghidra`, `radare2`, `binwalk` | ✅ yes (M9) |
+
+**Tool gaps for all-runtime coverage (new dependencies — all need your approval):**
+
+1. **.NET decompiler** — `ILSpy`/`ilspycmd` (free, open source) plus an LZ4 de-compressor for Xamarin assembly stores. *Required for ".NET apps."*
+2. **React Native Hermes decompiler** — `hermes-dec` or `hbctool` (free). *Required for modern RN apps.*
+3. **Unity IL2CPP dumper** — `Il2CppDumper` (free). *For Unity/IL2CPP targets.*
+4. **Flutter Dart recovery** — `reFlutter` (free), or lean on Ghidra per M9.
+
+A new **runtime-detection adapter** (`apk.runtime`) should fingerprint the app and tell the agent which recovery path + skill to load. Cheap, high value, unblocks everything else.
+
+---
+
+## 4. Bug-bounty capability gaps (beyond existing roadmap)
+
+These are the things no milestone covers yet and that matter specifically for *payouts*.
+
+### 4.1 The backend/API surface — the biggest payout gap
+Most mobile-bounty payouts are **server-side** bugs reached *through* the app (IDOR, broken auth, injection), not bugs in the APK. Today we only analyze the APK. Needed:
+- A **capture→probe loop**: run the app through `mitmproxy` (with `apk-mitm`/Frida pinning bypass), extract the endpoint inventory (hosts, paths, params, auth tokens), then let the agent probe it — tamper IDs (IDOR), drop/alter auth, replay, fuzz params, run `nuclei` templates against the API host.
+- This is new agent capability built on existing tools (`mitmproxy`, `nuclei`, `frida` for pinning). It is also where **program scope** bites hardest (§4.4).
+
+### 4.2 Secret *liveness* validation
+`trufflehog`/`gitleaks` find secrets; they don't prove exploitability. Needed: a validation step that safely checks whether a found credential is **live and in-scope** — open Firebase RTDB (`/.json`), publicly listable cloud bucket, valid API key with privileges, exposed Google Maps/analytics keys billable to the target. "Found a key" is $0; "key reads other users' data" is a report.
+
+### 4.3 Exploitation objective + methodology (the cheap, high-impact change)
+A new **`bounty` depth profile + skill** that flips the agent's objective:
+- Chase **one promising lead to a validated PoC**; don't breadth-first the catalog.
+- An unvalidated observation is **incomplete**, not a result (today the agent stops at observations — see the status doc: it leaves deep-link dispatch, task hijacking, exported state-control as observations and moves on; that loses bounties).
+- Reason about **chaining** low-severity issues into a payable high.
+- Lift/relax the per-lead step cap so a deep dive isn't cut off (the budget still bounds cost).
+
+### 4.4 Program-scope guardrails (safety + legality)
+Bug-bounty programs define strict in-scope assets. The tool must:
+- Take a **program-scope manifest** (allowed packages, allowed backend hosts/domains, explicitly out-of-scope items, rate limits).
+- **Refuse** any active/network action against an out-of-scope host — enforced at the **gateway**, not just the prompt. This extends `Scope` from single-package to app + backend-host scope.
+- This is the one non-negotiable: active API probing against the wrong host is the difference between a report and a CFAA problem.
+
+### 4.5 Submission packaging
+Replace the audit DOCX/HTML/PDF report (M7) — for this mode — with a **bounty-submission writeup**: title, CVSS, affected component/endpoint, repro steps, the actual PoC artifact (Frida script / intent / HTTP request / repackaged APK), and impact. Map onto the existing findings/attachments/PoC-record model (M6) rather than a new store.
+
+---
+
+## 5. Proposed milestones (overlay on blueprint 12)
+
+Named B-series to sit alongside the existing M-series. Each is small, tested, gated. Payout impact first.
+
+| # | Milestone | Builds on | Gate |
+|---|---|---|---|
+| **B1** | **Bounty objective + profile.** `bounty` depth profile + skill: one-lead-deep, PoC-or-incomplete, chaining, relaxed step cap under budget. No new tools. | existing agent/skills/depth | Agent pursues a single lead to a validated PoC on the lab app and marks an unvalidated lead incomplete; mock + one live run. |
+| **B2** | **Runtime fingerprint + routing.** `apk.runtime` adapter; agent loads the right recovery skill per runtime. | adapters, skills | Correctly classifies Java/RN/Flutter/.NET/Unity/Cordova fixtures and selects the right path. |
+| **B3** | **All-runtime decoders.** Wrap `ILSpy` (.NET), Hermes decompiler (RN), `Il2CppDumper` (Unity), `reFlutter`/Ghidra (Flutter) as bounded read-only arsenal tools behind the gateway. **New deps — gated.** | B2, M9 | Recovers readable logic from one fixture per runtime; fails clearly when a tool isn't installed; nothing auto-installs. |
+| **B4** | **Secret liveness validation.** Agent-driven `trufflehog`/`gitleaks` + a safe, in-scope liveness check for the common classes (Firebase, cloud buckets, keys). | arsenal bridge, B5 scope | A planted live-but-lab secret is confirmed exploitable; an out-of-scope target is refused. |
+| **B5** | **Program-scope model.** Extend `Scope` to app + backend-host scope; gateway refuses out-of-scope active/network actions; CLI takes a program-scope manifest. | gateway/scope (bp 08) | Gateway blocks an out-of-scope host at the tool layer (not just the prompt); audited. |
+| **B6** | **API capture→probe loop.** `mitmproxy` + pinning bypass → endpoint inventory → agent probes (IDOR/auth/replay/`nuclei`) within scope. The biggest payout surface. | B5, dynamic bridge, M10/M11 | On an authorized lab API, the agent captures traffic, enumerates endpoints, and validates one server-side issue with a recorded request/response PoC; every request is in-scope. |
+| **B7** | **Submission packaging.** Bounty-writeup output (CVSS + repro + PoC artifact) over the existing findings/PoC model. | M6/M7 | Produces a submission-ready report for a validated finding with its PoC attached. |
+
+Suggested order: **B1 → B2 → B5 → B4 → B6 → B3 → B7**. Rationale: the objective shift (B1) and scope guardrail (B5) gate everything else; secret liveness (B4) is the fastest real payoff; API probing (B6) is the biggest; all-runtime decoders (B3) are high-effort and can trail unless a specific target needs them now. B3 jumps forward the moment you point it at a .NET/RN/Unity target.
+
+---
+
+## 6. Design-rule tensions this plan creates
+
+Called out honestly, per the working agreement:
+
+- **New dependencies.** B3 adds `ILSpy`, a Hermes decompiler, `Il2CppDumper`, `reFlutter`; B4/B6 lean on already-present `mitmproxy`/`nuclei`. All are free/open source, but each needs your sign-off (design rule: no new deps without asking) and the arsenal's existing "never auto-install; fail clearly if absent" contract.
+- **Active testing vs. "the agent never changes target/host state unapproved."** API probing (B6) and liveness checks (B4) send real traffic. This must be bounded by the B5 scope model and gated like M10's consequential actions — never under lab-auto against a remote host.
+- **Legality.** Active backend testing is only lawful inside a program's rules. The scope manifest (B5) and an explicit operator attestation that the target is in-scope are prerequisites, not nice-to-haves.
+- **Handling third-party data.** Intercepted traffic may contain real user data / PII. It is evidence, stored under the session, redacted in anything sent to the provider (reuse the existing redaction path), and never left in logs/commits.
+- **"Exploitable not exhaustive" vs. the audit design.** B1 deliberately relaxes the coverage-gated "finish" rule that blueprint 05/06 chose for auditability. Keep both: the audit profile stays as-is; `bounty` is a separate profile.
+
+---
+
+## 7. Decisions needed from you
+
+1. **Dependency approval** for the B3 decoders (`ILSpy`, Hermes, `Il2CppDumper`, `reFlutter`) — all four, or a subset by target priority?
+2. **Scope model** — confirm active backend probing (B6) is in goal, since it's the biggest payout surface and the biggest safety/legality step. If you'd rather stay APK-only for now, we drop B6 and most of B5 and the tool becomes "deep APK exploitation" rather than full bug-bounty.
+3. **Sequencing** — accept B1 → B2 → B5 → B4 → B6 → B3 → B7, or reprioritise (e.g. B3 first if your immediate targets are .NET/RN/Unity)?
+4. **Submission format** — is a generic CVSS + repro + PoC writeup (B7) enough, or do you want a specific platform's format (HackerOne / Bugcrowd) templated?
+
+Once these are settled, each B-milestone follows the normal flow: new `feat/...` branch from updated master, small tested slices, PR template filled in, doc 15 updated when it lands.
