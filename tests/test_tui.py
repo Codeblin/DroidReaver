@@ -349,10 +349,13 @@ def test_mouse_driver_keeps_clicks_and_wheel_but_drops_motion_flood() -> None:
     # Regression: disabling the mouse entirely killed scroll/click. The fix keeps the
     # mouse on and suppresses only motion reports (SET_ANY_EVENT_MOUSE, 1003h), which
     # some terminals echo back and flood the view with.
-    from textual.drivers.linux_driver import LinuxDriver
+    # A plain base class is used (not textual's LinuxDriver) so this runs on Windows too,
+    # where importing linux_driver fails on `import termios`.
+    class _Base:
+        pass
 
-    driver_cls = tui._no_motion_driver(LinuxDriver)
-    assert issubclass(driver_cls, LinuxDriver)
+    driver_cls = tui._no_motion_driver(_Base)
+    assert issubclass(driver_cls, _Base)
 
     writes: list[str] = []
 
