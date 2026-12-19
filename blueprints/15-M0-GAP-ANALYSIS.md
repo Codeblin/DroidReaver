@@ -918,3 +918,20 @@ Why this shape: a skill is data and never grants anything, so the risk of an ope
 - No `skills check` or `skills new` helper; `session skills` doubles as the check.
 - The MCP server and the client report (DOCX/HTML/PDF) do not mark operator skills separately; the client report lists them by id and version like the built-in ones.
 - Not tested on Windows yet (path handling uses `pathlib`; the symlink test skips where links cannot be created).
+
+## 36. Planned: REA integration for native/binary analysis (not started)
+
+The open gap after the dynamic arsenal work: the agent has no depth on native code. It handles Java/Kotlin apps well (JADX + Frida), but on IL2CPP/Unity (e.g. `com.Z4ki.Arno`), Flutter, Hermes, Go or Rust targets it can decompile nothing and has no disassembly tooling. REA (`Hubupup/REA-ReverseEngineerAndroid`) is the tool to close it.
+
+What REA is: an MCP server ("One MCP for Android reverse engineering"), ~117 tools wrapping jadx/apktool/adb/frida plus Ghidra/IDA/JEB for native disassembly, with evidence-id tracking and `export_evidence_bundle`. It ships no LLM/agent of its own (an external agent drives it) and installs no tools (the operator provides the binaries).
+
+Why REA and not grow our own adapters: the native-analysis depth (Ghidra/IDA/JEB, JNI bridging, IL2CPP metadata, Flutter/Unity/Hermes) is a large, specialist surface we would be reimplementing. REA already exposes it over MCP, and DroidReaver already speaks MCP.
+
+Likely integration shape (to be confirmed when the work starts):
+- Wire REA as an **MCP tool source** behind the gateway, so each REA tool becomes a DroidReaver tool with the normal Risk/approval/accounting treatment — not a bypass of the gateway.
+- Classify the REA tools: read-only (disassembly, decompile, read) vs consequential (any device/target mutation). Map them to our Risk + lab_auto policy; device-mutating ones stay approval-gated outside lab-auto.
+- A dedicated **native/binary worker** (like the dynamic/Frida worker) with a skill that loads only when the target has native/managed-runtime code, so Java-only runs don't pay for it.
+- Keep our rule: the agent never installs tools. REA needs Ghidra/IDA/JEB present on the host; a readiness probe (like `console.ready` for Frida) should report what is available rather than install it.
+- Decisions still open: whether REA runs as a child process we manage or an operator-run server we connect to; dependency/licensing (Ghidra is free, IDA/JEB are not — the toolkit must degrade to what is installed); and how REA evidence bundles map onto our findings/attachments model.
+
+Status: noted at the maintainer's request (2026-12-19); not started. Pick up after the current dynamic-arsenal slice lands.
