@@ -153,8 +153,10 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
     primary = specific[0] if specific else (found[0] if found else None)
     warnings: list[str] = []
     if primary and not primary["supported_now"]:
-        warnings.append(f"No built-in decoder yet for {primary['label']}: needs '{primary['needs']}' "
-                        "(planned). Reading its logic is a gap until then; record a precise question.")
+        warnings.append(
+            f"Reading {primary['label']} needs the '{primary['needs']}' decoder from the arsenal - "
+            "run arsenal.list to check it is installed (the agent never installs it without approval). "
+            "Until it is available, the code side is a gap; record a precise question.")
     rec = {
         "primary": primary["runtime"] if primary else None,
         "detected": found,

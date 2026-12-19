@@ -241,6 +241,59 @@ _register(
         description="Alternative dex to jar converter",
     )
 )
+# --- Cross-platform runtime decoders (recover app logic from non-DEX runtimes) ---
+_register(
+    Tool(
+        name="ilspy",
+        display_name="ILSpy (ilspycmd)",
+        category="static_analysis",
+        install_method="manual",
+        manual_url="https://www.nuget.org/packages/ilspycmd",
+        binary_name="ilspycmd",
+        version_cmd="ilspycmd --version",
+        description="Decompile .NET (Xamarin/MAUI) managed assemblies to C#",
+        notes="Install with: dotnet tool install -g ilspycmd (needs the .NET SDK). Manual install only.",
+    )
+)
+_register(
+    Tool(
+        name="hermes-dec",
+        display_name="hermes-dec",
+        category="static_analysis",
+        install_method="pip",
+        pip_package="hermes-dec",
+        binary_name="hermes-dec-decompile",
+        version_cmd="hermes-dec-decompile --help",
+        cli_aliases=("hermes-dec-disassemble",),
+        description="Disassemble/decompile React Native Hermes bytecode bundles",
+        notes="P1sec/hermes-dec. Provides hermes-dec-disassemble and hermes-dec-decompile.",
+    )
+)
+_register(
+    Tool(
+        name="reflutter",
+        display_name="reFlutter",
+        category="static_analysis",
+        install_method="pip",
+        pip_package="reflutter",
+        binary_name="reflutter",
+        version_cmd="reflutter --help",
+        description="Recover Dart from Flutter libapp.so and patch the engine for traffic/debug",
+        notes="Impact-I/reFlutter. Works on a copy of the APK; the output APK must be re-signed.",
+    )
+)
+_register(
+    Tool(
+        name="il2cppdumper",
+        display_name="Il2CppDumper",
+        category="static_analysis",
+        install_method="github_release",
+        github_repo="Perfare/Il2CppDumper",
+        binary_name="Il2CppDumper",
+        description="Dump Unity IL2CPP metadata (types, methods) from libil2cpp.so + global-metadata.dat",
+        notes="Perfare/Il2CppDumper. Prebuilt .NET binaries on GitHub releases; the cross-platform build needs the .NET runtime.",
+    )
+)
 _register(
     Tool(
         name="ghidra",

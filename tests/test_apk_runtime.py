@@ -102,3 +102,35 @@ def test_read_names_on_a_real_zip(tmp_path: Path) -> None:
 
 def test_apk_runtime_is_a_default_tool() -> None:
     assert "apk.runtime" in DEFAULT_TOOLS
+
+
+# --- B3: the cross-platform decoders are registered and routable --------------
+
+def test_decoders_are_registered_with_matching_names() -> None:
+    from droidreaver.registry import TOOLS
+    # apk.runtime's `needs` names must be real arsenal tools so the agent can run them.
+    for name in ("ilspy", "hermes-dec", "reflutter", "il2cppdumper"):
+        assert name in TOOLS, f"{name} missing from the arsenal registry"
+    assert TOOLS["ilspy"].binary_name == "ilspycmd"
+    assert TOOLS["hermes-dec"].install_method == "pip"
+    assert TOOLS["reflutter"].install_method == "pip"
+    assert TOOLS["il2cppdumper"].github_repo == "Perfare/Il2CppDumper"
+
+
+def test_runtime_needs_point_at_real_arsenal_tools() -> None:
+    from droidreaver.registry import TOOLS
+    for markers in (
+        ("classes.dex", "assets/index.android.bundle", "lib/arm64-v8a/libhermes.so"),  # hermes-dec
+        ("classes.dex", "lib/arm64-v8a/libmonodroid.so", "assemblies/App.dll"),         # ilspy
+        ("classes.dex", "lib/arm64-v8a/libil2cpp.so"),                                   # il2cppdumper
+        ("classes.dex", "lib/arm64-v8a/libflutter.so"),                                  # reflutter
+    ):
+        for f in R._detect(*_names(*markers)):
+            if f["needs"]:
+                assert f["needs"] in TOOLS, f"{f['runtime']} needs '{f['needs']}' which is not in the arsenal"
+
+
+def test_decoding_skill_is_available() -> None:
+    from droidreaver.assessment.skills import builtin_library
+    skill = next((s for s in builtin_library().list() if s.id == "cross-platform-decoding"), None)
+    assert skill is not None
