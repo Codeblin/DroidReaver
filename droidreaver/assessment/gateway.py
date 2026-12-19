@@ -218,6 +218,7 @@ def _load_builtin_adapters() -> None:
         console_bridge,
         device_actions,
         device_tools,
+        net_http,
         scripts,
     )
 

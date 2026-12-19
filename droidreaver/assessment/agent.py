@@ -72,6 +72,7 @@ from droidreaver.assessment.models import (
     Confidence,
     Event,
     FindingState,
+    NetworkPolicy,
     Risk,
     SessionStatus,
     Severity,
@@ -138,6 +139,11 @@ DYNAMIC_TOOLS = (
     "console.ready",
     "arsenal.run_dynamic",
 )
+# Network egress (B4/B6), offered only when the scope authorizes a network (in-scope hosts).
+# Consequential and host-scoped: every call is approval-gated and refused outside program scope.
+NETWORK_TOOLS = (
+    "net.http",
+)
 
 TITLE_MAX = 200
 DETAIL_MAX = 4000
@@ -166,7 +172,8 @@ def default_tools(scope: Any) -> tuple[str, ...]:
     """The tools a run offers: the static + arsenal + console + scripting tools, plus device
     tools (read-only, approved actions, and dynamic instrumentation) when a device is in scope."""
     device = DEVICE_TOOLS + DEVICE_ACTION_TOOLS + DYNAMIC_TOOLS if scope.permitted_devices else ()
-    return DEFAULT_TOOLS + device
+    network = NETWORK_TOOLS if getattr(scope, "network", None) and scope.network is not NetworkPolicy.NONE else ()
+    return DEFAULT_TOOLS + device + network
 
 
 class StopReason(str, Enum):
