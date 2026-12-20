@@ -26,6 +26,11 @@ class Tool:
     brew_package: str | None = None
     manual_url: str | None = None
     github_asset_pattern: str | None = None
+    # Per-OS GitHub-release asset patterns (keys: windows/macos/linux from detect_platform),
+    # for tools whose release assets are named per platform in a way the auto-selector cannot
+    # match (e.g. Il2CppDumper's "-win-" build). Takes precedence over github_asset_pattern on a
+    # matching OS; other OSes fall back to github_asset_pattern, then auto-selection.
+    github_asset_pattern_by_os: dict[str, str] = field(default_factory=dict)
     cli_aliases: tuple[str, ...] = ()  # extra invocations (e.g. frida-ps → frida-tools)
     run_module: str | None = None  # python -m module when no binary on PATH
     # Direct download archive URL for install_method="direct". {platform} expands
@@ -290,8 +295,13 @@ _register(
         install_method="github_release",
         github_repo="Perfare/Il2CppDumper",
         binary_name="Il2CppDumper",
+        # On Windows pick the self-contained build (bundles the .NET runtime, no install needed).
+        # Its asset is named "Il2CppDumper-win-vX.Y.Z.zip", which the generic OS-token selector
+        # cannot match, so name it explicitly. Other OSes fall back to the generic .NET build.
+        github_asset_pattern_by_os={"windows": "Il2CppDumper-win-v{version}.zip"},
         description="Dump Unity IL2CPP metadata (types, methods) from libil2cpp.so + global-metadata.dat",
-        notes="Perfare/Il2CppDumper. Prebuilt .NET binaries on GitHub releases; the cross-platform build needs the .NET runtime.",
+        notes="Perfare/Il2CppDumper. Windows uses the self-contained build (no .NET runtime needed); "
+              "on Linux/macOS use the generic .NET build, which needs the .NET runtime.",
     )
 )
 _register(

@@ -443,6 +443,54 @@ def test_radare2_has_github_fallback_for_windows():
     assert "r2" in radare2.cli_aliases
 
 
+def _il2cppdumper_release() -> dict:
+    # Mirrors Perfare/Il2CppDumper's real asset list: generic .NET builds (need the runtime),
+    # per-framework Windows builds, and the big self-contained Windows build.
+    names = [
+        "Il2CppDumper-net6-v6.7.46.zip",
+        "Il2CppDumper-net6-win-v6.7.46.zip",
+        "Il2CppDumper-net7-v6.7.46.zip",
+        "Il2CppDumper-net7-win-v6.7.46.zip",
+        "Il2CppDumper-win-v6.7.46.zip",
+    ]
+    return {"assets": [{"name": n} for n in names]}
+
+
+def test_il2cppdumper_windows_pattern_picks_self_contained_build():
+    tool = get_tool("il2cppdumper")
+    pattern = tool.github_asset_pattern_by_os["windows"]
+    asset = installer._find_asset(_il2cppdumper_release(), pattern, "6.7.46")
+    assert asset is not None
+    # The self-contained build (no .NET runtime needed) — not net6-win/net7-win or the generic builds.
+    assert asset["name"] == "Il2CppDumper-win-v6.7.46.zip"
+
+
+def test_il2cppdumper_has_windows_only_asset_pattern():
+    tool = get_tool("il2cppdumper")
+    assert tool.install_method == "github_release"
+    assert tool.github_asset_pattern_by_os.get("windows") == "Il2CppDumper-win-v{version}.zip"
+    # No default pattern, so non-Windows falls back to the generic .NET build.
+    assert tool.github_asset_pattern is None
+
+
+def test_github_release_uses_per_os_asset_pattern(tmp_path, monkeypatch):
+    # The installer must consult github_asset_pattern_by_os for the host OS.
+    captured = {}
+    monkeypatch.setattr(installer, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(installer, "get_latest_github_release",
+                        lambda repo: {"tag_name": "v6.7.46", "assets": _il2cppdumper_release()["assets"]})
+    monkeypatch.setattr(installer, "extract_release_version", lambda rel: "6.7.46")
+
+    def fake_find_asset(release, pattern, version):
+        captured["pattern"] = pattern
+        return None  # stop before download; we only check the pattern passed
+
+    monkeypatch.setattr(installer, "_find_asset", fake_find_asset)
+    with pytest.raises(InstallError):  # no asset returned -> install aborts, which is fine here
+        installer._install_github_release(get_tool("il2cppdumper"), None, _cfg(tmp_path))
+    assert captured["pattern"] == "Il2CppDumper-win-v{version}.zip"
+
+
 def test_install_system_falls_back_to_github_without_package_manager(tmp_path, monkeypatch):
     # On Windows there is no apt/brew, so an apt-method tool with a github_repo
     # must route to the GitHub release instead of failing.

@@ -883,7 +883,8 @@ def _install_github_release(
             ) from e
         ver = extract_release_version(release)
 
-    asset = _find_asset(release, tool.github_asset_pattern, ver)
+    pattern = tool.github_asset_pattern_by_os.get(detect_platform(), tool.github_asset_pattern)
+    asset = _find_asset(release, pattern, ver)
     inst = install_dir(cfg)
     tool_dir = inst / tool.name
     tool_dir.mkdir(parents=True, exist_ok=True)
