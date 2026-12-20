@@ -55,6 +55,9 @@ PARAM_TYPES: dict[str, type | tuple[type, ...]] = {
     "package": str,
     # A backend hostname checked against the session's program scope (bug-bounty host scope, B5).
     "host": str,
+    # The name of a DroidReaver registry tool to install, checked against the session's
+    # install allowance and the curated, non-device-mutating subset (agent-triggered install).
+    "tool": str,
     # A larger free-text field (e.g. an agent-authored script's body); bounded well
     # above the 512-char cap on ordinary strings but still limited (see TEXT_PARAM_MAX).
     "text": str,
@@ -213,6 +216,7 @@ def _load_builtin_adapters() -> None:
         apk_network_config,
         apk_runtime,
         arsenal,
+        arsenal_install,
         artifact_read,
         code_native,
         code_tools,
@@ -412,6 +416,12 @@ class ToolGateway:
                     "(add it as an in-scope host, or the network policy forbids it)",
                     v,
                 )
+            elif p.type == "tool":
+                from droidreaver.assessment.adapters.arsenal_install import installable_problem
+
+                problem = installable_problem(value, session.scope)
+                if problem:
+                    return deny(ErrorCategory.OUT_OF_SCOPE, f"{pname}: {problem}", v)
 
         missing = [name for name in spec.requires if not self._prereq_check(name)]
         if missing:

@@ -145,6 +145,12 @@ DYNAMIC_TOOLS = (
 NETWORK_TOOLS = (
     "net.http",
 )
+# Agent-triggered install of a registry-vetted tool (sst, 2026-12-20), offered only when the
+# session opts in with allow_tool_install. Consequential: every install is operator-approved,
+# limited to the non-device-mutating analysis/decoder subset, source fixed by the registry.
+INSTALL_TOOLS = (
+    "arsenal.install",
+)
 
 TITLE_MAX = 200
 DETAIL_MAX = 4000
@@ -174,7 +180,8 @@ def default_tools(scope: Any) -> tuple[str, ...]:
     tools (read-only, approved actions, and dynamic instrumentation) when a device is in scope."""
     device = DEVICE_TOOLS + DEVICE_ACTION_TOOLS + DYNAMIC_TOOLS if scope.permitted_devices else ()
     network = NETWORK_TOOLS if getattr(scope, "network", None) and scope.network is not NetworkPolicy.NONE else ()
-    return DEFAULT_TOOLS + device + network
+    install = INSTALL_TOOLS if getattr(scope, "allow_tool_install", False) else ()
+    return DEFAULT_TOOLS + device + network + install
 
 
 class StopReason(str, Enum):

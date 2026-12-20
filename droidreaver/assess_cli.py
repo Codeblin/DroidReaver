@@ -130,6 +130,9 @@ def _one_connected_device(package: str | None) -> tuple[str | None, bool, str]:
               help="Workers that may run at the same time (with --workers)")
 @click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Report file (default: <package>-<session>-report.md in the current folder)")
+@click.option("--allow-tool-install", "allow_tool_install", is_flag=True, default=False,
+              help="Let the agent install registry-vetted analysis/decoder tools (operator-approved "
+                   "per install; never device-mutating tooling). Off by default.")
 @click.option("--yes", "-y", "assume_yes", is_flag=True,
               help="Confirm the scope and the data sent to the provider without prompting")
 @click.pass_context
@@ -149,6 +152,7 @@ def assess(
     max_workers: int,
     max_parallel: int,
     output: Path | None,
+    allow_tool_install: bool,
     assume_yes: bool,
 ) -> None:
     """Assess an authorized APK in one go: create a session, run the agent, write the report.
@@ -175,7 +179,7 @@ def assess(
     sid = ctx.invoke(
         session_init, apk=apk, package_name=package_name, authorized_by=authorized_by, note=note,
         devices=devices, lab_hosts=lab_hosts, exclusions=exclusions, depth=depth, budget_usd=budget_usd,
-        max_tokens=max_tokens, assume_yes=assume_yes,
+        max_tokens=max_tokens, allow_tool_install=allow_tool_install, assume_yes=assume_yes,
     )
 
     console.rule("[bold cyan]2/3 Agent run")

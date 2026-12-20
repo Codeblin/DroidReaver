@@ -353,6 +353,12 @@ class Scope:
     # pre-approves, when confirming the scope, every lab-auto device action against the devices listed
     # here. Each call is still recorded as an approval request, an operator decision and a consumption.
     lab_auto: bool = False
+    # Agent-triggered install allowance (sst, 2026-12-20). Off by default. When set, the agent
+    # may request installation of a registry-vetted, non-device-mutating tool through the
+    # approval-gated arsenal.install action. This is a separate switch from network (target)
+    # egress: install egress (PyPI/GitHub/apt) is governed by this flag alone, so installs are
+    # refused when it is off even if a lab host is in scope.
+    allow_tool_install: bool = False
 
     def validate(self) -> None:
         """Raise ScopeError when the scope cannot be trusted as written."""
@@ -436,6 +442,7 @@ class Scope:
             exclusions=tuple(data.get("exclusions", ())),
             confirmed_at=data.get("confirmed_at", ""),
             lab_auto=bool(data.get("lab_auto", False)),
+            allow_tool_install=bool(data.get("allow_tool_install", False)),
         )
 
 
