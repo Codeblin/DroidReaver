@@ -107,6 +107,7 @@ DEFAULT_TOOLS = (
     "code.search",
     "code.read",
     "code.native",
+    "code.il2cpp",
     # The arsenal execution plane (M9.1/M9.2/M9.3): reach DroidReaver's own tools and the
     # console, and author scripts. arsenal.run is read-only static; dynamic execution is a
     # separate, device-gated, consequential tool (DYNAMIC_TOOLS).
@@ -864,7 +865,7 @@ class SupervisedAgent:
         self._loaded_skills: set[str] = set()
         # Tools whose prerequisites are missing (e.g. JADX not installed) are not offered;
         # the briefing names them so the agent can record gaps instead of trying them.
-        self.unavailable_tools = tuple(t for t in tools if not self.gateway.available(t))
+        self.unavailable_tools = tuple(t for t in tools if not self._offerable(t, session.scope))
         tools = tuple(t for t in tools if t not in self.unavailable_tools)
         self._gateway_tools = {_wire_name(t): t for t in tools}
         self._tools = tools
@@ -1535,6 +1536,24 @@ class SupervisedAgent:
             idle = 0 if progress else idle + 1
             if idle >= self.limits.max_idle_turns:
                 return StopReason.NO_PROGRESS, ""
+
+    def _offerable(self, tool: str, scope: Any) -> bool:
+        """Whether to offer ``tool`` to the model. Available tools are offered. A tool whose only
+        missing prerequisite is an installable registry tool is also offered when the session allows
+        tool install, so the agent can install it (operator-approved) and then use it in the same run;
+        the gateway still refuses the call until the prerequisite is actually installed."""
+        if self.gateway.available(tool):
+            return True
+        if not getattr(scope, "allow_tool_install", False):
+            return False
+        from droidreaver.assessment.adapters.arsenal_install import installable_problem
+        from droidreaver.assessment.gateway import get_spec
+
+        spec = get_spec(tool)
+        if spec is None:
+            return False
+        missing = [r for r in spec.requires if not self.gateway._prereq_check(r)]
+        return bool(missing) and all(installable_problem(r, scope) is None for r in missing)
 
     def _await_approvals(self, messages: list[Message]) -> tuple[bool, StopReason | None]:
         """Interactive runs (engage): when the agent finishes but actions still await the operator,

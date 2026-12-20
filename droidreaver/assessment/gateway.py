@@ -218,6 +218,7 @@ def _load_builtin_adapters() -> None:
         arsenal,
         arsenal_install,
         artifact_read,
+        code_il2cpp,
         code_native,
         code_tools,
         console_bridge,
