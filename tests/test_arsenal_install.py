@@ -73,6 +73,16 @@ def test_installable_categories_exclude_device_and_network() -> None:
 
 # -- offering gate -------------------------------------------------------------------------
 
+def test_every_param_type_has_a_json_schema_mapping() -> None:
+    # The agent builds a JSON schema for each offered tool's params; a param type with no
+    # mapping KeyErrors a whole run (this regressed net.http's "host" and arsenal.install's "tool").
+    from droidreaver.assessment.agent import _JSON_TYPES
+    from droidreaver.assessment.gateway import PARAM_TYPES
+
+    missing = set(PARAM_TYPES) - set(_JSON_TYPES)
+    assert not missing, f"param types with no JSON-schema mapping: {sorted(missing)}"
+
+
 def test_install_offered_only_when_opted_in() -> None:
     off = Scope(apk_sha256="a" * 64, package_name=PKG, authorized_by="me", confirmed_at="t")
     on = Scope(apk_sha256="a" * 64, package_name=PKG, authorized_by="me", confirmed_at="t",

@@ -280,6 +280,36 @@ def test_engage_accepts_gnu_style_and_short_flags(env, tmp_path: Path, monkeypat
         assert st.session().scope.package_name == PKG and st.session().depth.value == "basic"
 
 
+def test_engage_allow_tool_install_reaches_scope(env, tmp_path: Path, monkeypatch) -> None:
+    from droidreaver.assessment import pdf
+
+    store, apk, script = env
+    _finish_script(script)
+    monkeypatch.setattr(pdf, "find_browser", lambda explicit=None: None)
+    monkeypatch.chdir(tmp_path)
+    r = _cli("engage", "-t", str(apk), "--basic", "--max-tokens", "500000",
+             "--authorized-by", "lab", "-w", "0", "--allow-tool-install", "-y")
+    assert r.exit_code == 0, r.output
+    [sid] = store.list_ids()
+    with store.open(sid) as st:
+        assert st.session().scope.allow_tool_install is True
+
+
+def test_engage_without_the_flag_keeps_install_off(env, tmp_path: Path, monkeypatch) -> None:
+    from droidreaver.assessment import pdf
+
+    store, apk, script = env
+    _finish_script(script)
+    monkeypatch.setattr(pdf, "find_browser", lambda explicit=None: None)
+    monkeypatch.chdir(tmp_path)
+    r = _cli("engage", "-t", str(apk), "--basic", "--max-tokens", "500000",
+             "--authorized-by", "lab", "-w", "0", "-y")
+    assert r.exit_code == 0, r.output
+    [sid] = store.list_ids()
+    with store.open(sid) as st:
+        assert st.session().scope.allow_tool_install is False
+
+
 def test_engage_demo_needs_no_model_or_device(cfg_path, monkeypatch) -> None:
     # --demo runs the scripted dashboard without a configured model; --plain just advances it.
     from droidreaver.assessment import demo as demo_mod

@@ -225,6 +225,9 @@ def assess(
 @click.option("--parallel", "-p", "-parallel", "max_parallel", type=click.IntRange(1, 4), default=2, show_default=True)
 @click.option("--max-steps", "-max-steps", "max_steps", type=click.IntRange(1, 200), default=40, show_default=True)
 @click.option("--no-lab", "-no-lab", "no_lab", is_flag=True, help="Keep per-action approvals even on a device")
+@click.option("--allow-tool-install", "allow_tool_install", is_flag=True, default=False,
+              help="Let the agent install registry-vetted analysis/decoder tools (approve each live in "
+                   "the dashboard; never device-mutating tooling). Off by default.")
 @click.option("--output", "-o", "output", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Report file (default: <package>-<session>-report.pdf, password-locked)")
 @click.option("--browser", "-browser", "browser", default=None, metavar="PATH",
@@ -247,6 +250,7 @@ def engage(
     max_parallel: int,
     max_steps: int,
     no_lab: bool,
+    allow_tool_install: bool,
     output: Path | None,
     browser: str | None,
     plain: bool,
@@ -361,7 +365,7 @@ def engage(
     sid = ctx.invoke(
         session_init, apk=apk_path, package_name=package_name, authorized_by=authorized_by, note="",
         devices=devices, lab_hosts=(), exclusions=(), depth=depth, budget_usd=budget_usd,
-        max_tokens=max_tokens, assume_yes=True, lab_auto=lab_auto, quiet=True,
+        max_tokens=max_tokens, allow_tool_install=allow_tool_install, assume_yes=True, lab_auto=lab_auto, quiet=True,
     )
     if instruction_text:
         _store_instruction(sid, instruction_text)

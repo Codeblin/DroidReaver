@@ -241,7 +241,8 @@ def _wire_name(tool: str) -> str:
 
 
 _JSON_TYPES = {"str": "string", "text": "string", "artifact": "string", "device": "string",
-               "package": "string", "int": "integer", "bool": "boolean"}
+               "package": "string", "host": "string", "tool": "string",
+               "int": "integer", "bool": "boolean"}
 
 
 def _gateway_tool_def(tool: str, lab_auto: bool = False) -> ToolDef:
