@@ -93,9 +93,48 @@ def installable_problem(name: str, scope: Any) -> str | None:
     return None
 
 
+def _runnable_diagnostic(tool: Any, cfg: dict) -> str:
+    """Describe what the install produced vs what detection looks for.
+
+    Called only when an install ran without error yet the tool is not runnable. It inventories the
+    tool's install dir so the operator can see immediately whether the archive's executable is named
+    differently from ``binary_name`` (the usual cause of an install that "succeeds" but never links a
+    runnable wrapper), instead of a silent not-installed.
+    """
+    from droidreaver.config import install_dir
+    from droidreaver.runtime import detect_platform
+
+    name = tool.name
+    binary = tool.binary_name or name
+    if detect_platform() == "windows":
+        wanted = ", ".join(f"{binary}{s}" for s in ("", ".exe", ".bat", ".cmd"))
+    else:
+        wanted = binary
+    tool_dir = install_dir(cfg) / name
+    bin_dir = tool_dir / "bin"
+    extracted = tool_dir / "extracted"
+
+    def _top(d) -> str:
+        try:
+            names = sorted(p.name + ("/" if p.is_dir() else "") for p in d.iterdir())
+        except OSError:
+            return "(absent)"
+        if not names:
+            return "(empty)"
+        return ", ".join(names[:20]) + (f", … (+{len(names) - 20} more)" if len(names) > 20 else "")
+
+    return (
+        f"no runnable {binary!r} was linked into {bin_dir}. "
+        f"bin dir holds: {_top(bin_dir)}. extracted archive at {extracted} holds: {_top(extracted)}. "
+        f"detection looks for one of [{wanted}] in the bin dir — if the archive's executable has a "
+        f"different name, update the registry entry's binary_name/cli_aliases to match."
+    )
+
+
 def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
+    from droidreaver.assessment.gateway import _default_prereq_check
     from droidreaver.config import default_config_path, load_config
-    from droidreaver.installer import InstallError, install_tool, installation_satisfied
+    from droidreaver.installer import InstallError, get_tool_version, install_tool
     from droidreaver.registry import get_tool
 
     name = str(params["tool"])
@@ -112,23 +151,26 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
         raise ToolFailure(f"install of {name} failed: {str(e).splitlines()[0]}",
                           ErrorCategory.UNAVAILABLE) from e
 
-    satisfied, version = installation_satisfied(tool, cfg, None)
+    # Success means the tool is actually runnable through the arsenal, verified with the *same*
+    # check arsenal.list and the gateway use (``_default_prereq_check``). An install that downloads
+    # and extracts but links no runnable wrapper must report a precise error, never a silent success
+    # that later shows up as "not installed" in arsenal.list.
+    if not _default_prereq_check(name):
+        raise ToolFailure(f"install of {name} ran but the tool is not runnable: "
+                          + _runnable_diagnostic(tool, cfg), ErrorCategory.UNAVAILABLE)
+
+    version = get_tool_version(tool, cfg)
     source = _source(tool)
     data = {
         "tool": name,
         "install_method": tool.install_method,
         "source": source,
         "version": version or "",
-        "satisfied": bool(satisfied),
+        "satisfied": True,
     }
     meta = json.dumps(data, indent=2).encode("utf-8")
     ver = f" (version {version})" if version else ""
-    summary = (
-        f"Installed {name}{ver} via {source}. "
-        + ("It is now runnable through the arsenal."
-           if satisfied else
-           "The install ran but the tool does not verify as runnable yet; check with `droidreaver status`.")
-    )
+    summary = f"Installed {name}{ver} via {source}. It is now runnable through the arsenal."
     from droidreaver.assessment.gateway import OutputFile
 
     return ToolOutcome(

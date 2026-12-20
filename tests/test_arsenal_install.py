@@ -240,11 +240,13 @@ def test_handler_installs_and_reports(monkeypatch, _state_factory) -> None:
     calls = []
     monkeypatch.setattr(AI, "installable_problem", lambda name, scope: None)
 
+    import droidreaver.assessment.gateway as gateway
     import droidreaver.installer as installer
     monkeypatch.setattr(installer, "install_tool",
                         lambda name, cfg, **kw: calls.append(name))
-    monkeypatch.setattr(installer, "installation_satisfied",
-                        lambda tool, cfg, version: (True, "6.2.4"))
+    # Success is defined by the tool being runnable, verified with the same check arsenal.list uses.
+    monkeypatch.setattr(gateway, "_default_prereq_check", lambda n: True)
+    monkeypatch.setattr(installer, "get_tool_version", lambda tool, cfg: "6.2.4")
 
     st = _state_factory(allow=True)
     session = st.session()
@@ -255,8 +257,30 @@ def test_handler_installs_and_reports(monkeypatch, _state_factory) -> None:
     out = AI._handler(_Ctx(session), {"tool": "radare2"})
     assert calls == ["radare2"]
     assert out.data["tool"] == "radare2" and out.data["version"] == "6.2.4"
-    assert "Installed radare2" in out.summary
+    assert out.data["satisfied"] is True
+    assert "Installed radare2" in out.summary and "runnable through the arsenal" in out.summary
     assert any(f.kind == "install-record" for f in out.files)
+
+
+def test_handler_reports_not_runnable_when_no_wrapper(monkeypatch, _state_factory) -> None:
+    # The install runs without error but links no runnable wrapper: must be a precise error, never a
+    # silent success that arsenal.list later contradicts.
+    monkeypatch.setattr(AI, "installable_problem", lambda name, scope: None)
+    import droidreaver.assessment.gateway as gateway
+    import droidreaver.installer as installer
+    monkeypatch.setattr(installer, "install_tool", lambda name, cfg, **kw: None)
+    monkeypatch.setattr(gateway, "_default_prereq_check", lambda n: False)
+
+    st = _state_factory(allow=True)
+
+    class _Ctx:
+        def __init__(self, s):
+            self.session = s
+    with pytest.raises(ToolFailure) as ei:
+        AI._handler(_Ctx(st.session()), {"tool": "il2cppdumper"})
+    assert ei.value.category is ErrorCategory.UNAVAILABLE
+    msg = str(ei.value)
+    assert "not runnable" in msg and "Il2CppDumper" in msg and "detection looks for" in msg
 
 
 def test_handler_surfaces_install_failure(monkeypatch, _state_factory) -> None:
