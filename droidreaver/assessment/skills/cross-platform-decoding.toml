@@ -1,10 +1,10 @@
 id = "cross-platform-decoding"
-version = "1.0.0"
+version = "1.1.0"
 title = "Decoding non-DEX runtimes (React Native, Flutter, .NET, Unity, native)"
 summary = "When apk.runtime reports a non-Java/Kotlin runtime, how to recover the app's real code with the right arsenal decoder (hermes-dec, reFlutter, ILSpy, Il2CppDumper, Ghidra/radare2) before looking for bugs."
 when = "After apk.runtime reports a React Native (Hermes), Flutter, .NET (Xamarin/MAUI), Unity (IL2CPP) or native target, when you need to read that app's code to find a bug."
 areas = ["package-structure", "native-code", "component-code"]
-tools = ["apk.runtime", "apk.inventory", "arsenal.list", "arsenal.run", "artifact.read", "code.search", "code.read"]
+tools = ["apk.runtime", "apk.inventory", "arsenal.list", "arsenal.run", "artifact.read", "code.search", "code.read", "code.native"]
 references = [
   "apk.runtime names the detected runtime and the decoder each needs; that name is the arsenal tool to run.",
   "OWASP MASTG (reverse engineering of cross-platform apps).",
@@ -36,7 +36,8 @@ guidance = """
      they are in an assembly blob).
    - Unity (IL2CPP) -> `il2cppdumper` on libil2cpp.so + global-metadata.dat to recover types/methods, then
      read the native code in Ghidra/radare2.
-   - Native NDK (.so) -> Ghidra or radare2 for disassembly; inspect JNI exports and strings.
+   - Native NDK (.so) -> code.native runs read-only radare2 over one lib (info, imports, JNI exported
+     symbols, strings); use arsenal.run with Ghidra/radare2 for deeper disassembly.
 3. Run the decoder through arsenal.run and keep its output as an artifact. Where the output is readable
    source (ILSpy C#, hermes-dec listing, Dart), read it with code.search / code.read or artifact.read.
 4. Decompiled code is a map, not a verdict. Use it to find the one exploitable lead, then prove it at

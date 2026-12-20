@@ -105,6 +105,7 @@ DEFAULT_TOOLS = (
     "code.list",
     "code.search",
     "code.read",
+    "code.native",
     # The arsenal execution plane (M9.1/M9.2/M9.3): reach DroidReaver's own tools and the
     # console, and author scripts. arsenal.run is read-only static; dynamic execution is a
     # separate, device-gated, consequential tool (DYNAMIC_TOOLS).

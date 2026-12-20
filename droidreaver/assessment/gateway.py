@@ -214,6 +214,7 @@ def _load_builtin_adapters() -> None:
         apk_runtime,
         arsenal,
         artifact_read,
+        code_native,
         code_tools,
         console_bridge,
         device_actions,

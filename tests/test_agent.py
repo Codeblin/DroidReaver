@@ -132,7 +132,8 @@ def test_full_run_records_evidence_backed_observations(state) -> None:
         "arsenal_list", "arsenal_run", "console_exec", "script_write",
     }
     # Code tools appear only where JADX is installed.
-    assert base <= names and names - base <= {"code_decompile", "code_list", "code_search", "code_read"}
+    assert base <= names and names - base <= {"code_decompile", "code_list", "code_search", "code_read",
+                                              "code_native"}
 
     actions = [e.action for e in state.events()]
     assert actions.count("model.call") == 4 and "agent.started" in actions and "agent.stopped" in actions
