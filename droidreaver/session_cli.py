@@ -856,6 +856,11 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                 max_finish_nudges=3, max_gather_streak=12))
             from droidreaver.assessment import tui
 
+            # In a live view the operator can approve in place: let the agent wait for a decision and
+            # carry through (install + continue) instead of pausing for a separate `session run`.
+            interactive = not plain and console.is_terminal
+            agent.wait_for_approvals = interactive
+
             if plain or not console.is_terminal:
                 with console.status("[cyan]Agent working…[/]"):
                     result = agent.run()

@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -173,6 +174,9 @@ EMPTY_HANDED_MIN_EVIDENCE = 3
 WORKER_BRIEFING_CHARS = 4000
 # How often the root checks the session status while it waits for parallel workers.
 WORKER_POLL_S = 0.5
+# Interactive runs only: how often the root checks for an operator approval decision before it would
+# otherwise pause the run awaiting approval (engage, where the operator approves in the dashboard).
+APPROVAL_POLL_S = 1.0
 
 
 def default_tools(scope: Any) -> tuple[str, ...]:
@@ -838,8 +842,14 @@ class SupervisedAgent:
         skills: SkillLibrary | None = None,
         actor: str = ACTOR,
         calls: CallLog | None = None,
+        wait_for_approvals: bool = False,
     ) -> None:
         self.actor = actor
+        # Interactive runs (engage): instead of pausing the moment the agent finishes with actions
+        # still awaiting approval, wait for the operator to decide them in the live view, run the
+        # approved ones, and continue. Non-interactive runs (assess, plain) keep the pause-and-resume
+        # model. Workers never wait (they default False).
+        self.wait_for_approvals = wait_for_approvals
         self.state = state
         self.model = model
         self.gateway = gateway or ToolGateway(state)
@@ -1508,6 +1518,12 @@ class SupervisedAgent:
                 progress = progress or made
                 messages.append(self._tool_message(call, payload))
             if finished:
+                keep_going, stop = self._await_approvals(messages)
+                if keep_going:
+                    idle = 0
+                    continue
+                if stop is not None:
+                    return stop
                 return StopReason.FINISHED, ""
             # D-synthesis: steer a model that keeps gathering without consolidating. The nudge is a
             # reminder, not a block; reset the streak so it fires again only after another full run of
@@ -1519,6 +1535,47 @@ class SupervisedAgent:
             idle = 0 if progress else idle + 1
             if idle >= self.limits.max_idle_turns:
                 return StopReason.NO_PROGRESS, ""
+
+    def _await_approvals(self, messages: list[Message]) -> tuple[bool, StopReason | None]:
+        """Interactive runs (engage): when the agent finishes but actions still await the operator,
+        wait for them to be decided in the live view instead of pausing. Run the approved ones, feed
+        their results back, and let the agent continue. Returns (continue_loop, stop_reason):
+        - (True, None): an approved action ran; continue so the agent can use it.
+        - (False, None): nothing is waiting (truly finished) — or the operator paused/stopped.
+        - (False, StopReason): the run was cancelled while waiting.
+        Non-interactive runs return (False, None) immediately, keeping the pause-and-resume model.
+        """
+        if not self.wait_for_approvals:
+            return False, None
+        while True:
+            waiting = [a for a in self.state.approvals()
+                       if a["status"] in (ApprovalStatus.PENDING.value, ApprovalStatus.APPROVED.value)]
+            if not waiting:
+                return False, None  # nothing left to approve: the agent is genuinely done
+            if self.cancel.cancelled:
+                return False, (StopReason.SESSION_INACTIVE if self._inactive
+                               else StopReason.CANCELLED)
+            if self._result.steps >= self.limits.max_steps:
+                return False, None  # out of steps; _close pauses awaiting approval as before
+            if self.state.session().status is not SessionStatus.RUNNING:
+                return False, None  # operator paused/stopped from the live view: let _close pause
+            executed = self.gateway.run_approved(actor="system")
+            if executed:
+                for a, r in executed:
+                    messages.append(Message(
+                        Role.USER,
+                        f"The operator approved '{a['tool']}' ({a['id']}) and it has now run: "
+                        f"{_clip(r.summary, 300)}. Use the result and continue; call finish when done.",
+                    ))
+                self._event(
+                    "approvals.resumed", "ok",
+                    executed=[{"approval": a["id"], "invocation": r.invocation_id, "status": r.status.value}
+                              for a, r in executed],
+                    pending=[a["id"] for a in self.state.approvals(status=ApprovalStatus.PENDING.value)],
+                )
+                return True, None  # continue the loop so the agent acts on the newly-installed tool
+            # Still pending, nothing approved yet: wait for the operator's decision in the live view.
+            time.sleep(APPROVAL_POLL_S)
 
     # -- delegation (root only) --------------------------------------------------
 
