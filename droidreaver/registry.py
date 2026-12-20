@@ -313,10 +313,18 @@ _register(
         install_method="apt",
         apt_package="radare2",
         brew_package="radare2",
-        binary_name="r2",
-        version_cmd="r2 -v",
+        binary_name="radare2",
+        cli_aliases=("r2",),
+        version_cmd="radare2 -v",
+        github_repo="radareorg/radare2",
+        github_asset_pattern="radare2-{version}-w64.zip",
         description="Reverse engineering framework",
-        notes="Install via apt/brew or build from source on unsupported platforms.",
+        notes=(
+            "apt on Linux, brew on macOS. On Windows (no apt/brew) DroidReaver "
+            "falls back to the official GitHub release and installs the w64 build "
+            "(x64; runs under emulation on Windows ARM64). Both `radare2` and `r2` "
+            "are wrapped. `code.native` uses this through the arsenal."
+        ),
     )
 )
 

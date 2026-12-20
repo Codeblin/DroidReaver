@@ -408,6 +408,55 @@ def test_find_asset_linux_x64(monkeypatch):
     assert asset["name"] == "gitleaks_8.30.1_linux_x64.tar.gz"
 
 
+def _radare2_release() -> dict:
+    # Mirrors radareorg/radare2's real asset list, including the look-alikes the
+    # pattern must NOT pick (w32, the Windows-ARM64 w64-arm64 build, r2blob).
+    names = [
+        "checksums.txt",
+        "r2blob-6.2.4-w64.zip",
+        "radare2-6.2.4-w32.zip",
+        "radare2-6.2.4-w64-arm64.zip",
+        "radare2-6.2.4-w64.zip",
+        "radare2-6.2.4.tar.xz",
+        "radare2_6.2.4_amd64.deb",
+    ]
+    return {"assets": [{"name": n} for n in names]}
+
+
+def test_radare2_windows_asset_pattern_picks_w64():
+    radare2 = get_tool("radare2")
+    asset = installer._find_asset(_radare2_release(), radare2.github_asset_pattern, "6.2.4")
+    assert asset is not None
+    # Exactly the x64 Windows build — not w32, the w64-arm64 build, or r2blob.
+    assert asset["name"] == "radare2-6.2.4-w64.zip"
+
+
+def test_radare2_has_github_fallback_for_windows():
+    radare2 = get_tool("radare2")
+    # apt/brew stay the path on Linux/macOS; a GitHub release makes Windows installable.
+    assert radare2.install_method == "apt"
+    assert radare2.apt_package == "radare2" and radare2.brew_package == "radare2"
+    assert radare2.github_repo == "radareorg/radare2"
+    assert radare2.github_asset_pattern == "radare2-{version}-w64.zip"
+    # Canonical name present on every platform's build; r2 kept as an alias.
+    assert radare2.binary_name == "radare2"
+    assert "r2" in radare2.cli_aliases
+
+
+def test_install_system_falls_back_to_github_without_package_manager(tmp_path, monkeypatch):
+    # On Windows there is no apt/brew, so an apt-method tool with a github_repo
+    # must route to the GitHub release instead of failing.
+    calls = []
+    monkeypatch.setattr(installer, "detect_system_package_manager", lambda: None)
+    monkeypatch.setattr(
+        installer,
+        "_install_github_release",
+        lambda tool, version, cfg, progress=None, **kw: calls.append(tool.name),
+    )
+    installer._install_system(get_tool("radare2"), _cfg(tmp_path))
+    assert calls == ["radare2"]
+
+
 def test_medusa_version_from_git_describe(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
     medusa = tmp_path / ".droidreaver" / "tools" / "medusa"
