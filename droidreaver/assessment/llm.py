@@ -5,11 +5,14 @@ the call is not cancelled, the provider supports the request, the budget can
 cover the worst case. Then it calls the provider, settles actual usage and
 records an event. Retries are finite and each attempt is accounted separately.
 
-Every outgoing message is redacted (secrets, credentials, e-mail addresses)
-before it reaches the provider. Prompt and response text are not written to the
-event log; each call's redacted request and response are stored as a
-``transcript`` artifact instead, so the operator can see exactly what was sent
-to the third party. A transcript holds only the messages that are new since
+Provider-egress masking (secrets, credentials, e-mail addresses removed from
+every outgoing message before it reaches the provider) is opt-in via
+``mask_provider`` and off by default: the agent reasons over the raw tool output.
+Turn it on to keep secrets off the third-party provider, at the cost of some of
+that context. Prompt and response text are not written to the event log; each
+call's request and response are stored as a ``transcript`` artifact instead, so
+the operator can see exactly what was sent to the third party (masked only when
+``mask_provider`` is on). A transcript holds only the messages that are new since
 the previous call and points to that call's transcript; ``load_request_messages``
 rebuilds the full request.
 """
@@ -60,6 +63,7 @@ class AccountedModel:
         backoff_s: float = 2.0,
         sleep: Callable[[float], None] = time.sleep,
         record_transcripts: bool = True,
+        mask_provider: bool = False,
     ) -> None:
         if max_retries < 0:
             raise ValueError("max_retries must be >= 0")
@@ -71,6 +75,11 @@ class AccountedModel:
         self.backoff_s = backoff_s
         self._sleep = sleep
         self.record_transcripts = record_transcripts
+        # When True, secrets and personal data are masked out of every message before it
+        # leaves for the provider (and in the stored transcript). Off by default: the agent
+        # reasons over the raw tool output, which is what finds many issues. Turning it on
+        # trades some of that signal for keeping secrets off the third-party provider.
+        self.mask_provider = mask_provider
         self._last_sent: list[dict[str, Any]] = []
         self._last_transcript: str | None = None
         self.ledger = Ledger(state)
@@ -85,6 +94,7 @@ class AccountedModel:
         return AccountedModel(
             state or self.state, self.provider, pricing=self.pricing, actor=actor, max_retries=self.max_retries,
             backoff_s=self.backoff_s, sleep=self._sleep, record_transcripts=self.record_transcripts,
+            mask_provider=self.mask_provider,
         )
 
     def _event(self, action: str, result: str, correlation: str, **data: object) -> None:
@@ -118,7 +128,12 @@ class AccountedModel:
         if request.tools and not caps.tool_calls:
             raise ProviderError(ErrorKind.UNSUPPORTED, f"{self.provider.model} does not support tool calls", sent=False)
 
-        request, redactions = _redact_request(request)
+        # Provider-egress masking is opt-in (see ``mask_provider``). Off by default, the
+        # request goes to the provider as-is and nothing is counted as redacted.
+        if self.mask_provider:
+            request, redactions = _redact_request(request)
+        else:
+            redactions = {}
 
         attempt = 0
         while True:

@@ -1,6 +1,6 @@
 # M0 — Repository audit and gap analysis
 
-Status: living document. Last updated 2026-12-21 against `master` `c39ecc4` (M0–M9 built and merged through #61; the plan is reprioritised to drive findings to live-proven exploits — see §38 and doc 12). Earlier snapshot below (`ffc32bb`, 2026-12-15) retained for the M1–M8 record.
+Status: living document. Last updated 2026-12-21 against `master` `63eb27d` (M0–M9 built and merged through #63; the plan is reprioritised to drive findings to live-proven exploits — see §39 and doc 12). Earlier snapshot below (`ffc32bb`, 2026-12-15) retained for the M1–M8 record.
 
 This is the M0 deliverable from `12-IMPLEMENTATION-ROADMAP.md`: what exists, what can be reused, what is missing, migration hazards, the proposed first change and the decisions needed from the maintainer. Update it as milestones land.
 
@@ -961,9 +961,25 @@ Across three Unity runs the chain was hardened end to end: first the installs di
 
 On a run that recovered a flag's key/IV/ciphertext, the agent wrote its own PoC (`extract_flag.py`) and a Frida hook (`hook_flagcontrol.js`) but could not execute them, so it stopped at the recipe instead of the result. The agent can read, disassemble and reason, but it cannot run the proof it just wrote.
 
-**Correction (sst 2026-12-21):** an earlier version of this note proposed an *offline* self-PoC runner and called it "a proving mechanism." That is **wrong and withdrawn.** An offline run against session artifacts can *support* a finding's evidence, but **proof is a live demonstration against a real in-scope target only** (blueprint 07, hypothesis → finding → exploit). So this gap is not closed by an offline sandbox; it is closed by letting the agent run the *required live method* — Frida/dynamic tooling in any form, a PoC against the running target, or an in-scope HTTP probe — and recording the result as an **exploit**. The reprioritised plan and slicing are in §38.
+**Correction (sst 2026-12-21):** an earlier version of this note proposed an *offline* self-PoC runner and called it "a proving mechanism." That is **wrong and withdrawn.** An offline run against session artifacts can *support* a finding's evidence, but **proof is a live demonstration against a real in-scope target only** (blueprint 07, hypothesis → finding → exploit). So this gap is not closed by an offline sandbox; it is closed by letting the agent run the *required live method* — Frida/dynamic tooling in any form, a PoC against the running target, or an in-scope HTTP probe — and recording the result as an **exploit**. The reprioritised plan and slicing are in §39.
 
-## 38. Reprioritised plan: drive findings to live-proven exploits (sst 2026-12-21)
+## 38. Redaction/masking reworked to privacy-by-consent (on `feat/redaction-opt-in`)
+
+At the operator's request, the redaction model was split into three independent decisions, so secrecy is something the operator opts into for the final report and for provider egress, never something imposed on the operator's own view of the run.
+
+| Decision: provider-egress masking is **off by default**; the agent reasons over the raw tool output, and `--mask-provider` (on `session run` and `engage`) turns the old masking back on for both the outgoing request and the stored transcript | `llm.py` (`AccountedModel.mask_provider`), `session_cli.py`, `assess_cli.py` |
+| Decision: the live conversation is **never** redacted during the engagement — the agent's reasoning, narration and operator replies are stored raw, so the dashboard shows exactly what is happening (previously they were redacted before storage, which hid the run from the operator) | `agent.py` (`_record_reasoning`, `_record_reply`) |
+| Decision: the report is **unredacted by default**; `engage` asks at window close ("Redact secrets and personal data from the report?", default no, and no when non-interactive), and `for_audience(..., redact_secrets=True)` masks secrets in an internal report while keeping everything else it shows. The client audience still always redacts and additionally gates/restricts | `client_report.py` (`for_audience`), `assess_cli.py` (`_engage_locked_report`, `_ask_redact_report`) |
+
+Rationale: the operator's words were "let agent sees raw but make it an option", "the reducted should be something for the final report and only if i say so", and "never redact on the conversation text during the engagement". The earlier design masked the provider unconditionally and redacted the live/stored conversation, which both cost analysis signal and hid the run from the operator. `THREAT_MODEL.md` updated: provider egress is raw unless `--mask-provider`, so by default assume everything the tools return reaches the provider; the live view and transcripts are unmasked by default; the report is unredacted unless asked for at close.
+
+### Known limitations
+
+- With masking off (the default), transcripts contain raw target data, including any secrets the tools surfaced. The session folder must be handled as engagement evidence. This is the documented trade-off for giving the model full signal.
+- Report redaction is pattern-based (the same `redact.py` patterns), so it shares redaction's recall limits; it is not a substitute for a human review before sharing a report widely.
+- The close-of-run prompt is skipped when stdin is not a TTY (e.g. `--plain` in a pipe); the non-interactive answer is "no" (unredacted), matching "show exactly what is found".
+
+## 39. Reprioritised plan: drive findings to live-proven exploits (sst 2026-12-21)
 
 The direction after the dynamic-arsenal work, set by sst and superseding the old M10/M11 sequence in doc 12.
 
