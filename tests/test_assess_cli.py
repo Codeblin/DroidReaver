@@ -375,8 +375,20 @@ def test_engage_writes_a_password_locked_pdf_when_a_browser_is_present(env, tmp_
     assert out.is_file() and "Password" in r.output
     from pypdf import PdfReader
     assert PdfReader(str(out)).is_encrypted
+    # The key is persisted so a frozen/closed window can never trap it: a sidecar key file
+    # next to the PDF, and the session store itself.
+    key_file = tmp_path / f"{PKG}-{sid}-report.pdf.key.txt"
+    assert key_file.is_file()
     with store.open(sid) as st:
-        assert [e for e in st.events(action="report.locked")]
+        [ev] = [e for e in st.events(action="report.locked")]
+    password = ev.data["password"]
+    assert password and password in key_file.read_text()
+    assert len(PdfReader(str(out), password=password).pages) == 1  # the stored password opens it
+
+    # `session report-key` recovers the password from the store (no window needed).
+    rk = _cli("session", "report-key", sid)
+    assert rk.exit_code == 0, rk.output
+    assert password in rk.output
 
 
 def test_engage_stores_an_operator_instruction_for_the_root(env, tmp_path: Path, monkeypatch) -> None:

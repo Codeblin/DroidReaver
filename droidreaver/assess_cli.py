@@ -436,12 +436,31 @@ def _engage_locked_report(ctx: click.Context, sid: str, package_name: str, outpu
             ctx.invoke(session_report, session_id=sid, fmt="md", output=md_out)
             return
         pdf_out.write_bytes(locked)
+        # Persist the key so a frozen or closed window can never trap it: a sidecar file
+        # next to the PDF, and the session store itself (retrievable with
+        # `droidreaver session report-key <sid>`). This trades some of the locked PDF's
+        # secrecy for never locking the operator out of their own report; the same report
+        # also regenerates unlocked from the store via `droidreaver session report`.
+        key_out = pdf_out.with_suffix(pdf_out.suffix + ".key.txt")
+        try:
+            key_out.write_text(
+                f"Password for {pdf_out.name}:\n{password}\n\n"
+                "This PDF is AES-256 encrypted; this file holds its password so you are not\n"
+                "locked out. Delete this file if you want the PDF to stay secret. The same\n"
+                f"report also regenerates unlocked with: droidreaver session report {sid}\n",
+                encoding="utf-8")
+            key_note = f"\n[bold]Key file[/]  {key_out}"
+        except OSError as e:
+            key_out = None
+            key_note = f"\n[yellow]Could not write the key file ({escape(str(e))}).[/]"
         state.add_event(Event(session_id=sid, actor="operator", action="report.locked", result="ok",
-                              data={"path": str(pdf_out), "encrypted": True}))
+                              data={"path": str(pdf_out), "encrypted": True, "password": password,
+                                    "key_file": str(key_out) if key_out else None}))
     console.print(Panel(
-        f"[bold]Report[/]    {pdf_out}\n[bold]Password[/]  [bold cyan]{password}[/]\n"
-        "[dim]The PDF is encrypted; this password is shown once and is not stored. "
-        "Keep it safe to open the report.[/]",
+        f"[bold]Report[/]    {pdf_out}\n[bold]Password[/]  [bold cyan]{password}[/]{key_note}\n"
+        "[dim]The PDF is encrypted. The password is saved in the key file above and in the\n"
+        "session, so you can recover it with 'droidreaver session report-key " + sid + "'. "
+        "The report\nalso regenerates unlocked with 'droidreaver session report " + sid + "'.[/]",
         title="Password-locked report", border_style="green"))
 
 

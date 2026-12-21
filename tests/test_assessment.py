@@ -240,6 +240,38 @@ def test_events_limit_returns_most_recent_in_order(state) -> None:
     assert [e.seq for e in last_two] == [e.seq for e in all_events[-2:]]
 
 
+def test_events_bounded_read_since_seq_and_excluding_actions(state) -> None:
+    from droidreaver.assessment.models import Event
+
+    sess = state.session().id
+    for action in ("agent.started", "model.call", "tool.invoked", "model.call", "tool.invoked"):
+        state.add_event(Event(session_id=sess, actor="root", action=action, result="ok", data={}))
+
+    started = state.last_event("agent.started")
+    assert started is not None
+    # Only events at/after the run start, with the noisy model.call rows dropped.
+    scoped = state.events(since_seq=started.seq, exclude_actions=("model.call",))
+    assert [e.action for e in scoped] == ["agent.started", "tool.invoked", "tool.invoked"]
+    # A bounded tail still comes back in ascending seq order.
+    tail = state.events(since_seq=started.seq, exclude_actions=("model.call",), limit=1)
+    assert [e.action for e in tail] == ["tool.invoked"]
+
+
+def test_count_events_and_last_event(state) -> None:
+    from droidreaver.assessment.models import Event
+
+    sess = state.session().id
+    state.add_event(Event(session_id=sess, actor="root", action="agent.started", result="ok", data={}))
+    start = state.last_event("agent.started").seq
+    for actor in ("root", "root", "w1"):
+        state.add_event(Event(session_id=sess, actor=actor, action="model.call", result="ok", data={}))
+
+    assert state.count_events("model.call", since_seq=start) == 3
+    assert state.count_events("model.call", since_seq=start, actor="root") == 2
+    assert state.count_events("model.call", since_seq=start + 10_000) == 0
+    assert state.last_event("nope") is None
+
+
 def test_sessions_root_project_vs_home(tmp_path: Path) -> None:
     project = {"_meta": {"root": str(tmp_path)}}
     assert sessions_root(project) == tmp_path / ".droidreaver" / "sessions"

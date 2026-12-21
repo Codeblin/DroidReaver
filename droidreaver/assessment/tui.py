@@ -123,6 +123,12 @@ class RealSource:
 # Agent statuses after which an agent takes no more steps (it will not read a new message).
 _ENDED_STATUSES = frozenset({"completed", "done", "failed", "cancelled", "budget-exhausted", "incomplete"})
 
+# The conversation pane keeps at most this many mounted line widgets. Textual lays out and
+# redraws every mounted widget, so an unbounded pane makes each refresh slower until input
+# handling starves on a long run. Older lines are dropped (scrolled off); the full history
+# stays in the session store and in the saved report.
+CONV_MAX_LINES = 200
+
 
 # -- palette ---------------------------------------------------------------------------
 # These hex values mirror engage.tcss. The .tcss styles the widgets; these are only for
@@ -744,7 +750,7 @@ if HAVE_TEXTUAL:
             self._agents: list[dict[str, Any]] = []
             self._worker_running = False
             self._thread: Optional[threading.Thread] = None
-            self._seen_msgs: set[str] = set()
+            self._conv_seen_seq: int = -1  # highest timeline seq mounted for the shown agent
             self._conv_agent: Any = None  # whose stream the conversation currently shows
             self._last_snap: dict[str, Any] = {}
             self._worker_done = False
@@ -951,7 +957,7 @@ if HAVE_TEXTUAL:
             # Showing a different agent: wipe the pane and start its stream fresh.
             if aid != self._conv_agent:
                 self._conv_agent = aid
-                self._seen_msgs.clear()
+                self._conv_seen_seq = -1
                 conv.remove_children()
 
             # Conversation header: which agent's stream this is.
@@ -972,7 +978,10 @@ if HAVE_TEXTUAL:
                 if not conv.query("#conv-empty"):
                     conv.mount(Static("No activity from this agent yet.", id="conv-empty"))
                 return
-            new = [e for e in entries if f"{e['actor']}-{e['seq']}" not in self._seen_msgs]
+            # Dedup by a monotonic high-water sequence, not a growing set of seen keys:
+            # the snapshot keeps re-presenting an agent's recent window every tick, so an
+            # already-mounted (or already-pruned) older entry must never count as new again.
+            new = [e for e in entries if e.get("seq", 0) > self._conv_seen_seq]
             if not new:
                 return
             empty = conv.query("#conv-empty")
@@ -980,7 +989,7 @@ if HAVE_TEXTUAL:
                 empty.remove()
             for e in new:
                 key = f"{e['actor']}-{e['seq']}"
-                self._seen_msgs.add(key)
+                self._conv_seen_seq = max(self._conv_seen_seq, e.get("seq", 0))
                 css_kind, source, body = _classify(e)
                 if css_kind in _SUBSTEP_KINDS:
                     # A nested icon line (tool run, observation, finding, ...) under the
@@ -988,8 +997,24 @@ if HAVE_TEXTUAL:
                     conv.mount(StepLine(key, css_kind, body, e.get("detail") or ""))
                 else:
                     conv.mount(ChatMessage(key, css_kind, source, body))
+            self._prune_conversation(conv)
             self._last_activity_mono = time.monotonic()
             conv.scroll_end(animate=False)
+
+        def _prune_conversation(self, conv: VerticalScroll) -> None:
+            """Keep the conversation pane bounded: drop the oldest line widgets beyond
+            CONV_MAX_LINES so a long run can't grow the mounted widget count without end
+            (which would slow every Textual layout/redraw and starve input). The dropped
+            lines remain in the session store and the saved report."""
+            lines = [w for w in conv.children if isinstance(w, (StepLine, ChatMessage))]
+            overflow = len(lines) - CONV_MAX_LINES
+            if overflow <= 0:
+                return
+            for w in lines[:overflow]:
+                try:
+                    w.remove()
+                except Exception:  # noqa: BLE001 - already detaching; next tick settles it
+                    pass
 
         def _render_findings(self, snap: dict[str, Any]) -> None:
             """Fill the findings panel with every finding recorded so far. Rebuilt each

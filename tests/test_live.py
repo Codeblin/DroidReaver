@@ -460,3 +460,65 @@ def test_short_agent_names_are_role_based_and_unique() -> None:
     assert labels[1] == "Storage"                 # from the primary area
     assert labels[2] == "Storage-2"               # deduplicated
     assert labels[3] == "Network"                 # derived from the objective (skips the verb/article)
+
+
+def test_snapshot_counts_model_calls_since_the_current_run_start(state) -> None:
+    """The step/model-call counters come from the current run only, via COUNT queries -
+    not from the whole (pre-run) event history."""
+    from droidreaver.assessment.models import Event, SessionStatus
+
+    sess = state.session().id
+    # A previous, finished run leaves events behind. They must not count toward this run.
+    state.add_event(Event(session_id=sess, actor="root", action="agent.started", result="ok",
+                          data={"provider": "zai", "model": "old", "limits": {"max_steps": 9}}))
+    state.add_event(Event(session_id=sess, actor="root", action="model.call", result="ok", data={}))
+    state.add_event(Event(session_id=sess, actor="root", action="agent.stopped", result="completed", data={}))
+
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    state.add_event(Event(session_id=sess, actor="root", action="agent.started", result="ok",
+                          data={"provider": "zai", "model": "glm-4.6", "limits": {"max_steps": 40}}))
+    for _ in range(3):
+        state.add_event(Event(session_id=sess, actor="root", action="model.call", result="ok", data={}))
+    state.add_event(Event(session_id=sess, actor="w1", action="model.call", result="ok", data={}))
+
+    snap = snapshot(state)
+    assert snap["run"]["model"] == "glm-4.6"           # the latest run, not the old one
+    assert snap["run"]["model_calls"] == 4             # 3 root + 1 worker, only this run
+    assert snap["run"]["root_calls"] == 3              # worker call excluded from root count
+    assert snap["run"]["reason"] is None and snap["active"] is True
+
+
+def test_snapshot_read_is_bounded_to_a_recent_tail(state, monkeypatch) -> None:
+    """A long run must not re-read the whole event table each tick: snapshot asks the
+    store for only the recent tail (plus COUNTs), never an unbounded load."""
+    from droidreaver.assessment import live
+    from droidreaver.assessment.models import Event, SessionStatus
+
+    sess = state.session().id
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    state.add_event(Event(session_id=sess, actor="root", action="agent.started", result="ok",
+                          data={"limits": {"max_steps": 400}}))
+    for i in range(50):
+        state.add_event(Event(session_id=sess, actor="root", action="tool.invoked", result="ok",
+                              data={"tool": f"t{i}"}))
+
+    calls: list[dict] = []
+    real_events = state.events
+
+    def spy(**kwargs):
+        calls.append(kwargs)
+        return real_events(**kwargs)
+
+    monkeypatch.setattr(state, "events", spy)
+    monkeypatch.setattr(live, "SNAPSHOT_TAIL", 10)
+    snap = snapshot(state, tail=10)
+
+    # The one events() read was bounded (a limited tail, scoped to the current run) and
+    # dropped the high-volume model.call rows.
+    assert len(calls) == 1
+    assert calls[0]["limit"] == 10
+    assert calls[0]["since_seq"] is not None
+    assert "model.call" in tuple(calls[0]["exclude_actions"])
+    # Only the tail is kept, newest last.
+    tools = [t["text"] for t in snap["agents"][0]["timeline"]]
+    assert tools[-1] == "t49 -> ok" and len(tools) <= 10

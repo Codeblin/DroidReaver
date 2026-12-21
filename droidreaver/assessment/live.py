@@ -31,6 +31,14 @@ from droidreaver.assessment.store import SessionState
 RECENT_EVENTS = 12
 TEXT_CAP = 90
 
+# The live view refreshes several times a second. It must never re-read the whole
+# (growing) event table each tick, so snapshot reads only the current run's events,
+# keeps just this bounded tail of the most recent ones (enough to cover the activity
+# feed and every agent's recent timeline), and counts the high-volume model.call rows
+# with a COUNT instead of loading them. On a long run this keeps each refresh cheap, so
+# the UI thread stays responsive instead of starving on an ever-larger read.
+SNAPSHOT_TAIL = 600
+
 # Events worth a line in the activity feed. Model calls, artifact bookkeeping and
 # budget reservations are counted or summarized elsewhere, not listed.
 _FEED_ACTIONS = frozenset({
@@ -273,12 +281,32 @@ def _short_agent_name(objective: Any, areas: Any, index: int, used: set[str]) ->
     return name
 
 
-def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = RECENT_EVENTS) -> dict[str, Any]:
-    """Everything the live view shows, read from the session's records."""
+def snapshot(
+    state: SessionState, *, now: datetime | None = None, recent: int = RECENT_EVENTS,
+    tail: int = SNAPSHOT_TAIL,
+) -> dict[str, Any]:
+    """Everything the live view shows, read from the session's records.
+
+    The read is bounded: it finds the current run by its start event, reads only that
+    run's events up to the most recent ``tail`` (dropping the bulky ``model.call`` rows,
+    which are counted instead), so a refresh costs the same on a long run as on a short
+    one and never starves the UI thread.
+    """
     now = now or datetime.now(timezone.utc)
     with state.snapshot():
         s = state.session()
-        events = state.events()
+        started = state.last_event("agent.started")
+        start_seq = started.seq if started is not None else None
+        # Only the current run's events, only the recent tail, and never the high-volume
+        # model.call rows (they are counted below, not rendered).
+        events = state.events(since_seq=start_seq, limit=tail, exclude_actions=("model.call",))
+        if started is not None:
+            model_calls = state.count_events("model.call", since_seq=start_seq)
+            root_calls = state.count_events("model.call", since_seq=start_seq, actor="root")
+            stopped = state.last_event("agent.stopped", since_seq=start_seq)
+        else:
+            model_calls = root_calls = 0
+            stopped = None
         usage = Ledger(state).summary()
         workers = state.workers()
         findings = state.findings()
@@ -288,17 +316,12 @@ def snapshot(state: SessionState, *, now: datetime | None = None, recent: int = 
         invocations = state.invocations() if workers else []
 
     run: dict[str, Any] | None = None
-    for e in events:
-        if e.action == "agent.started":
-            run = {"started_at": e.ts, "stopped_at": None, "reason": None, "provider": e.data.get("provider"),
-                   "model": e.data.get("model"), "max_steps": (e.data.get("limits") or {}).get("max_steps"),
-                   "root_calls": 0, "model_calls": 0, "start_seq": e.seq}
-        elif run is not None and e.action == "model.call":
-            run["model_calls"] += 1
-            if e.actor == "root":
-                run["root_calls"] += 1
-        elif run is not None and e.action == "agent.stopped":
-            run.update(stopped_at=e.ts, reason=e.result)
+    if started is not None:
+        d = started.data or {}
+        run = {"started_at": started.ts, "stopped_at": stopped.ts if stopped is not None else None,
+               "reason": stopped.result if stopped is not None else None, "provider": d.get("provider"),
+               "model": d.get("model"), "max_steps": (d.get("limits") or {}).get("max_steps"),
+               "root_calls": root_calls, "model_calls": model_calls, "start_seq": started.seq}
     active = bool(run and run["stopped_at"] is None and s.status is SessionStatus.RUNNING)
     elapsed = None
     if run:
