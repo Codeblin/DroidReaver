@@ -2,6 +2,18 @@
 
 These are milestones, not release dates or an instruction to implement the entire package now. For each milestone, inspect the existing implementation, propose a small coherent change, add tests, document limitations and review before proceeding. Keep compatibility with existing user workflows.
 
+## Current priority order (sst 2026-12-21) — supersedes the M10/M11 sequence below
+
+M0–M9 (foundations, agent, skills, delegation, findings, reporting, interfaces, dynamic arsenal) are built and largely merged (master at #61). The next work is reoriented around one goal: **drive findings to live-proven exploits**, in this order. The north-star lifecycle is **hypothesis → finding → exploit**, where *proof means a live demonstration against a real in-scope target only* (blueprint 07); the orchestrator chains findings and exploits into new ones.
+
+1. **Agent runs every dynamic tool in any form.** The agent can use Frida in all forms — authored scripts *and* the interactive console — and the same for every dynamic tool (Medusa, objection, r2frida, …), through the gateway, accounted and cancellable. This is the engine the rest depends on.
+2. **PoC / exploit scripting and orchestrator chaining.** A finding declares the method it needs; the agent writes and runs the PoC that tests it, and a live-proven result becomes an **exploit**. The orchestrator combines findings/exploits into new ones. (The finding-proof mechanics and the agent-launcher fix "Slice A" are owned by the separate validation thread — build on them, do not duplicate.)
+3. **HTTP dynamic testing.** When a finding points at the backend (e.g. "the flag lives on the server"), the agent uses all in-scope tools and methods to test it — bounded, host-scoped egress and probing — to turn it into an exploit.
+4. **Native decompilation, RE and patching.** Ghidra-headless (and the REA direction, doc 15 §36), deeper native analysis, and binary/`.so` patching → repackage → re-sign → install on an authorized device.
+5. **Web dashboard (last).** The localhost live view over the event store, built once the capabilities above exist to show.
+
+The M10/M11 definitions below are kept for reference and are **re-sequenced and superseded** by items 1–5 above; see doc 15 §38 for the detailed slicing.
+
 ## M0 — Repository audit and design alignment
 
 Map current entry points, tool registry and runners, environment/device management, workspace, configuration, CI, manual console and existing tests. Identify reuse points and refactoring hazards. Deliver a short gap analysis, proposed first change and decisions requiring maintainer input. Do not rewrite the project.
@@ -46,7 +58,7 @@ Give the agent read-only adapters over native code: Ghidra (headless) and/or rad
 
 The headline capability for authorized black-box engagements (blueprints 01, 07): the agent builds and runs proof-of-concept exploits, patches/modifies the app, repackages (Apktool), re-signs (apksigner / uber-apk-signer / zipalign) and installs on an authorized lab device, chaining the dynamic tooling from M6. Every action is a typed, consequential, operator-approved tool bound to the session scope; the least reversible ones (install, repackage-and-run) surface the exact operation for approval. Gate: no exploitation or packaging action runs outside scope or without an operator approval; every step links to a PoC record and evidence; a success is claimed only with recorded evidence; pause/stop propagate and state-changing actions are never auto-repeated on recovery; a full run against an authorized lab target is audited end to end. Not production targets, not the app's real backend, never a raw shell.
 
-- **First increment — self-PoC runner (offline).** The dynamic-arsenal slice exposed that the agent writes its own PoC (e.g. `extract_flag.py`) and Frida hooks but cannot execute them, so it stops at the recipe, not the result. The first M10 step is a sandboxed, bounded, operator-approved gateway tool that runs the agent's own offline PoC against session artifacts only — no network, no device, resource/time-boxed, output captured and stored as an artifact — so an exploit can be demonstrated against recovered material before any device is in scope. The device-bound Frida route is M11 slice 2. See doc 15 §37 for the open questions. Not started.
+- **Re-scoped (sst 2026-12-21): proof is live, not offline.** The dynamic-arsenal slice exposed that the agent writes its own PoC (e.g. `extract_flag.py`) and Frida hooks but cannot execute them, so it stops at the recipe, not the result. The earlier note here proposed an *offline* self-PoC runner as "a proving mechanism" — that framing is **wrong and withdrawn**. An offline run against session artifacts may *support* a finding's evidence, but it is **not proof**; a finding becomes an **exploit** only when tested live against a real in-scope target (blueprint 07). The capability is therefore folded into priority items 1–3 above (run the required method — Frida/dynamic tool, PoC, or HTTP probe — live, then record the exploit), and the orchestrator chains results. The agent-launcher fix "Slice A" and the finding-proof mechanics are owned by the separate validation thread. See doc 15 §37 (corrected) and §38.
 
 ## M11 — Agent drives DroidReaver's own tooling for dynamic validation
 

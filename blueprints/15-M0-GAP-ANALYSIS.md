@@ -1,6 +1,6 @@
 # M0 — Repository audit and gap analysis
 
-Status: living document. Last updated 2026-12-15 against `master` `ffc32bb` (v0.2.1; M1–M5 and M6 slices 1–3 merged; slice 4 on `feat/m6-capability-probe`).
+Status: living document. Last updated 2026-12-21 against `master` `c39ecc4` (M0–M9 built and merged through #61; the plan is reprioritised to drive findings to live-proven exploits — see §38 and doc 12). Earlier snapshot below (`ffc32bb`, 2026-12-15) retained for the M1–M8 record.
 
 This is the M0 deliverable from `12-IMPLEMENTATION-ROADMAP.md`: what exists, what can be reused, what is missing, migration hazards, the proposed first change and the decisions needed from the maintainer. Update it as milestones land.
 
@@ -957,8 +957,30 @@ The slice that gives the agent its own reach into native and managed-runtime cod
 
 Across three Unity runs the chain was hardened end to end: first the installs didn't fire on approval (deferred to resume) and il2cppdumper grabbed the wrong Windows asset; then install "success" was reported from download metadata while `arsenal.list` saw no runnable binary (a silent false positive); then both installs finally landed (radare2 analysed 4 libs, Il2CppDumper recovered 6758 classes / 53170 methods) but the payoff was blocked by cached pre-install failures and an unreadable dump. All of these are fixed above.
 
-### Next capability exposed: a self-PoC runner (not started)
+### Capability gap this slice exposed: the agent can write a proof but not run it
 
-The remaining gap this slice surfaced. On a run that recovered a flag's key/IV/ciphertext, the agent wrote its own offline PoC (`extract_flag.py`) and a Frida hook (`hook_flagcontrol.js`) but could not execute them, so it stopped at the recipe instead of the result. The agent can read, disassemble and reason, but it cannot run the proof it just wrote.
+On a run that recovered a flag's key/IV/ciphertext, the agent wrote its own PoC (`extract_flag.py`) and a Frida hook (`hook_flagcontrol.js`) but could not execute them, so it stopped at the recipe instead of the result. The agent can read, disassemble and reason, but it cannot run the proof it just wrote.
 
-What to build (a note, not yet designed): a sandboxed, bounded runner — a typed, operator-approved gateway tool — that executes the agent's own offline PoC script against artifacts already in the session (no network, no device, resource- and time-boxed, output captured and stored as an artifact like any other tool), and, once a device is in scope, the Frida route for the same (the bounded attach → inject → capture → detach runner already planned for M11 slice 2). Open questions: the language/interpreter surface and how it is sandboxed; whether a PoC may read only session artifacts or also a scratch workspace; how its output becomes evidence on a finding; and the line between this offline runner and the device-bound M10/M11 execution tools. Belongs with M10 (demonstrated exploitation) and M11 slice 2 (Frida). Noted at the operator's request (2026-12-21).
+**Correction (sst 2026-12-21):** an earlier version of this note proposed an *offline* self-PoC runner and called it "a proving mechanism." That is **wrong and withdrawn.** An offline run against session artifacts can *support* a finding's evidence, but **proof is a live demonstration against a real in-scope target only** (blueprint 07, hypothesis → finding → exploit). So this gap is not closed by an offline sandbox; it is closed by letting the agent run the *required live method* — Frida/dynamic tooling in any form, a PoC against the running target, or an in-scope HTTP probe — and recording the result as an **exploit**. The reprioritised plan and slicing are in §38.
+
+## 38. Reprioritised plan: drive findings to live-proven exploits (sst 2026-12-21)
+
+The direction after the dynamic-arsenal work, set by sst and superseding the old M10/M11 sequence in doc 12.
+
+**North-star model (blueprint 07, rewritten):** `hypothesis → finding → exploit`. A hypothesis becomes a *finding* when backed by successful tool evidence; a finding becomes an *exploit* only when its required method is run **live against a real in-scope target** and recorded evidence shows the effect. **Proof is live only** — offline reasoning or an unexecuted PoC is not proof. The **orchestrator chains** findings and exploits into new ones.
+
+**Priority order (build in this sequence):**
+
+1. **Agent runs every dynamic tool in any form.** Frida via authored scripts *and* the interactive console, and the same pattern for Medusa, objection, r2frida, etc. — all through the gateway, accounted, cancellable, and (because instrumentation changes target runtime state) per-action approval-gated like `device.start_activity`. The agent still never installs tools on its own (D3/D16). **This is the current slice.**
+2. **PoC / exploit scripting + orchestrator chaining.** A finding declares its required proof method; the agent writes and runs the PoC that tests it; a live-proven result is promoted to **exploit**; the orchestrator combines findings/exploits into new ones.
+3. **HTTP dynamic testing.** A backend-pointing finding (e.g. "the flag is server-side") is tested with all in-scope tools/methods over the bounded, host-scoped egress path (`net.http`, B4/B5) to become an exploit.
+4. **Native decompilation, RE and patching.** Ghidra-headless and the REA direction (§36), deeper native analysis, and `.so`/smali patch → repackage → re-sign → install on an authorized device (M10/M10b in blueprint 17).
+5. **Web dashboard (last).** The localhost live view over the event store (M9.7), built once the capabilities above exist to show.
+
+**Coordination.** The agent-launcher fix ("Slice A") and the finding-proof state mechanics are owned by the separate validation thread; this work builds on them and does not duplicate them. The `exploit` state itself (models/store transitions) lands with that thread's finding-proof work or item 2, whichever first; item 1 below only needs the *means to run the method*, not the new state.
+
+**Implications for existing decisions:**
+- **D14 (finding states)** gains an `exploit` state (live-proven), distinct from a mere `confirmed`/evidenced finding. To be formalised with the validation thread.
+- The withdrawn "offline self-PoC runner" note (§37) is replaced by "run the required live method."
+
+**Item 1 first increment (in progress on `feat/...`):** give the agent Frida in any form within the current safety model — route through the gateway as a consequential, approval-gated dynamic action; a bounded attach → inject → capture → detach runner for script injection, plus a bridge to the interactive Frida console; captured output stored as a session artifact and citable as evidence. Designed so the other dynamic tools reuse the same path. Report back early with the approach before going deep.
