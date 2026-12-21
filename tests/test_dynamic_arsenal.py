@@ -195,3 +195,95 @@ def test_arsenal_list_marks_dynamic_runnable_tools(static_state) -> None:
     assert "frida" in r.data["agent_runnable_dynamic"]
     frida = next(t for t in r.data["tools"] if t["name"] == "frida")
     assert frida["agent_runnable_dynamic"] is True and frida["agent_runnable"] is False
+
+
+# -- arsenal.console (the interactive-console form) ---------------------------
+
+
+# a fake console tool: print its argv, then echo whatever it reads from stdin (the fed commands)
+def _fake_console(monkeypatch) -> None:
+    monkeypatch.setitem(arsenal.CONSOLE_PROFILES, "faketool",
+                        {"risk": "test", "needs_device": True,
+                         "launch": ("-p", "{package}", "-d", "{device}"),
+                         "prelude": ("PRELUDE",), "exit_cmd": "EXIT"})
+    repl = "import sys; print('ARGV ' + ' '.join(sys.argv[1:])); sys.stdout.write(sys.stdin.read())"
+    monkeypatch.setattr(arsenal, "_resolve",
+                        lambda name: ([sys.executable, "-c", repl], os.environ.copy()))
+
+
+def test_console_is_consequential_and_lab_auto() -> None:
+    spec = get_spec("arsenal.console")
+    assert spec.risk is Risk.CONSEQUENTIAL and spec.lab_auto is True
+    assert spec.timeout_s == arsenal.DYNAMIC_RUN_TIMEOUT_S
+
+
+def test_console_refuses_a_tool_without_a_console(lab_state) -> None:
+    g = ToolGateway(lab_state, prereq_check=_ok_prereqs)
+    r = g.invoke("arsenal.console", {"tool": "jadx", "device": SERIAL, "commands": "x"})
+    assert r.status is not ToolStatus.OK and r.error_category is ErrorCategory.POLICY_DENIED
+
+
+def test_console_is_queued_for_approval_without_lab_auto(manual_state, monkeypatch) -> None:
+    _fake_console(monkeypatch)
+    g = ToolGateway(manual_state, prereq_check=_ok_prereqs)
+    r = g.invoke("arsenal.console", {"tool": "faketool", "device": SERIAL, "commands": "do_a\ndo_b"})
+    assert r.status is ToolStatus.PENDING  # not run; waits for the operator
+
+
+def test_console_refuses_a_device_outside_scope(lab_state, monkeypatch) -> None:
+    _fake_console(monkeypatch)
+    g = ToolGateway(lab_state, prereq_check=_ok_prereqs)
+    r = g.invoke("arsenal.console", {"tool": "faketool", "device": "attacker-phone", "commands": "x"})
+    assert r.status is ToolStatus.DENIED and r.error_category is ErrorCategory.OUT_OF_SCOPE
+
+
+@pytest.mark.parametrize("commands", ["", "   \n  \n"])
+def test_console_rejects_empty_commands(lab_state, monkeypatch, commands) -> None:
+    _fake_console(monkeypatch)
+    g = ToolGateway(lab_state, prereq_check=_ok_prereqs)
+    r = g.invoke("arsenal.console", {"tool": "faketool", "device": SERIAL, "commands": commands})
+    assert r.error_category is ErrorCategory.INVALID_PARAMS
+
+
+def test_console_bounds_the_command_count(lab_state, monkeypatch) -> None:
+    _fake_console(monkeypatch)
+    g = ToolGateway(lab_state, prereq_check=_ok_prereqs)
+    too_many = "\n".join(f"c{i}" for i in range(arsenal.MAX_CONSOLE_COMMANDS + 1))
+    r = g.invoke("arsenal.console", {"tool": "faketool", "device": SERIAL, "commands": too_many})
+    assert r.error_category is ErrorCategory.INVALID_PARAMS
+
+
+def test_console_runs_under_lab_auto_feeds_commands_and_binds_scope(lab_state, monkeypatch) -> None:
+    _fake_console(monkeypatch)
+    g = ToolGateway(lab_state, prereq_check=_ok_prereqs)
+    r = g.invoke("arsenal.console",
+                 {"tool": "faketool", "device": SERIAL, "commands": "frida_cmd_one\nfrida_cmd_two"})
+    assert r.status is ToolStatus.OK
+    log = next(lab_state.artifact_path(lab_state.artifact(a))
+               for a in r.artifacts if lab_state.artifact(a).kind == "arsenal-log").read_text()
+    stdout = log.split("[stdout]", 1)[1]
+    # launch argv bound to scope, placeholders resolved
+    assert f"-p {PKG}" in stdout and f"-d {SERIAL}" in stdout
+    assert "{package}" not in stdout and "{device}" not in stdout
+    # the fed REPL script: prelude, both commands in order, then a clean exit
+    assert "PRELUDE" in stdout and "EXIT" in stdout
+    one = stdout.index("frida_cmd_one")
+    two = stdout.index("frida_cmd_two")
+    assert stdout.index("PRELUDE") < one < two < stdout.index("EXIT")
+
+
+def test_console_offered_only_with_a_device() -> None:
+    from droidreaver.assessment.agent import default_tools
+
+    static = default_tools(Scope("h", PKG, "lab", confirmed_at="t", permitted_devices=()))
+    with_device = default_tools(Scope("h", PKG, "lab", confirmed_at="t", permitted_devices=(SERIAL,)))
+    assert "arsenal.console" not in static
+    assert "arsenal.console" in with_device
+
+
+def test_arsenal_list_marks_console_tools(static_state) -> None:
+    g = ToolGateway(static_state, prereq_check=_ok_prereqs)
+    r = g.invoke("arsenal.list", {})
+    assert "frida" in r.data["agent_console"]
+    frida = next(t for t in r.data["tools"] if t["name"] == "frida")
+    assert frida["agent_console"] is True
