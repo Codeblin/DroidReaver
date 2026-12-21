@@ -936,3 +936,29 @@ Likely integration shape (to be confirmed when the work starts):
 - Decisions still open: whether REA runs as a child process we manage or an operator-run server we connect to; dependency/licensing (Ghidra is free, IDA/JEB are not — the toolkit must degrade to what is installed); and how REA evidence bundles map onto our findings/attachments model.
 
 Status: noted at the maintainer's request (2026-12-19); not started. Pick up after the current dynamic-arsenal slice lands.
+
+## 37. M9.3 — dynamic arsenal: agent-triggered install and native/IL2CPP reading (on `feat/m9-3-dynamic-arsenal`)
+
+The slice that gives the agent its own reach into native and managed-runtime code, plus a vetted way to install the tools that reading needs. Validated in live Windows `engage` runs against a Unity IL2CPP game (`com.Z4ki.Arno`).
+
+| Delivered | Where |
+|---|---|
+| `apk.runtime` fingerprints the build runtime (Unity/IL2CPP, Flutter, Hermes, native) so a run plans the right path; cross-platform decoder tools are registered and routed by a skill | `adapters/apk_runtime.py`, `registry.py`, `skills/cross-platform-decoding.toml` |
+| `code.native`: read-only radare2 over one `.so` (info/imports/exports/strings) | `adapters/code_native.py` |
+| `code.il2cpp`: runs Il2CppDumper over `libil2cpp.so` + `global-metadata.dat` from the APK, stores `dump.cs` (success = dump.cs produced, robust to the tool's non-zero exit) | `adapters/code_il2cpp.py` |
+| `net.http`: off-by-default, scope-gated, per-request-approved outbound egress with a bounded response, and a program-scope host model that refuses out-of-scope hosts at the gateway (`host` param type) | `adapters/net_http.py`, `gateway.py`, `models.py` |
+| Agent-triggered install (revises D3; recorded as D16): `arsenal.install` installs a registry-vetted, non-device-mutating tool by name only — opt-in per session (`Scope.allow_tool_install` / `--allow-tool-install`), per-install operator approval, source/checksum fixed by the registry, curated category subset. Install success is the same runnable check `arsenal.list` uses, with a precise error (bin dir, extracted contents, expected filenames) when the archive links no runnable binary | `adapters/arsenal_install.py`, `gateway.py`, `installer.py`, `registry.py` |
+| radare2 and Il2CppDumper install on Windows via GitHub-release fallback with a per-OS asset pattern | `installer.py`, `registry.py` |
+| Approval UX in `engage`: an approval carries through to run the install and continue in the same run; a loud dashboard banner | `agent.py` (`_await_approvals`), `tui.py`, `session_cli.py` |
+| Mid-run install reopens the calls it unblocks: `arsenal.install` success clears the dedup entries for failed calls whose newly-installed tool is their prerequisite, so `code.native`/`code.il2cpp` on the critical libs are retried in the same run | `agent.py` (`_clear_failed_dependents`) |
+| The recovered code is readable and searchable: `artifact.read` reads the `il2cpp-dump`/`-meta` and `native-analysis`/`-meta` kinds, and `code.search` scans a single text artifact (dump.cs, native analysis) through the same safe-regex, time-boxed, killable scanner | `adapters/artifact_read.py`, `adapters/code_tools.py`, `adapters/_codescan.py` |
+
+### Live-run lessons (2026-12-20/21, com.Z4ki.Arno)
+
+Across three Unity runs the chain was hardened end to end: first the installs didn't fire on approval (deferred to resume) and il2cppdumper grabbed the wrong Windows asset; then install "success" was reported from download metadata while `arsenal.list` saw no runnable binary (a silent false positive); then both installs finally landed (radare2 analysed 4 libs, Il2CppDumper recovered 6758 classes / 53170 methods) but the payoff was blocked by cached pre-install failures and an unreadable dump. All of these are fixed above.
+
+### Next capability exposed: a self-PoC runner (not started)
+
+The remaining gap this slice surfaced. On a run that recovered a flag's key/IV/ciphertext, the agent wrote its own offline PoC (`extract_flag.py`) and a Frida hook (`hook_flagcontrol.js`) but could not execute them, so it stopped at the recipe instead of the result. The agent can read, disassemble and reason, but it cannot run the proof it just wrote.
+
+What to build (a note, not yet designed): a sandboxed, bounded runner — a typed, operator-approved gateway tool — that executes the agent's own offline PoC script against artifacts already in the session (no network, no device, resource- and time-boxed, output captured and stored as an artifact like any other tool), and, once a device is in scope, the Frida route for the same (the bounded attach → inject → capture → detach runner already planned for M11 slice 2). Open questions: the language/interpreter surface and how it is sandboxed; whether a PoC may read only session artifacts or also a scratch workspace; how its output becomes evidence on a finding; and the line between this offline runner and the device-bound M10/M11 execution tools. Belongs with M10 (demonstrated exploitation) and M11 slice 2 (Frida). Noted at the operator's request (2026-12-21).
