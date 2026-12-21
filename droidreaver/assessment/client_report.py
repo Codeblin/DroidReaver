@@ -80,11 +80,16 @@ def _restrict(value: Any) -> Any:
 
 
 def for_audience(report: dict[str, Any], audience: str = "internal", *, include_observations: bool = False,
-                 classification: str = DEFAULT_CLASSIFICATION) -> dict[str, Any]:
+                 classification: str = DEFAULT_CLASSIFICATION, redact_secrets: bool = False) -> dict[str, Any]:
     """A copy of ``report`` prepared for ``audience`` (internal or client).
 
     Raises :class:`ReportGateError` for the client audience while findings are
     unreviewed (the human review stage before delivery).
+
+    ``redact_secrets`` masks secrets and personal data (only) in an internal
+    report, keeping everything else the internal report shows. It is opt-in: an
+    internal report is unredacted by default, so it shows exactly what was found.
+    The client audience always redacts, so the flag has no effect there.
     """
     if audience not in AUDIENCES:
         raise ValueError(f"audience must be one of {', '.join(AUDIENCES)}")
@@ -94,6 +99,10 @@ def for_audience(report: dict[str, Any], audience: str = "internal", *, include_
     out["observations_included"] = audience == "internal" or include_observations
     out["redactions"] = {}
     if audience == "internal":
+        if redact_secrets:
+            counts: dict[str, int] = {}
+            out = _redact_all(out, counts)
+            out["redactions"] = dict(sorted(counts.items()))
         return out
     pending = [f["id"] for f in out["findings"] if not f["reviewed"]]
     if pending:

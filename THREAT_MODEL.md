@@ -73,7 +73,7 @@ DroidReaver should not require host root/admin privileges for normal repo-local 
 
 ## Local Data Boundaries
 
-DroidReaver stores managed tools and cache data under the configured install directory, commonly `./.droidreaver/` for repo-local workspaces or `~/.droidreaver/` for global state. Commands such as `pull`, `screenshot`, proxy setup, and logcat operate locally unless the underlying tool is explicitly configured by the user to send data elsewhere. The exception is `droidreaver session run`, which sends redacted APK data, and read-only device data when a device is in scope, to the configured model provider (see [Model Provider Data](#model-provider-data)).
+DroidReaver stores managed tools and cache data under the configured install directory, commonly `./.droidreaver/` for repo-local workspaces or `~/.droidreaver/` for global state. Commands such as `pull`, `screenshot`, proxy setup, and logcat operate locally unless the underlying tool is explicitly configured by the user to send data elsewhere. The exception is `droidreaver session run`, which sends APK data (masked for secrets only when you pass `--mask-provider`), and read-only device data when a device is in scope, to the configured model provider (see [Model Provider Data](#model-provider-data)).
 
 `droidreaver session report --format pdf` starts a browser that is already installed (Edge, Chrome or Chromium, or the one named with `--browser` / `DROIDREAVER_BROWSER`); DroidReaver never downloads or installs one. The browser runs headless through the bounded runner (argv list, timeout, process tree killed on expiry) with a throwaway profile in a private temporary folder, with extensions, sync, component updates and background networking turned off, and prints a self-contained HTML file that references nothing external. The report content therefore stays on the host, but the browser binary itself is trusted as installed.
 
@@ -123,37 +123,47 @@ The APK file itself, the full decompiled source tree and the raw files on disk a
 
 Files you attach with `session attach` and your PoC records and results (`session poc ...`) are never sent: the briefing leaves attachments out, `artifact.read` cannot read them and the gateway refuses them as tool input. They stay in the session folder, which you should handle like any other engagement evidence.
 
-### Redaction and its limits
+### Provider-egress masking and its limits
 
-`AccountedModel` (`droidreaver/assessment/llm.py`) redacts every outgoing message, including tool-call arguments, with the patterns in `droidreaver/assessment/redact.py` before the request is built. There is no code path to the provider that skips it. It replaces:
+By default the agent reasons over the raw tool output, so an unmasked model request carries the target data as-is: this gives the model the most signal to find issues, at the cost of sending any secrets in that data to the provider. Pass `--mask-provider` to `session run` (or `engage`) to turn masking on.
+
+When masking is on, `AccountedModel` (`droidreaver/assessment/llm.py`) masks every outgoing message, including tool-call arguments, with the patterns in `droidreaver/assessment/redact.py` before the request is built, and masks the stored transcript the same way. With it on there is no code path to the provider that skips it. It replaces:
 
 - PEM private keys, JWTs, AWS access key IDs, Google API keys, GitHub tokens, Slack tokens, Stripe live keys, `Bearer` tokens
 - credentials embedded in URLs (`scheme://user:pass@`)
 - values assigned to names that look like secrets (`api_key`, `secret`, `password`, `access_token`, `auth_token`, `client_secret`, ...) when the value is 8 or more characters
 - e-mail addresses
 
-Redaction is pattern-based. It will miss, among others:
+Masking is pattern-based. It will miss, among others:
 
 - High-entropy secrets that are not in a known format and not assigned to a secret-like name, for example a key in a byte array, a string split across lines or concatenated at runtime, Base64 or hex blobs, or a constant with an unrevealing name.
 - Secret formats not in the list (other cloud providers, payment providers, OAuth client IDs, Firebase database URLs, signing certificates).
 - Personal data in free text: names, phone numbers, addresses, account numbers, and test data hardcoded in the app.
-- Internal hostnames, IP addresses, endpoint paths and other infrastructure details. These are not redacted on purpose, because the analysis needs them.
-- Proprietary business logic in decompiled code. Redaction does not try to protect it.
+- Internal hostnames, IP addresses, endpoint paths and other infrastructure details. These are not masked on purpose, because the analysis needs them.
+- Proprietary business logic in decompiled code. Masking does not try to protect it.
 
-Treat redaction as a safety net, not a guarantee.
+Treat masking, when you enable it, as a safety net, not a guarantee. With it off (the default), assume everything the tools return reaches the provider.
+
+The live dashboard and the stored conversation (the agent's reasoning, narration and its replies to you) are never masked, whatever `--mask-provider` is set to: during the engagement you see exactly what the agent is doing. Masking applies only to what leaves for the provider, and redaction only to the final report (below).
 
 ### What is stored locally
 
-Evidence on disk is never rewritten. Only the outgoing copy is redacted. Each model call's redacted request and the provider's response are stored as a `transcript` artifact under the session's `artifacts/` folder (`.droidreaver/sessions/<session-id>/` in a repo-local workspace). Each transcript holds the messages that are new since the previous call and links to it, so the full request can be rebuilt. Prompt and response text are not written to the event log. The event log records provider, model, token usage, cost and per-kind redaction counts for each call.
+Evidence on disk is never rewritten. Each model call's request (masked only when `--mask-provider` is on) and the provider's response are stored as a `transcript` artifact under the session's `artifacts/` folder (`.droidreaver/sessions/<session-id>/` in a repo-local workspace). Each transcript holds the messages that are new since the previous call and links to it, so the full request can be rebuilt. Prompt and response text are not written to the event log. The event log records provider, model, token usage, cost and per-kind mask counts for each call.
 
-Transcripts show exactly what was sent. They contain redacted target data, so treat the session folder as engagement data, like the APK and the decompiled sources beside it.
+Transcripts show exactly what was sent. By default they contain the raw target data; treat the session folder as engagement data, like the APK and the decompiled sources beside it.
+
+### Report redaction
+
+The report is separate from provider egress. An internal report (what `engage` produces, and `session report --audience internal`) shows exactly what was found and is **not** redacted by default. At the end of an `engage` run, right before the report is written, you are asked whether to redact secrets and personal data from it; answer no (the default, and the answer when not interactive) and the report is the full findings. A client report (`session report --audience client`) always redacts, and additionally gates on review, drops working notes and restricts evidence.
 
 ### Operator guidance
 
 - Only run `session run` on apps whose data you are allowed to share with the configured provider under your engagement terms. `session init` confirms that you are authorized to test the target. It does not confirm that you may send its data to a third party.
-- `session run` shows the provider, endpoint and the kinds of data it will send, and asks for confirmation unless you pass `--yes`.
+- `session run` shows the provider, endpoint, the kinds of data it will send and whether masking is on, and asks for confirmation unless you pass `--yes`.
+- The agent sends raw target data by default. Pass `--mask-provider` when you need secrets and personal data masked out of what leaves for the provider, accepting that the model then sees less and may find less.
 - For a dry run, set `provider = "mock"` in `[agent]`. The mock answers "OK" without calling tools, so the run stops after a few steps, but the transcripts show the briefing that would be sent and nothing leaves the machine.
-- Read the transcripts after a real run and check the redaction counts in the events. If something sensitive got through, remove the session folder from shared storage and handle it as a disclosure under your engagement terms.
+- Read the transcripts after a real run (and, with `--mask-provider`, check the mask counts in the events). If something sensitive got through, remove the session folder from shared storage and handle it as a disclosure under your engagement terms.
+- The report is unredacted by default; at the close of an `engage` run you are asked whether to redact it. Redact when you will share it beyond the people allowed to see raw findings.
 - Keep API keys in the environment, not in `droidreaver.toml` or shell history files that are synced or committed.
 
 ## MCP Clients

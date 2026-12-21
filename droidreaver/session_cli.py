@@ -735,17 +735,22 @@ def _agent_tools(state) -> list[str]:
               help="Workers that may run at the same time (with --workers); 1 runs them one after another")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Start without the confirmation prompt")
 @click.option("--plain", is_flag=True, help="No live view; show a spinner only (the default when not a terminal)")
+@click.option("--mask-provider", is_flag=True,
+              help="Mask secrets and personal data out of everything sent to the model provider (and the stored "
+                   "transcript). Off by default: the agent reasons over the raw tool output.")
 def session_run(session_id: str | None, max_steps: int, max_workers: int, assume_yes: bool,
-                max_parallel: int, plain: bool = False, quiet: bool = False) -> None:
+                max_parallel: int, plain: bool = False, quiet: bool = False,
+                mask_provider: bool = False) -> None:
     """Run the supervised analysis agent on a session (read-only tools).
 
     The agent gets the static APK tools, plus read-only device tools when the
     scope authorizes a device; the system then probes each authorized device
     (read-only) before the agent starts.
 
-    Tool results about the APK, redacted for secrets, are sent to the configured
-    model provider. The run stops at the step limit, the budget, Ctrl+C or when
-    the agent finishes; a stopped run pauses the session and can be resumed.
+    Tool results about the APK are sent to the configured model provider as-is;
+    pass --mask-provider to mask secrets and personal data out of them first. The
+    run stops at the step limit, the budget, Ctrl+C or when the agent finishes; a
+    stopped run pauses the session and can be resumed.
 
     With --workers, the agent may hand bounded tasks to workers. Each worker gets
     a share of the remaining budget, the same read-only tools and no delegation.
@@ -813,7 +818,9 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                 + (", and from the authorized device(s): device properties, the target app's package state, "
                    "log lines and, for any approved action, its output (e.g. provider rows or private file "
                    "contents)" if devices else "")
-                + ", redacted for secrets and e-mail addresses. Each request is kept as a transcript artifact.",
+                + (", with secrets and e-mail addresses masked out first" if mask_provider
+                   else ", as-is (pass --mask-provider to mask secrets and e-mail addresses first)")
+                + ". Each request is kept as a transcript artifact.",
             ] + ([f"[bold]Skills[/]    {len(operator_skills)} operator skill(s) from outside DroidReaver "
                   "(the index is in the briefing, a skill's text is sent when the agent loads it): "
                   + escape(", ".join(sk.ref for sk in operator_skills))] if operator_skills else []) + [
@@ -850,7 +857,7 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
 
         signal.signal(signal.SIGINT, on_interrupt)
         try:
-            model = AccountedModel(state, provider, pricing=settings.pricing)
+            model = AccountedModel(state, provider, pricing=settings.pricing, mask_provider=mask_provider)
             agent = SupervisedAgent(state, model, cancel=cancel, skills=skills, limits=AgentLimits(
                 max_steps=max_steps, max_workers=max_workers, max_parallel_workers=max_parallel,
                 max_finish_nudges=3, max_gather_streak=12))
