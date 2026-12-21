@@ -18,6 +18,12 @@ import click
 from rich.markup import escape
 from rich.panel import Panel
 
+from droidreaver.assessment.instructions import (
+    Instruction,
+    InstructionError,
+    load_instructions,
+    store_instructions,
+)
 from droidreaver.assessment.models import DEFAULT_DEPTH, Depth
 from droidreaver.session_cli import console, session_init, session_report, session_run
 
@@ -128,6 +134,11 @@ def _one_connected_device(package: str | None) -> tuple[str | None, bool, str]:
               help="Workers the agent may delegate tasks to; 0 disables delegation")
 @click.option("--parallel", "max_parallel", type=click.IntRange(1, 4), default=1, show_default=True,
               help="Workers that may run at the same time (with --workers)")
+@click.option("--instruction", "-i", "instruction", default=None,
+              help="A free-text instruction for the agent and its workers (e.g. \"ignore intents\")")
+@click.option("--instructions", "-I", "instructions_files", multiple=True,
+              type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="A Markdown file of instructions, e.g. rules of engagement (repeatable)")
 @click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Report file (default: <package>-<session>-report.md in the current folder)")
 @click.option("--allow-tool-install", "allow_tool_install", is_flag=True, default=False,
@@ -151,6 +162,8 @@ def assess(
     max_steps: int,
     max_workers: int,
     max_parallel: int,
+    instruction: str | None,
+    instructions_files: tuple[Path, ...],
     output: Path | None,
     allow_tool_install: bool,
     assume_yes: bool,
@@ -173,6 +186,7 @@ def assess(
     """
     if budget_usd is None and max_tokens is None:
         raise click.UsageError("set a budget with --budget-usd or --max-tokens")
+    instructions = _load_instructions(instruction, instructions_files)
     _provider_ready(budget_usd)
 
     console.rule("[bold cyan]1/3 Session")
@@ -181,6 +195,8 @@ def assess(
         devices=devices, lab_hosts=lab_hosts, exclusions=exclusions, depth=depth, budget_usd=budget_usd,
         max_tokens=max_tokens, allow_tool_install=allow_tool_install, assume_yes=assume_yes,
     )
+
+    _store_instructions(sid, instructions)
 
     console.rule("[bold cyan]2/3 Agent run")
     try:
@@ -208,10 +224,10 @@ def assess(
               help="Drive the live dashboard with scripted fake agents — no model, no device, no cost")
 @click.option("--device", "-d", "-device", "device", default=None, help="Authorized device/emulator serial")
 @click.option("--instruction", "-i", "-instruction", "instruction", default=None,
-              help="A free-text instruction for the agent (e.g. \"ignore intents\")")
-@click.option("--instructions", "-I", "-instructions", "instructions_file",
-              type=click.Path(exists=True, dir_okay=False, path_type=Path),
-              default=None, help="A markdown file of instructions / rules of engagement")
+              help="A free-text instruction for the agent and its workers (e.g. \"ignore intents\")")
+@click.option("--instructions", "-I", "-instructions", "instructions_files",
+              type=click.Path(exists=True, dir_okay=False, path_type=Path), multiple=True,
+              help="A Markdown file of instructions, e.g. rules of engagement (repeatable)")
 @click.option("--basic", "-basic", "depth_flag", flag_value="basic", help="Basic depth")
 @click.option("--extended", "-extended", "depth_flag", flag_value="extended", help="Extended depth")
 @click.option("--deep", "-deep", "depth_flag", flag_value="deep", help="Deep depth")
@@ -244,7 +260,7 @@ def engage(
     demo: bool,
     device: str | None,
     instruction: str | None,
-    instructions_file: Path | None,
+    instructions_files: tuple[Path, ...],
     depth_flag: str | None,
     authorized_by: str | None,
     budget_usd: str | None,
@@ -301,6 +317,7 @@ def engage(
             "no model configured. Run `droidreaver agent setup` first (it saves the provider, model, "
             "budget and authorizer engage uses).")
 
+    instructions = _load_instructions(instruction, instructions_files)
     depth = depth_flag or "extended"
 
     # Resolve the target: an existing file is an APK path; otherwise a package on the device.
@@ -350,14 +367,8 @@ def engage(
         budget_usd = str(budget_usd)
     _provider_ready(budget_usd)
 
-    instruction_text = ""
-    if instructions_file is not None:
-        instruction_text = instructions_file.read_text(encoding="utf-8", errors="replace")[:4000].strip()
-    elif instruction:
-        instruction_text = instruction.strip()
-
     _engage_summary(target, apk_path, package_name, version, authorized_by, devices, lab_auto, depth,
-                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instruction_text)
+                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instructions)
     if not assume_yes:
         if not sys.stdin.isatty():
             console.print("[red]An engagement must be confirmed. Re-run interactively or pass -y.[/]")
@@ -371,8 +382,7 @@ def engage(
         devices=devices, lab_hosts=(), exclusions=(), depth=depth, budget_usd=budget_usd,
         max_tokens=max_tokens, allow_tool_install=allow_tool_install, assume_yes=True, lab_auto=lab_auto, quiet=True,
     )
-    if instruction_text:
-        _store_instruction(sid, instruction_text)
+    _store_instructions(sid, instructions)
     console.print(f"[dim]Session [cyan]{sid}[/]. Watch from another terminal with "
                   f"[cyan]droidreaver session watch {sid}[/].[/]")
 
@@ -520,19 +530,30 @@ def _run_demo(plain: bool) -> None:
     tui.run_demo(world, script=lambda: _script(world, stop), stop_event=stop)
 
 
-def _store_instruction(sid: str, text: str, target_actor: str = "root") -> None:
-    from droidreaver.assessment.agent import OPERATOR_INSTRUCTION
-    from droidreaver.assessment.models import Event
+def _load_instructions(instruction: str | None, files: tuple[Path, ...]) -> list[Instruction]:
+    """Read the instructions before anything is created, so a bad file stops the command early."""
+    try:
+        return load_instructions(instruction, files)
+    except InstructionError as e:
+        raise click.UsageError(str(e)) from None
+
+
+def _store_instructions(sid: str, items: list[Instruction]) -> None:
     from droidreaver.session_cli import _store
 
     store, _cfg = _store()
     with store.open(sid) as state:
-        state.add_event(Event(session_id=sid, actor="operator", action=OPERATOR_INSTRUCTION,
-                              result=target_actor, data={"text": text}))
+        store_instructions(state, items)
+
+
+def _instruction_rows(items: list[Instruction]) -> list[str]:
+    return [f"[bold]Instruction[/]    "
+            + escape(i.label if i.name else (i.text if len(i.text) < 100 else i.text[:97] + "…"))
+            for i in items]
 
 
 def _engage_summary(target, apk_path, package_name, version, authorized_by, devices, lab_auto, depth,
-                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instruction_text) -> None:
+                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instructions) -> None:
     agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
     provider = agent_cfg.get("provider", "?")
     model = agent_cfg.get("model", "?")
@@ -553,8 +574,7 @@ def _engage_summary(target, apk_path, package_name, version, authorized_by, devi
                        if lab_auto else "  (each device action waits for your approval)"))
     else:
         rows.append("[bold]Device[/]         none (static analysis only)")
-    if instruction_text:
-        rows.append(f"[bold]Instruction[/]    {escape(instruction_text if len(instruction_text) < 100 else instruction_text[:97] + '…')}")
+    rows += _instruction_rows(instructions)
     rows.append("[bold]Sent[/]           tool results about this app"
                 + (" and the authorized device" if devices else "") + ", redacted for secrets, to the provider")
     console.print(Panel("\n".join(rows), title="DroidReaver engagement", border_style="cyan"))
@@ -583,6 +603,11 @@ def _engage_summary(target, apk_path, package_name, version, authorized_by, devi
               help="Workers the agent may delegate to; 0 disables delegation")
 @click.option("--parallel", "max_parallel", type=click.IntRange(1, 4), default=2, show_default=True,
               help="Workers that may run at the same time")
+@click.option("--instruction", "-i", "instruction", default=None,
+              help="A free-text instruction for the agent and its workers (e.g. \"ignore intents\")")
+@click.option("--instructions", "-I", "instructions_files", multiple=True,
+              type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="A Markdown file of instructions, e.g. rules of engagement (repeatable)")
 @click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Report file (default: <package>-<session>-report.md in the current folder)")
 @click.option("--plain", is_flag=True, help="No live view; show a spinner only")
@@ -603,6 +628,8 @@ def pentest(
     max_steps: int,
     max_workers: int,
     max_parallel: int,
+    instruction: str | None,
+    instructions_files: tuple[Path, ...],
     output: Path | None,
     plain: bool,
     assume_yes: bool,
@@ -625,6 +652,8 @@ def pentest(
     override; the step-by-step `session ...` commands still work unchanged.
     """
     from droidreaver.config import ensure_config, load_config
+
+    instructions = _load_instructions(instruction, instructions_files)
 
     ensure_config()
     cfg = load_config()
@@ -668,7 +697,8 @@ def pentest(
     lab_auto = bool(devices) if lab is None else (lab and bool(devices))
 
     _pentest_summary(apk, package_name, version, authorized_by, devices, lab_auto,
-                     depth, budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, device_note)
+                     depth, budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, device_note,
+                     instructions)
     if not assume_yes:
         if not sys.stdin.isatty():
             console.print("[red]A pentest must be confirmed. Re-run interactively or pass --yes.[/]")
@@ -682,6 +712,7 @@ def pentest(
         devices=devices, lab_hosts=(), exclusions=(), depth=depth, budget_usd=budget_usd,
         max_tokens=max_tokens, assume_yes=True, lab_auto=lab_auto, quiet=True,
     )
+    _store_instructions(sid, instructions)
     console.print(f"[dim]Session [cyan]{sid}[/]. Watch from another terminal with "
                   f"[cyan]droidreaver session watch {sid}[/].[/]")
 
@@ -700,7 +731,8 @@ def pentest(
 
 
 def _pentest_summary(apk, package_name, version, authorized_by, devices, lab_auto, depth,
-                     budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, device_note) -> None:
+                     budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, device_note,
+                     instructions) -> None:
     agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
     provider = agent_cfg.get("provider", "?")
     model = agent_cfg.get("model", "?")
@@ -727,6 +759,7 @@ def _pentest_summary(apk, package_name, version, authorized_by, devices, lab_aut
                        if lab_auto else "  (each device action waits for your approval)"))
     else:
         rows.append("[bold]Device[/]         none (static analysis only)")
+    rows += _instruction_rows(instructions)
     rows.append("[bold]Sent[/]           tool results about this APK"
                 + (" and the authorized device" if devices else "")
                 + ", redacted for secrets, to the provider above")

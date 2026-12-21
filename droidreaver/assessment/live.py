@@ -184,6 +184,9 @@ def _timeline_line(e) -> dict[str, Any] | None:
     if a == OPERATOR_INSTRUCTION:
         # The operator's own words, shown in the addressed agent's stream (the live
         # view renders "operator: ..." as a YOU message).
+        if d.get("file"):
+            return {"kind": "tell", "text": f"operator: instruction file {d['file']} "
+                                            f"({len(d.get('text') or ''):,} characters)"}
         return {"kind": "tell", "text": f"operator: {_cap(d.get('text'), 600)}"}
     if a == "operator.instruction_received":
         return {"kind": "mark", "text": "received your message"}

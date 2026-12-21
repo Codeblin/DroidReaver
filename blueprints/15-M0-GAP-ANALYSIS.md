@@ -1000,3 +1000,12 @@ The direction after the dynamic-arsenal work, set by sst and superseding the old
 - The withdrawn "offline self-PoC runner" note (§37) is replaced by "run the required live method."
 
 **Item 1 first increment (in progress on `feat/...`):** give the agent Frida in any form within the current safety model — route through the gateway as a consequential, approval-gated dynamic action; a bounded attach → inject → capture → detach runner for script injection, plus a bridge to the interactive Frida console; captured output stored as a session artifact and citable as evidence. Designed so the other dynamic tools reuse the same path. Report back early with the approach before going deep.
+
+## 40. Instruction files (sst 2026-12-22)
+
+`engage`, `assess`, `pentest` and `session run` take `-I FILE.md` (repeatable) and `-i "text"`. Code: `droidreaver/assessment/instructions.py`.
+
+- **What was wrong:** `engage -I` kept 4,000 characters, the root's briefing then cut each note to 600, workers never saw it, and `-i` was dropped when `-I` was given. All of it happened silently.
+- **Now:** the full text is in the briefing of the root and of every worker, as `operator.instruction` events addressed to `all`. The limit is 20,000 characters in total and going over it is an error, because the text is resent with every model call.
+- **On resume:** instructions stay in force. A file from the same path replaces its earlier version; both stay in the event log with a SHA-256.
+- **Limits:** text only (no images or linked files); instructions grant nothing, since scope, approvals and budget are enforced by the runtime. Tested with the mock provider only, not in a live run or on Windows.

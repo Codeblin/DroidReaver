@@ -391,7 +391,7 @@ def test_engage_writes_a_password_locked_pdf_when_a_browser_is_present(env, tmp_
     assert password in rk.output
 
 
-def test_engage_stores_an_operator_instruction_for_the_root(env, tmp_path: Path, monkeypatch) -> None:
+def test_engage_stores_an_operator_instruction_for_every_agent(env, tmp_path: Path, monkeypatch) -> None:
     from droidreaver.assessment.agent import _operator_instructions
 
     store, apk, script = env
