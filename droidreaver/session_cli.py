@@ -1549,3 +1549,35 @@ def session_report(session_id: str | None, fmt: str, audience: str, classificati
         console.print(f"Report written to {output} [dim](artifact {ref.id})[/]")
     else:
         click.echo(data.decode("utf-8"), nl=False)
+
+
+@session_group.command("report-key")
+@click.argument("session_id", required=False)
+def session_report_key(session_id: str | None) -> None:
+    """Show the password for an `engage` password-locked report.
+
+    `engage` encrypts the PDF with a random password; it is saved in the session (and in
+    a key file next to the PDF) so a frozen or closed window can never lock you out. If
+    you would rather not deal with the locked PDF at all, regenerate the report unlocked
+    with `droidreaver session report <session_id>`.
+    """
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        locked = state.last_event("report.locked")
+    if locked is None:
+        console.print("[yellow]No password-locked report for this session.[/] "
+                      f"Make one with [cyan]droidreaver engage[/], or render an unlocked report with "
+                      f"[cyan]droidreaver session report {session_id}[/].")
+        return
+    data = locked.data or {}
+    password = data.get("password")
+    if not password:
+        console.print("[yellow]This locked report predates key storage, so its password was not saved.[/] "
+                      f"Regenerate the report unlocked with [cyan]droidreaver session report {session_id}[/].")
+        return
+    path = data.get("path") or "(unknown path)"
+    console.print(Panel(
+        f"[bold]Report[/]    {path}\n[bold]Password[/]  [bold cyan]{password}[/]\n"
+        f"[dim]Or regenerate it unlocked: droidreaver session report {session_id}[/]",
+        title="Password-locked report", border_style="green"))

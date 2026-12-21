@@ -391,3 +391,35 @@ def test_pageup_pagedown_scroll_the_transcript_from_the_keyboard() -> None:
             app.exit()
 
     _run(scenario())
+
+
+def test_conversation_scrollback_is_capped_on_a_long_run(monkeypatch) -> None:
+    # Regression: the conversation pane mounted one widget per timeline entry and never
+    # pruned, so a long run grew the mounted-widget count without bound until Textual's
+    # layout/redraw starved input. The pane now keeps at most CONV_MAX_LINES lines (the
+    # cap is lowered here so the test stays small).
+    monkeypatch.setattr(tui, "CONV_MAX_LINES", 20)
+
+    async def scenario() -> None:
+        w = DemoWorld()
+        app = tui.EngageApp(w, close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            # Feed the agent a few lines per tick, as a real run does: each tick mounts the
+            # new ones and prunes the oldest already-settled ones, so the pane stays bounded.
+            last = 0
+            for batch in range(8):
+                for _ in range(5):
+                    w.root.say("think", f"reasoning step {last}")
+                    last += 1
+                app._tick()
+                await pilot.pause()
+            mounted = len(app.query(tui.ChatMessage)) + len(app.query(tui.StepLine))
+            assert mounted <= tui.CONV_MAX_LINES
+            # The most recent line survives; the oldest were dropped.
+            bodies = [m.body for m in app.query(tui.ChatMessage)]
+            assert any(f"step {last - 1}" in b for b in bodies)
+            assert not any(b.endswith("step 0") for b in bodies)
+            app.exit()
+
+    _run(scenario())

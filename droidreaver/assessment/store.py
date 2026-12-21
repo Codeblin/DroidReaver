@@ -36,7 +36,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 from droidreaver.assessment.depth import AREAS, EVIDENCE_REQUIRED, CoverageStatus
 from droidreaver.assessment.models import (
@@ -612,12 +612,36 @@ class SessionState:
         with self._tx() as c:
             return self._append_event(c, event)
 
-    def events(self, *, action: str | None = None, limit: int | None = None) -> list[Event]:
-        where = ""
+    def events(
+        self,
+        *,
+        action: str | None = None,
+        limit: int | None = None,
+        since_seq: int | None = None,
+        exclude_actions: Sequence[str] | None = None,
+    ) -> list[Event]:
+        """Events ordered by ``seq``.
+
+        ``since_seq`` keeps only events at or after that sequence number (used to
+        read just the current run instead of the whole history). ``exclude_actions``
+        drops noisy high-volume rows (e.g. ``model.call``) that are counted elsewhere.
+        ``limit`` returns the most recent matching rows (a bounded tail), still in
+        ascending ``seq`` order. These keep the live view's per-tick read bounded so a
+        long run never re-reads a growing event table every refresh.
+        """
+        clauses: list[str] = []
         args: list[Any] = []
         if action:
-            where = " WHERE action = ?"
+            clauses.append("action = ?")
             args.append(action)
+        if since_seq is not None:
+            clauses.append("seq >= ?")
+            args.append(since_seq)
+        if exclude_actions:
+            excl = list(exclude_actions)
+            clauses.append(f"action NOT IN ({', '.join('?' for _ in excl)})")
+            args.extend(excl)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         sql = f"SELECT * FROM events{where} ORDER BY seq"
         if limit:
             sql = f"SELECT * FROM (SELECT * FROM events{where} ORDER BY seq DESC LIMIT ?) ORDER BY seq"
@@ -635,6 +659,46 @@ class SessionState:
             )
             for r in self._conn.execute(sql, args)
         ]
+
+    def last_event(self, action: str, *, since_seq: int | None = None) -> Event | None:
+        """The most recent event with ``action`` (optionally at or after ``since_seq``),
+        read as a single row. Lets the live view find the current run's boundaries
+        without loading the whole table."""
+        clauses = ["action = ?"]
+        args: list[Any] = [action]
+        if since_seq is not None:
+            clauses.append("seq >= ?")
+            args.append(since_seq)
+        sql = f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY seq DESC LIMIT 1"
+        r = self._conn.execute(sql, args).fetchone()
+        if r is None:
+            return None
+        return Event(
+            session_id=r["session_id"],
+            actor=r["actor"],
+            action=r["action"],
+            result=r["result"],
+            correlation_id=r["correlation_id"],
+            data=json.loads(r["data_json"]),
+            ts=r["ts"],
+            seq=r["seq"],
+        )
+
+    def count_events(
+        self, action: str, *, since_seq: int | None = None, actor: str | None = None
+    ) -> int:
+        """How many events match, as a COUNT (no rows loaded). Used to tally high-volume
+        actions like ``model.call`` for the live step counter."""
+        clauses = ["action = ?"]
+        args: list[Any] = [action]
+        if since_seq is not None:
+            clauses.append("seq >= ?")
+            args.append(since_seq)
+        if actor is not None:
+            clauses.append("actor = ?")
+            args.append(actor)
+        sql = f"SELECT COUNT(*) FROM events WHERE {' AND '.join(clauses)}"
+        return int(self._conn.execute(sql, args).fetchone()[0])
 
     # -- artifacts -----------------------------------------------------------
 
