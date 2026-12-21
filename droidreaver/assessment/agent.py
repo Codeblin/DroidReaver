@@ -140,6 +140,7 @@ DYNAMIC_TOOLS = (
     "console.setup_frida",
     "console.ready",
     "arsenal.run_dynamic",
+    "arsenal.console",
 )
 # Network egress (B4/B6), offered only when the scope authorizes a network (in-scope hosts).
 # Consequential and host-scoped: every call is approval-gated and refused outside program scope.

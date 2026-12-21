@@ -84,6 +84,47 @@ AGENT_RUNNABLE_DYNAMIC: dict[str, dict[str, Any]] = {
 }
 
 
+# The interactive-console form of the dynamic tools (``arsenal.console``). Where
+# ``arsenal.run_dynamic`` injects one authored script and waits, this drives the tool's own
+# interactive REPL: the agent issues a bounded *sequence of console commands*, they are fed to
+# the live session over stdin, and the transcript is captured. This is the "Frida in any form -
+# scripting + console" capability (priority item 1); the same profile shape extends to every
+# dynamic tool, so objection/medusa reuse one audited path.
+#
+# Each profile says how to launch the tool in REPL mode (``launch`` argv, with {package}/{device}
+# bound from scope), an optional ``prelude`` of commands run first (e.g. Frida's %resume after a
+# spawn) and an ``exit_cmd`` appended so the session ends cleanly at the end of the batch. Nothing
+# here is a shell: ``launch`` is a fixed argv template and the commands go to the tool's own REPL
+# on stdin, never to a shell. A live session has no natural exit, so (like run_dynamic) the run is
+# time-boxed and the window elapsing is the expected end.
+CONSOLE_PROFILES: dict[str, dict[str, Any]] = {
+    "frida": {
+        "risk": "interactive Frida instrumentation of the in-scope app on an authorized device",
+        "needs_device": True,
+        "launch": ("-U", "-f", "{package}", "-q"),
+        "prelude": ("%resume",),
+        "exit_cmd": "exit",
+    },
+    "objection": {
+        "risk": "interactive runtime exploration of the in-scope app on an authorized device",
+        "needs_device": True,
+        "launch": ("-g", "{package}", "explore"),
+        "prelude": (),
+        "exit_cmd": "exit",
+    },
+    "medusa": {
+        "risk": "interactive Frida-based instrumentation of the in-scope app on an authorized device",
+        "needs_device": True,
+        "launch": ("-f", "{package}"),
+        "prelude": (),
+        "exit_cmd": "exit",
+    },
+}
+
+MAX_CONSOLE_COMMANDS = 50
+CONSOLE_CMD_MAX = 512
+
+
 def _resolve(tool_name: str) -> tuple[list[str], dict[str, str]]:
     """Resolve an installed arsenal tool to an argv prefix and run environment."""
     from droidreaver.config import default_config_path, load_config
@@ -125,6 +166,7 @@ def _list(ctx: ToolContext, params: dict) -> ToolOutcome:
             "installed": _installed(name),
             "agent_runnable": name in AGENT_RUNNABLE,
             "agent_runnable_dynamic": name in AGENT_RUNNABLE_DYNAMIC,
+            "agent_console": name in CONSOLE_PROFILES,
         }
         tools.append(entry)
         by_category[tool.category] = by_category.get(tool.category, 0) + 1
@@ -135,6 +177,7 @@ def _list(ctx: ToolContext, params: dict) -> ToolOutcome:
 
     runnable = sorted(n for n in AGENT_RUNNABLE if _in_cat(n))
     runnable_dynamic = sorted(n for n in AGENT_RUNNABLE_DYNAMIC if _in_cat(n))
+    console = sorted(n for n in CONSOLE_PROFILES if _in_cat(n))
     summary = (
         f"{len(tools)} arsenal tool(s)"
         + (f" in category {category!r}" if category else "")
@@ -142,11 +185,14 @@ def _list(ctx: ToolContext, params: dict) -> ToolOutcome:
         + (", ".join(runnable) if runnable else "none")
         + ". Run with arsenal.run_dynamic (consequential, on the in-scope target): "
         + (", ".join(runnable_dynamic) if runnable_dynamic else "none")
+        + ". Drive interactively with arsenal.console (consequential): "
+        + (", ".join(console) if console else "none")
         + "."
     )
     return ToolOutcome(summary=summary, data={"tools": tools, "by_category": by_category,
                                               "agent_runnable": sorted(AGENT_RUNNABLE),
-                                              "agent_runnable_dynamic": sorted(AGENT_RUNNABLE_DYNAMIC)})
+                                              "agent_runnable_dynamic": sorted(AGENT_RUNNABLE_DYNAMIC),
+                                              "agent_console": sorted(CONSOLE_PROFILES)})
 
 
 def _substitute(token: str, values: dict[str, str | None]) -> str:
@@ -309,6 +355,64 @@ def _run_dynamic(ctx: ToolContext, params: dict) -> ToolOutcome:
     return _bundle(ctx, tool_name, proc, params.get("args", ""), work, out_dir, time_box_ok=True)
 
 
+def _parse_commands(params: dict) -> list[str]:
+    """The console commands to feed the live REPL: a newline-separated string, one command per
+    line. Blank lines are dropped; the count and each line are bounded."""
+    raw = params.get("commands", "") or ""
+    commands = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not commands:
+        raise ToolFailure("console needs commands=<one console command per line>",
+                          ErrorCategory.INVALID_PARAMS)
+    if len(commands) > MAX_CONSOLE_COMMANDS:
+        raise ToolFailure(f"too many console commands ({len(commands)} > {MAX_CONSOLE_COMMANDS})",
+                          ErrorCategory.INVALID_PARAMS)
+    for c in commands:
+        if len(c) > CONSOLE_CMD_MAX:
+            raise ToolFailure(f"a console command exceeds {CONSOLE_CMD_MAX} characters",
+                              ErrorCategory.INVALID_PARAMS)
+    return commands
+
+
+def _console(ctx: ToolContext, params: dict) -> ToolOutcome:
+    """Drive a dynamic tool's interactive REPL with a bounded sequence of agent-issued console
+    commands. Consequential: the gateway only reaches this handler after approval (or lab-auto).
+    The {package} and {device} come from scope, never from free-form input, and the commands go to
+    the tool's own REPL on stdin, never to a shell. Like run_dynamic, a live session has no natural
+    exit, so the run is time-boxed and the window elapsing is the expected end."""
+    tool_name = params["tool"]
+    profile = CONSOLE_PROFILES.get(tool_name)
+    if profile is None:
+        raise ToolFailure(
+            f"{tool_name!r} has no interactive console. arsenal.console drives: "
+            f"{', '.join(sorted(CONSOLE_PROFILES))}.",
+            ErrorCategory.POLICY_DENIED,
+        )
+    commands = _parse_commands(params)
+
+    device = str(params.get("device") or "").strip()
+    if profile.get("needs_device") and not device:
+        raise ToolFailure(f"{tool_name} console needs device=<authorized serial>",
+                          ErrorCategory.INVALID_PARAMS)
+    package = ctx.session.scope.package_name
+
+    work = ctx.state.dir / "work" / ctx.invocation_id
+    out_dir = work / "out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exe, env = _resolve(tool_name)
+    values = {"package": package, "device": device or None, "out": str(out_dir)}
+    launch = [_substitute(tok, values) for tok in profile["launch"]]
+    argv = [*exe, *launch]
+
+    # The REPL reads these lines from stdin and exits at EOF: prelude (e.g. %resume), then the
+    # agent's commands, then a clean exit. The whole script is recorded as evidence.
+    script_lines = [*profile.get("prelude", ()), *commands, profile["exit_cmd"]]
+    stdin_data = "\n".join(script_lines) + "\n"
+    args_str = " ".join(launch) + "\n[console input]\n" + "\n".join(script_lines)
+
+    proc = run_argv(argv, timeout_s=ctx.timeout_s, cwd=work, env=env, stdin_data=stdin_data)
+    return _bundle(ctx, tool_name, proc, args_str, work, out_dir, time_box_ok=True)
+
+
 register(ToolSpec(
     name="arsenal.list",
     version=VERSION,
@@ -365,6 +469,35 @@ register(ToolSpec(
         "script": ParamSpec("artifact", required=False,
                            description="An agent-authored script artifact (from script.write) to expose as {script}"),
         "apk": ParamSpec("artifact", required=False, description="An APK artifact to expose as {apk}"),
+    },
+    timeout_s=DYNAMIC_RUN_TIMEOUT_S,
+))
+
+register(ToolSpec(
+    name="arsenal.console",
+    version=VERSION,
+    description=(
+        "Drive a dynamic tool's INTERACTIVE CONSOLE against the in-scope target app on an authorized "
+        "device: frida (the Frida REPL - evaluate JS against the live process), objection or medusa. "
+        "Where arsenal.run_dynamic injects one authored script and waits, this issues your own console "
+        "commands and captures the responses, so you can explore and prove things turn by turn. "
+        "CONSEQUENTIAL: calling it does not run it - the call is queued for operator approval "
+        "(auto-approved in a lab-auto session). Pass commands=<one console command per line>; they are "
+        "fed to the live REPL in order and the transcript is stored as an artifact. The target package "
+        "and device are bound to the session scope, so you cannot touch anything outside it. A live "
+        f"session has no natural exit, so the run is time-boxed to {DYNAMIC_RUN_TIMEOUT_S:.0f}s; trigger "
+        "the code path you want to observe within the window (for example device.start_activity) and read "
+        "the captured transcript afterwards. Example (frida): commands=\"Java.perform(function(){ var M = "
+        "Java.use('com.target.Flag'); console.log(M.key.value); });\""
+    ),
+    risk=Risk.CONSEQUENTIAL,
+    lab_auto=True,
+    handler=_console,
+    params={
+        "tool": ParamSpec("str", description="Console tool from arsenal.list: frida, objection or medusa"),
+        "device": ParamSpec("device", description="Serial of a device authorized in the session scope"),
+        "commands": ParamSpec("str",
+                              description="Console commands, one per line, fed to the live REPL in order"),
     },
     timeout_s=DYNAMIC_RUN_TIMEOUT_S,
 ))

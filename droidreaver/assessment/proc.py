@@ -62,7 +62,15 @@ def run_argv(
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
     max_output_chars: int = MAX_OUTPUT_CHARS,
+    stdin_data: str | None = None,
 ) -> ProcResult:
+    """Run ``argv`` under a timeout, output captured and capped, the whole tree killed on expiry.
+
+    ``stdin_data``: when given, the string is written to the process's stdin (and the pipe
+    closed), so an interactive REPL-style tool driven line by line (e.g. a Frida/objection
+    console fed a bounded sequence of commands) reads it and exits at EOF. When ``None`` the
+    child gets no stdin (``DEVNULL``), the original one-shot behaviour.
+    """
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
         raise TypeError("argv must be a non-empty list of strings")
     if timeout_s <= 0:
@@ -75,7 +83,7 @@ def run_argv(
     start = time.monotonic()
     proc = subprocess.Popen(
         argv,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         cwd=str(cwd) if cwd else None,
@@ -83,8 +91,9 @@ def run_argv(
         shell=False,
         **kwargs,
     )
+    feed = stdin_data.encode("utf-8", "replace") if stdin_data is not None else None
     try:
-        out, err = proc.communicate(timeout=timeout_s)
+        out, err = proc.communicate(input=feed, timeout=timeout_s)
         timed_out = False
     except subprocess.TimeoutExpired:
         _kill_tree(proc)

@@ -212,6 +212,21 @@ def test_run_argv_refuses_shell_strings() -> None:
         run_argv([sys.executable, "-V"], timeout_s=0)
 
 
+def test_run_argv_feeds_stdin_to_a_repl_like_tool() -> None:
+    # A REPL that echoes each line it reads from stdin and exits at EOF, like an interactive
+    # console driven by a bounded sequence of commands.
+    repl = "import sys\nfor line in sys.stdin:\n    print('>>', line.rstrip())\n"
+    r = run_argv([sys.executable, "-c", repl], timeout_s=30, stdin_data="a\nb\nc\n")
+    assert r.ok
+    assert r.stdout.splitlines() == [">> a", ">> b", ">> c"]
+
+
+def test_run_argv_without_stdin_gets_no_input() -> None:
+    # Default (one-shot) behaviour: the child's stdin is empty, so reading it yields nothing.
+    r = run_argv([sys.executable, "-c", "import sys; print(len(sys.stdin.read()))"], timeout_s=30)
+    assert r.ok and r.stdout.strip() == "0"
+
+
 # -- JADX code tools ---------------------------------------------------------------------
 
 FAKE_JADX = textwrap.dedent(
