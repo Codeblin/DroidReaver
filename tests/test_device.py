@@ -165,3 +165,65 @@ def test_restart_frida_server_uses_adbd_root_without_su():
     started = [c.args[0] for c in mock_run.call_args_list]
     assert any("frida-server" in " ".join(cmd) for cmd in started)
     assert not any("su" in cmd for cmd in started)
+
+
+def test_frida_start_strategies_detach_io_so_adb_shell_returns():
+    # Every root start strategy must detach stdin/stdout/stderr and background frida-server, so
+    # `adb shell` returns instead of blocking on the open pipe (the engage dynamic-phase hang).
+    from droidreaver.device import _root_frida_start_strategies
+
+    strategies = _root_frida_start_strategies("/data/local/tmp/frida-server")
+    assert strategies
+    for strat in strategies:
+        cmd = strat[-1]  # the shell command string passed to su -c
+        assert ">/dev/null" in cmd and "2>&1" in cmd and "</dev/null" in cmd, cmd
+        assert cmd.rstrip().endswith("&"), cmd
+
+
+def test_restart_frida_server_bounds_every_adb_call():
+    # No adb call in the frida-start path may be unbounded, or the agent run can hang forever.
+    cfg = {"settings": {"adb_path": "adb"}}
+    rooted = FridaServerStatus(running=True, user="root", device_rooted=True)
+    with patch("droidreaver.device.adb_path", return_value="adb"), \
+         patch("droidreaver.device.try_adb_root", return_value=False), \
+         patch("droidreaver.device.device_has_su", return_value=True), \
+         patch("droidreaver.device._kill_frida_server"), \
+         patch("droidreaver.device.ensure_frida_tcp_forward", return_value="127.0.0.1:27042"), \
+         patch("droidreaver.device.run_cmd") as mock_run, \
+         patch("droidreaver.device.frida_server_status", side_effect=[rooted, rooted, rooted]):
+        restart_frida_server(cfg)
+    assert mock_run.call_args_list
+    for c in mock_run.call_args_list:
+        assert c.kwargs.get("timeout"), f"unbounded run_cmd in frida start path: {c}"
+
+
+def test_no_unbounded_adb_run_cmd_in_device_and_bypass():
+    # Regression guard: every adb/frida run_cmd in these modules must pass a hard timeout, so a
+    # stuck device call can never hang (and leave) an uncancellable agent run.
+    import pathlib
+    import re
+
+    import droidreaver.device as _d
+
+    targets = [pathlib.Path(_d.__file__), pathlib.Path(_d.__file__).parent / "bypass.py"]
+    unbounded = []
+    for path in targets:
+        src = path.read_text(encoding="utf-8").splitlines()
+        i = 0
+        while i < len(src):
+            if re.search(r"\brun_cmd\(", src[i]):
+                depth = 0
+                j = i
+                buf = []
+                while j < len(src):
+                    buf.append(src[j])
+                    depth += src[j].count("(") - src[j].count(")")
+                    if depth <= 0:
+                        break
+                    j += 1
+                if "timeout" not in "\n".join(buf):
+                    unbounded.append(f"{path.name}:{i + 1}")
+                i = j + 1
+            else:
+                i += 1
+    assert not unbounded, f"unbounded run_cmd (adb can hang the run): {unbounded}"

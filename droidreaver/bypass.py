@@ -24,7 +24,7 @@ from droidreaver.device import (
 from droidreaver.medusa_modules import MEDUSA_ROOT_SPEC, medusa_install_dir, resolve_bypass_script
 from droidreaver.registry import get_tool
 from droidreaver.runtime import RunError, build_run_env, resolve_executable
-from droidreaver.utils import run_cmd, which
+from droidreaver.utils import PROBE_CMD_TIMEOUT, run_cmd, which
 
 console = Console()
 
@@ -137,7 +137,8 @@ def _list_apps_frida(config: dict, serial: str | None) -> list[AndroidApp]:
     env = build_run_env(config)
     exe = resolve_executable(config, get_tool("frida-tools"), "frida-ps")[0]
     argv = [exe, "-D", serial, "-ai"] if serial else [exe, "-Uai"]
-    result = run_cmd(argv, env=env)
+    # frida-ps connects to frida-server on the device; bound it so an unreachable server can't hang.
+    result = run_cmd(argv, env=env, timeout=PROBE_CMD_TIMEOUT)
     if result.returncode != 0:
         return []
     return _parse_frida_ps_apps(result.stdout or "")
