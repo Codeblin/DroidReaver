@@ -104,7 +104,7 @@ This is the biggest new surface and the biggest safety jump. See §5.
 
 ### 3.6 Lab auto mode on by default
 
-**Today:** `lab_auto` defaults `False`; `assess`/`engage` require `--lab-auto`; simple pentest mode (#43) turns it on.
+**Today:** `lab_auto` defaults `False`; `engage` turns it on when a device is given.
 
 **Change:** Default **on** for interactive engagements where a device is in scope, with a one-time scope confirmation at init (the existing `confirmed_at` already anchors the pre-approval). Expose `--no-lab-auto` to get the per-action approval path back. Auto mode pre-approves **device actions against in-scope targets**; it should **not** silently cover binary patching or cross-package/out-of-scope actions (those stay queued) — that's the guardrail that keeps "autonomous" from meaning "unbounded." (Arsenal installs run freely.) (See §5.)
 
@@ -233,7 +233,7 @@ Each slice keeps manual workflows working, ships with tests, and is usable on it
   - Skill authoring is a running workstream, not a single slice: each build slice that unlocks a tool (M9.1 static, M9.2 console, M9.3 dynamic, M9.5 binary) ships the skill(s) that teach it, so capability and know-how land together.
 - **M9.4 — Reasoning visibility.** `Response.reasoning`, per-provider capture, reasoning record, live-view + report narrative. *Gate: a run's reasoning is persisted, redacted, and rendered as prose.*
 - **M9.5 — Binary analysis + patching.** `binary.decompile` (Ghidra/radare2/ILSpy/Hermes — add registry entries), `binary.patch` emitting a signed artifact, operator-gated. *Gate: patch a sample `.so`/smali, rebuild, sign, verify; patch stays gated in lab auto.*
-- **M9.6 — Expandable coverage + soft gate + uncapped delegation fix.** Session-local areas, agent-proposed areas, soft finish gate, worker budget from uncapped pool, spend heartbeat. *Gate: uncapped `assess --workers 2` runs; areas extend; soft gate advises not blocks.*
+- **M9.6 — Expandable coverage + soft gate + uncapped delegation fix.** Session-local areas, agent-proposed areas, soft finish gate, worker budget from uncapped pool, spend heartbeat. *Gate: uncapped `engage --workers 2` runs; areas extend; soft gate advises not blocks.*
 - **M9.7 — Localhost web dashboard.** Stdlib `http.server` + SSE (no new deps), static-page front-end, over the same event store; live reasoning/actions/findings/coverage/budget stream, in-browser approvals, end-of-run report download. Builds on M9.4 (reasoning must be captured first). **Parity requirement: everything in the terminal view is visible here.** *Gate: watch a full run in the browser; every terminal-view field present; approve an action from it; download the report; terminal `watch` still works.*
 
 M9.2 and M9.3 are the heart; M9.0 is safe to land first and unblocks everything. M9.4 (reasoning capture) is a prerequisite for M9.7 (the dashboard that shows it) — worth pulling earlier if the dashboard is a priority.

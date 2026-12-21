@@ -330,15 +330,15 @@ droidreaver console               # resume device + target workflow
 | `droidreaver config` | Show `droidreaver.toml` |
 | `droidreaver config set <key> <value>` | Update a setting |
 
-### AI-assisted static assessment (preview)
+### AI-assisted assessment (preview)
 
-Read-only static analysis of an APK you are authorized to test, by a model you configure. Tool results about the APK, redacted for secrets, are sent to that provider; see [THREAT_MODEL.md](THREAT_MODEL.md#model-provider-data).
+Analysis of an app you are authorized to test, by a model you configure: static by default, with device and network tools only for the devices and hosts you name. Tool results are sent to that provider as-is unless you pass `--mask-provider`; see [THREAT_MODEL.md](THREAT_MODEL.md#model-provider-data).
 
 | Command | Description |
 |---------|-------------|
 | `droidreaver agent setup` | Write the `[agent]` config: provider (`zai`, `anthropic`, `openai`, `openrouter`, `local`, `openai-compatible`), model and prices (known Z.ai and Anthropic prices are filled in for you to check; `local` is priced at 0 and needs no key); names the API key environment variable |
 | `droidreaver session model-check [ID]` | Show the provider's capabilities, refuse (without sending) when they would stop a run, then send one fixed prompt to check the key and pricing |
-| `droidreaver assess <apk> --package <id> --authorized-by <who> --budget-usd 0.50` | Create a session, run the agent and write a Markdown report in one go |
+| `droidreaver engage -t <apk or package>` | The one run command: create a session, run the agent and write the report. Its flags decide the rest, see below |
 | `droidreaver session show / run / budget / report / stop [ID]` | Step-by-step control; without an ID they use the latest session |
 | `droidreaver session run [ID] --workers 3 --parallel 2` | Let the agent delegate tasks to up to 3 workers, at most 2 running at the same time |
 | `droidreaver session pause [ID]` | Pause a running session from another terminal; the agent and its workers stop at their next step |
@@ -355,6 +355,19 @@ Read-only static analysis of an APK you are authorized to test, by a model you c
 | `droidreaver session poc add f-... --title "..." --purpose "..." --expected "..." --steps "..." [--attach FILE]` | Record a proof of concept for a finding: what to do and what should happen |
 | `droidreaver session poc result p-... --outcome succeeded --observed "..." --attach FILE` | Record what happened when you ran it (succeeded, failed, inconclusive); a success needs evidence |
 | `droidreaver session poc list [f-...]` / `session poc show p-...` | List PoC records with their latest result, or show one with every result |
+
+`engage` takes the model, budget and authorizer from `agent setup`; everything else is a flag (`droidreaver engage --help` lists all):
+
+| Flag | Effect |
+|------|--------|
+| `-t app.apk` / `-t com.example.app -d SERIAL` | Target an APK file, or an app installed on the device |
+| `-d SERIAL` (repeatable) / `-d auto` | Allow a device, or the only one connected. In-scope device actions then run without asking; `--no-lab` queues each for approval. Without `-d` the run is static |
+| `--lab-host HOST`, `--exclude HOST`, `--also-package ID` | Widen or limit the scope (repeatable); no network by default |
+| `-i "text"`, `-I rules.md` | Instructions for the agent |
+| `--basic`, `--extended` (default), `--deep` | Depth |
+| `-b 0.50` or `--max-tokens N`, `--max-steps`, `-w`, `-p` | Budget, steps, workers and how many run at once |
+| `-o report.pdf` / `-o report.md` | Password-locked PDF (default) or plain Markdown |
+| `--plain -y --no-redact-report` | Unattended run: no live view, no questions |
 
 The agent links observations into findings (hypothesis, confirmed, inconclusive, rejected, duplicate). It may confirm a finding only when the cited evidence demonstrates it. It may suggest a severity, shown as an unverified suggestion, but never sets the final severity or a CVSS vector: take its suggestion over with `--use-suggested-severity`, replace it with `--severity`, or remove it with `--clear-suggestion`. Every finding stays unreviewed and the report stays a draft until a tester reviews it with `session review`. Each review is a new revision in the finding's history with your reason; if the agent revises a reviewed finding later, it is unreviewed again. CVSS vectors are syntax-checked and shown as written; DroidReaver does not compute scores.
 

@@ -102,7 +102,7 @@ def test_watch_once_prints_the_view(env, tmp_path: Path, monkeypatch) -> None:
     store, apk, script = env
     _finish_script(script)
     monkeypatch.chdir(tmp_path)
-    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "500000", "--yes")
+    r = _cli("engage", "-t", str(apk), "--authorized-by", "lab", "--max-tokens", "500000", "-w", "0", "--yes")
     assert r.exit_code == 0, r.output
     [sid_] = store.list_ids()
     with store.open(sid_) as st:

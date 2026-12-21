@@ -41,7 +41,7 @@ In the target architecture this entire codebase is the **Existing DroidReaver Co
 ## 3. Migration hazards and conflicts
 
 1. **"Profile" naming collision.** `droidreaver profile` / `up --profile` already means tool bundles (`minimal`, `dynamic`, `static`, `traffic`, `scanners`, `full`). Basic/Extended/Deep must be called **depth** (`--depth`) everywhere, never "profile".
-2. **Dynamic command registration.** `cli._register_tool_runners` turns registry tool names and aliases into CLI commands. New commands (`pentest`, `session`, `findings`, `report`, ...) must be added to `runtime.RESERVED_COMMANDS` and must not collide with tool aliases.
+2. **Dynamic command registration.** `cli._register_tool_runners` turns registry tool names and aliases into CLI commands. New commands (`engage`, `session`, `findings`, `report`, ...) must be added to `runtime.RESERVED_COMMANDS` and must not collide with tool aliases.
 3. **Tools are not importable libraries.** Tools such as Androguard are installed into separate venvs / the install dir, not the main interpreter. In-process manifest parsing needs either a new core dependency or a call out to apktool (requires Java).
 4. **Unrestricted execution in the console.** `console.py` exposes `do_adb`, `do_adbshell` and `do_run`. These stay manual-only and must never be part of the agent interface.
 5. **State-changing device operations.** `relax_selinux`, `try_adb_root`, `push_frida_server`, `restart_frida_server`, the console proxy setter, `force_stop_app` / `launch_app` and bypass injection change device state. They must be classified as consequential and require approval before any agent use.
@@ -1000,3 +1000,12 @@ The direction after the dynamic-arsenal work, set by sst and superseding the old
 - The withdrawn "offline self-PoC runner" note (§37) is replaced by "run the required live method."
 
 **Item 1 first increment (in progress on `feat/...`):** give the agent Frida in any form within the current safety model — route through the gateway as a consequential, approval-gated dynamic action; a bounded attach → inject → capture → detach runner for script injection, plus a bridge to the interactive Frida console; captured output stored as a session artifact and citable as evidence. Designed so the other dynamic tools reuse the same path. Report back early with the approach before going deep.
+
+## 41. `engage` is the only run command (sst 2026-12-21)
+
+`assess` and `pentest` are removed; `engage` does what its flags, scope and instructions say. `session ...` and `agent setup` stay. Earlier sections keep the old names as history; `MIGRATING.md` maps the flags.
+
+- **Taken over by `engage`:** `--package`, `--also-package`, `--lab-host`, `--exclude`, `--note`, repeatable `--device`, `-d auto` (from `pentest`, now explicit: a connected device is never used unless asked for, because a device turns on lab auto mode), Markdown output with `-o x.md`, and `--redact-report` / `--no-redact-report` for unattended runs.
+- **Fixed on the way:** `-o x.md` was ignored when a browser was installed (a PDF went to the current folder); other extensions are now refused. The start panel said secrets were redacted before sending, which has not been the default since §38; it now says what is sent. `THREAT_MODEL.md` said the PDF password is never stored; it is, since #61.
+- **Different from `assess`:** 3 workers, 2 at a time, by default; the default report is the locked PDF.
+- **Not tested:** a live provider run, a real device, Windows.

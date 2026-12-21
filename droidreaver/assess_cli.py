@@ -1,9 +1,10 @@
-"""One-command assessment flow and guided model setup.
+"""The run command (`engage`) and guided model setup.
 
-``droidreaver assess`` chains the session commands (init, run, report) for the
-common case. ``droidreaver agent setup`` writes the ``[agent]`` config section.
-The ``droidreaver session ...`` commands stay available for step-by-step use;
-nothing here bypasses their confirmations, scope checks or budget rules.
+``droidreaver engage`` chains the session commands (init, run, report) and is the
+only command that does so; its flags decide scope, depth, budget and output.
+``droidreaver agent setup`` writes the ``[agent]`` config section. The
+``droidreaver session ...`` commands stay available for step-by-step use; nothing
+here bypasses their scope checks or budget rules.
 """
 
 from __future__ import annotations
@@ -18,8 +19,7 @@ import click
 from rich.markup import escape
 from rich.panel import Panel
 
-from droidreaver.assessment.models import DEFAULT_DEPTH, Depth
-from droidreaver.session_cli import console, session_init, session_report, session_run
+from droidreaver.session_cli import console, session_init, session_run
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -53,12 +53,10 @@ def _provider_ready(budget_usd: str | None) -> None:
         sys.exit(2)
 
 
-
-
 def _read_manifest_basics(apk: Path) -> tuple[str | None, str | None]:
     """Best-effort (package, version_name) read straight from the APK manifest.
 
-    Used to pre-fill the pentest scope so the operator rarely types --package.
+    Used to fill in the scope so the operator rarely types --package.
     The operator still confirms the package before anything runs; a filename or
     manifest never silently authorizes a target.
     """
@@ -77,125 +75,29 @@ def _read_manifest_basics(apk: Path) -> tuple[str | None, str | None]:
     return (rec.get("package") or None), (str(version) if version is not None else None)
 
 
-def _one_connected_device(package: str | None) -> tuple[str | None, bool, str]:
-    """A single connected adb device to offer for the run, if there is exactly one.
+def _resolve_devices(devices: tuple[str, ...]) -> tuple[str, ...]:
+    """The device serials in scope: duplicates dropped, ``auto`` replaced by the one connected device.
 
-    Returns (serial, app_installed, note). serial is None when there is not
-    exactly one device (then the operator passes --device). Never raises: a
-    missing or broken adb just means no device is offered.
+    Devices are only ever used when named (or asked for with ``auto``), because a device in
+    scope turns on lab auto mode.
     """
+    devices = tuple(dict.fromkeys(devices))
+    if "auto" not in devices:
+        return devices
+    if len(devices) > 1:
+        raise click.UsageError("--device auto cannot be combined with a named device")
     from droidreaver.config import load_config
-    from droidreaver.device import list_devices, list_installed_packages
+    from droidreaver.device import DeviceError, list_devices
 
     try:
-        cfg = load_config()
-        serials = list_devices(cfg)
-    except Exception:  # noqa: BLE001 - no adb, no device: static-only run
-        return None, False, ""
+        serials = list_devices(load_config())
+    except (DeviceError, OSError) as e:
+        raise click.UsageError(f"--device auto: could not list devices: {e}") from None
     if len(serials) != 1:
-        note = (f"{len(serials)} devices connected; name one with --device" if serials
-                else "no device connected; static-only run")
-        return None, False, note
-    serial = serials[0]
-    installed = False
-    if package:
-        try:
-            installed = package in list_installed_packages(cfg, serial, query=package)
-        except Exception:  # noqa: BLE001
-            installed = False
-    return serial, installed, ""
-
-
-@click.command("assess")
-@click.argument("apk", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--package", "package_name", required=True, help="Authorized application ID, e.g. com.example.app")
-@click.option("--authorized-by", required=True, help="Who authorized this test (person, ticket or program)")
-@click.option("--note", default="", help="Authorization reference or rules of engagement")
-@click.option("--device", "devices", multiple=True,
-              help="Authorized device or emulator serial (repeatable); enables read-only device tools")
-@click.option("--lab-host", "lab_hosts", multiple=True,
-              help="In-scope backend host for active/network work (repeatable); e.g. api.example.com or "
-                   "*.example.com. Sets network to lab-only. Default: no network.")
-@click.option("--exclude", "exclusions", multiple=True,
-              help="Explicitly out-of-scope host (repeatable); an exclusion always wins over an in-scope match")
-@click.option("--depth", type=click.Choice([d.value for d in Depth]), default=DEFAULT_DEPTH.value,
-              show_default=True, help="Thoroughness intent; never changes scope")
-@click.option("--budget-usd", type=str, default=None, help="Money limit for model usage (USD); needs pricing")
-@click.option("--max-tokens", type=click.IntRange(min=1), default=None, help="Token limit for model usage")
-@click.option("--max-steps", type=click.IntRange(1, 200), default=40, show_default=True,
-              help="Maximum model calls by the agent")
-@click.option("--workers", "max_workers", type=click.IntRange(0, 8), default=0, show_default=True,
-              help="Workers the agent may delegate tasks to; 0 disables delegation")
-@click.option("--parallel", "max_parallel", type=click.IntRange(1, 4), default=1, show_default=True,
-              help="Workers that may run at the same time (with --workers)")
-@click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
-              help="Report file (default: <package>-<session>-report.md in the current folder)")
-@click.option("--allow-tool-install", "allow_tool_install", is_flag=True, default=False,
-              help="Let the agent install registry-vetted analysis/decoder tools (operator-approved "
-                   "per install; never device-mutating tooling). Off by default.")
-@click.option("--yes", "-y", "assume_yes", is_flag=True,
-              help="Confirm the scope and the data sent to the provider without prompting")
-@click.pass_context
-def assess(
-    ctx: click.Context,
-    apk: Path,
-    package_name: str,
-    authorized_by: str,
-    note: str,
-    devices: tuple[str, ...],
-    lab_hosts: tuple[str, ...],
-    exclusions: tuple[str, ...],
-    depth: str,
-    budget_usd: str | None,
-    max_tokens: int | None,
-    max_steps: int,
-    max_workers: int,
-    max_parallel: int,
-    output: Path | None,
-    allow_tool_install: bool,
-    assume_yes: bool,
-) -> None:
-    """Assess an authorized APK in one go: create a session, run the agent, write the report.
-
-    Same steps and confirmations as `session init`, `session run` and
-    `session report`. A run that stops early (budget, steps, Ctrl+C) still gets
-    a report; resume it with `droidreaver session run`.
-
-    \b
-    Example:
-      droidreaver assess app.apk --package com.example.app --authorized-by "ticket 42" --budget-usd 0.50
-      droidreaver assess app.apk --package com.example.app --authorized-by "lab" --device emulator-5554 --max-tokens 300000
-
-    With --device, the agent also gets device tools for that serial only: the
-    read-only tools run directly and the app-driving actions (start activity,
-    broadcast, provider query, run-as, backup) are queued for your approval. The
-    system probes the device first. The app must already be installed.
-    """
-    if budget_usd is None and max_tokens is None:
-        raise click.UsageError("set a budget with --budget-usd or --max-tokens")
-    _provider_ready(budget_usd)
-
-    console.rule("[bold cyan]1/3 Session")
-    sid = ctx.invoke(
-        session_init, apk=apk, package_name=package_name, authorized_by=authorized_by, note=note,
-        devices=devices, lab_hosts=lab_hosts, exclusions=exclusions, depth=depth, budget_usd=budget_usd,
-        max_tokens=max_tokens, allow_tool_install=allow_tool_install, assume_yes=assume_yes,
-    )
-
-    console.rule("[bold cyan]2/3 Agent run")
-    try:
-        ctx.invoke(session_run, session_id=sid, max_steps=max_steps, max_workers=max_workers,
-                   max_parallel=max_parallel, assume_yes=assume_yes)
-    except SystemExit as e:
-        if e.code not in (0, None):
-            console.print(f"Session [cyan]{sid}[/] was created but not run. Start it later with "
-                          f"[cyan]droidreaver session run {sid}[/].")
-            raise
-
-    console.rule("[bold cyan]3/3 Report")
-    if output is None:
-        output = Path.cwd() / f"{_SAFE_NAME.sub('_', package_name)}-{sid}-report.md"
-    ctx.invoke(session_report, session_id=sid, fmt="md", output=output)
+        found = f"{len(serials)} devices are connected ({', '.join(serials)})" if serials else "no device is connected"
+        raise click.UsageError(f"--device auto needs exactly one connected device, but {found}; "
+                               "name one with --device SERIAL, or leave --device out for a static run")
+    return (serials[0],)
 
 
 @click.command("engage")
@@ -206,7 +108,18 @@ def assess(
               help="Package already installed on the device, or a path to an APK file")
 @click.option("--demo", "demo", is_flag=True,
               help="Drive the live dashboard with scripted fake agents — no model, no device, no cost")
-@click.option("--device", "-d", "-device", "device", default=None, help="Authorized device/emulator serial")
+@click.option("--package", "package_override", default=None,
+              help="Application ID to authorize for an APK target (default: read from its manifest)")
+@click.option("--also-package", "also_packages", multiple=True,
+              help="Additional authorized application ID (repeatable); the agent may act on these too")
+@click.option("--device", "-d", "-device", "devices", multiple=True,
+              help="Authorized device/emulator serial (repeatable), or 'auto' for the one connected device. "
+                   "Without it the run is static and no device is touched")
+@click.option("--lab-host", "lab_hosts", multiple=True,
+              help="In-scope backend host for active/network work (repeatable); e.g. api.example.com or "
+                   "*.example.com. Default: no network")
+@click.option("--exclude", "exclusions", multiple=True,
+              help="Explicitly out-of-scope host (repeatable); an exclusion always wins over an in-scope match")
 @click.option("--instruction", "-i", "-instruction", "instruction", default=None,
               help="A free-text instruction for the agent (e.g. \"ignore intents\")")
 @click.option("--instructions", "-I", "-instructions", "instructions_file",
@@ -217,6 +130,7 @@ def assess(
 @click.option("--deep", "-deep", "depth_flag", flag_value="deep", help="Deep depth")
 @click.option("--authorized-by", "-authorized-by", "authorized_by", default=None,
               help="Who authorized this test (default: saved by `agent setup`)")
+@click.option("--note", default="", help="Authorization reference, e.g. a ticket (kept in the scope and report)")
 @click.option("--budget-usd", "-b", "-budget-usd", "budget_usd", default=None,
               help="USD budget (default: saved by `agent setup`)")
 @click.option("--max-tokens", "-max-tokens", "max_tokens", type=click.IntRange(min=1), default=None,
@@ -229,7 +143,11 @@ def assess(
               help="Let the agent install registry-vetted analysis/decoder tools (approve each live in "
                    "the dashboard; never device-mutating tooling). Off by default.")
 @click.option("--output", "-o", "output", type=click.Path(dir_okay=False, path_type=Path), default=None,
-              help="Report file (default: <package>-<session>-report.pdf, password-locked)")
+              help="Report file: .pdf (password-locked) or .md (Markdown, unlocked). "
+                   "Default: <package>-<session>-report.pdf")
+@click.option("--redact-report/--no-redact-report", "redact_report", default=None,
+              help="Mask secrets and personal data in the report, or not, without asking at the end "
+                   "(default: ask in a terminal, otherwise not masked)")
 @click.option("--browser", "-browser", "browser", default=None, metavar="PATH",
               help="Browser to print the PDF with (default: DROIDREAVER_BROWSER, then an installed one)")
 @click.option("--plain", is_flag=True, help="No live view; show a spinner only")
@@ -242,11 +160,16 @@ def engage(
     ctx: click.Context,
     target: str | None,
     demo: bool,
-    device: str | None,
+    package_override: str | None,
+    also_packages: tuple[str, ...],
+    devices: tuple[str, ...],
+    lab_hosts: tuple[str, ...],
+    exclusions: tuple[str, ...],
     instruction: str | None,
     instructions_file: Path | None,
     depth_flag: str | None,
     authorized_by: str | None,
+    note: str,
     budget_usd: str | None,
     max_tokens: int | None,
     max_workers: int,
@@ -255,6 +178,7 @@ def engage(
     no_lab: bool,
     allow_tool_install: bool,
     output: Path | None,
+    redact_report: bool | None,
     browser: str | None,
     plain: bool,
     mask_provider: bool,
@@ -267,6 +191,8 @@ def engage(
       droidreaver engage --target com.dev.ai --device emulator-5544 --instruction "ignore intents" --basic
       droidreaver engage -t com.dev.ai -d emulator-5544 -I scope.md --extended
       droidreaver engage -t app.apk --deep
+      droidreaver engage -t app.apk -d auto --lab-host api.example.com
+      droidreaver engage -t app.apk --plain -y -o report.md --no-redact-report   (unattended)
       droidreaver engage --demo        (drive the dashboard with no model or device)
 
     Flags are GNU-style: a long --flag with a short alias (-t target, -d device,
@@ -276,8 +202,11 @@ def engage(
     --target is a package installed on the device (its APK is pulled off the
     device) or a path to an APK file. With a device, the agent gets the device
     tools and runs in lab auto mode (in-scope actions run without a per-action
-    prompt) unless -no-lab is given. Provider, model, budget and authorizer come
+    prompt) unless --no-lab is given. Provider, model, budget and authorizer come
     from `droidreaver agent setup`; engage errors if the model is not set.
+
+    A run that stops early (budget, steps, Ctrl+C) still gets a report; resume it
+    with `droidreaver session run`.
     """
     import tempfile
 
@@ -292,6 +221,9 @@ def engage(
                                "Or try --demo to drive the dashboard with no model or device.")
 
     _require_ui(plain)
+    if output is not None and output.suffix.lower() not in (".pdf", ".md"):
+        raise click.UsageError("--output must end in .pdf (password-locked) or .md (Markdown). For other formats "
+                               "run `droidreaver session report --format ...` afterwards")
 
     ensure_config()
     cfg = load_config()
@@ -304,34 +236,39 @@ def engage(
     depth = depth_flag or "extended"
 
     # Resolve the target: an existing file is an APK path; otherwise a package on the device.
+    devices = _resolve_devices(devices)
     apk_path: Path
     package_name: str
     target_path = Path(target)
     if target_path.is_file():
         apk_path = target_path
         pkg, version = _read_manifest_basics(apk_path)
-        if not pkg:
-            raise click.UsageError("could not read the package from the APK; this APK may be malformed")
-        package_name = pkg
+        if not (package_override or pkg):
+            raise click.UsageError("could not read the package from the APK; name it with --package")
+        package_name = package_override or pkg
+        if pkg and package_name != pkg:
+            console.print(f"[yellow]The APK's manifest says {escape(pkg)}, but the scope will authorize "
+                          f"{escape(package_name)} (--package).[/]")
     else:
         from droidreaver.assessment.models import PACKAGE_RE
 
         if not PACKAGE_RE.match(target):
             raise click.UsageError(f"-target {target!r} is neither an existing APK file nor a valid package name")
-        if not device:
+        if package_override and package_override != target:
+            raise click.UsageError("--package goes with an APK target; use --also-package to authorize more packages")
+        if not devices:
             raise click.UsageError(f"-target {target} is a package: add -device <serial> so its APK can be pulled, "
                                    "or pass an APK file path instead")
         from droidreaver.device import DeviceError, pull_base_apk
 
-        console.print(f"[dim]Pulling {escape(target)} from {escape(device)}…[/]")
+        console.print(f"[dim]Pulling {escape(target)} from {escape(devices[0])}…[/]")
         try:
-            apk_path = pull_base_apk(load_config(), target, Path(tempfile.mkdtemp(prefix="dr-engage-")), device)
+            apk_path = pull_base_apk(load_config(), target, Path(tempfile.mkdtemp(prefix="dr-engage-")), devices[0])
         except DeviceError as e:
             raise click.UsageError(str(e)) from None
         package_name = target
         _, version = _read_manifest_basics(apk_path)
 
-    devices = (device,) if device else ()
     lab_auto = bool(devices) and not no_lab
 
     authorized_by = authorized_by or agent_cfg.get("authorized_by")
@@ -357,7 +294,9 @@ def engage(
         instruction_text = instruction.strip()
 
     _engage_summary(target, apk_path, package_name, version, authorized_by, devices, lab_auto, depth,
-                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instruction_text)
+                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instruction_text,
+                    also_packages=also_packages, lab_hosts=lab_hosts, exclusions=exclusions, note=note,
+                    mask_provider=mask_provider)
     if not assume_yes:
         if not sys.stdin.isatty():
             console.print("[red]An engagement must be confirmed. Re-run interactively or pass -y.[/]")
@@ -367,8 +306,9 @@ def engage(
             sys.exit(1)
 
     sid = ctx.invoke(
-        session_init, apk=apk_path, package_name=package_name, authorized_by=authorized_by, note="",
-        devices=devices, lab_hosts=(), exclusions=(), depth=depth, budget_usd=budget_usd,
+        session_init, apk=apk_path, package_name=package_name, authorized_by=authorized_by, note=note,
+        also_packages=also_packages, devices=devices, lab_hosts=lab_hosts, exclusions=exclusions,
+        depth=depth, budget_usd=budget_usd,
         max_tokens=max_tokens, allow_tool_install=allow_tool_install, assume_yes=True, lab_auto=lab_auto, quiet=True,
     )
     if instruction_text:
@@ -387,7 +327,7 @@ def engage(
             raise
 
     _engage_end_summary(sid)
-    _engage_locked_report(ctx, sid, package_name, output, browser)
+    _engage_report(sid, package_name, output, browser, redact_report)
 
 
 def _engage_end_summary(sid: str) -> None:
@@ -410,11 +350,12 @@ def _ask_redact_report() -> bool:
     return click.confirm("Redact secrets and personal data from the report?", default=False)
 
 
-def _engage_locked_report(ctx: click.Context, sid: str, package_name: str, output: Path | None,
-                          browser: str | None) -> None:
-    """Write the report as a password-locked PDF (random password, shown once).
+def _engage_report(sid: str, package_name: str, output: Path | None, browser: str | None,
+                   redact_report: bool | None = None) -> None:
+    """Write the report as a password-locked PDF (random password), or as Markdown for a .md output.
 
-    Asks first whether to redact the report (default no → the full findings). Falls back
+    Unless ``redact_report`` says so already, asks first whether to redact the report
+    (default no → the full findings). Falls back
     to a Markdown report when no browser is available to print the PDF, or when pypdf is
     not installed, and says so.
     """
@@ -425,10 +366,11 @@ def _engage_locked_report(ctx: click.Context, sid: str, package_name: str, outpu
     from droidreaver.session_cli import _store
 
     stem = f"{_SAFE_NAME.sub('_', package_name)}-{sid}-report"
-    redact_secrets = _ask_redact_report()
+    redact_secrets = _ask_redact_report() if redact_report is None else redact_report
+    markdown = output is not None and output.suffix.lower() == ".md"
     kind_label = "redacted" if redact_secrets else "full (unredacted)"
     try:
-        browser_path = find_browser(browser)
+        browser_path = None if markdown else find_browser(browser)
     except PdfError:
         browser_path = None
 
@@ -436,9 +378,9 @@ def _engage_locked_report(ctx: click.Context, sid: str, package_name: str, outpu
     with store.open(sid) as state:
         report = for_audience(build_report(state), "internal", redact_secrets=redact_secrets)
 
-        # No browser (or PDF printing failed): write the report as unlocked Markdown.
+        # Asked for with -o x.md, or no browser (or PDF printing failed): unlocked Markdown.
         def _write_markdown(reason: str | None) -> None:
-            md_out = output if (output and output.suffix == ".md") else Path.cwd() / f"{stem}.md"
+            md_out = output if markdown else Path.cwd() / f"{stem}.md"
             md_out.write_text(render_markdown(report), encoding="utf-8")
             note = f"[yellow]{reason}[/] " if reason else ""
             console.print(f"{note}Report written to {md_out} [dim](Markdown, unlocked, {kind_label})[/].")
@@ -446,12 +388,15 @@ def _engage_locked_report(ctx: click.Context, sid: str, package_name: str, outpu
                                   data={"path": str(md_out), "format": "md", "redacted": redact_secrets,
                                         "redactions": report["redactions"]}))
 
+        if markdown:
+            _write_markdown(None)
+            return
         if browser_path is None:
             _write_markdown("No browser found to print a PDF, so the report is Markdown. "
                             "Install Edge/Chrome/Chromium for the password-locked PDF.")
             return
 
-        pdf_out = output if (output and output.suffix == ".pdf") else Path.cwd() / f"{stem}.pdf"
+        pdf_out = output if output else Path.cwd() / f"{stem}.pdf"
         try:
             printed = html_to_pdf(render_html(report), browser_path)
             password = generate_password()
@@ -532,7 +477,8 @@ def _store_instruction(sid: str, text: str, target_actor: str = "root") -> None:
 
 
 def _engage_summary(target, apk_path, package_name, version, authorized_by, devices, lab_auto, depth,
-                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instruction_text) -> None:
+                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instruction_text,
+                    *, also_packages=(), lab_hosts=(), exclusions=(), note="", mask_provider=False) -> None:
     agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
     provider = agent_cfg.get("provider", "?")
     model = agent_cfg.get("model", "?")
@@ -540,7 +486,7 @@ def _engage_summary(target, apk_path, package_name, version, authorized_by, devi
     rows = [
         f"[bold]Target[/]         {escape(package_name)}" + (f"  v{escape(version)}" if version else ""),
         f"[bold]Source[/]         {escape(str(apk_path))}",
-        f"[bold]Authorized by[/]  {escape(authorized_by)}",
+        f"[bold]Authorized by[/]  {escape(authorized_by)}" + (f"  [dim]({escape(note)})[/]" if note else ""),
         f"[bold]Provider[/]       {escape(provider)} / {escape(model)}",
         f"[bold]Depth[/]          {depth}",
         f"[bold]Budget[/]         {budget}",
@@ -551,188 +497,23 @@ def _engage_summary(target, apk_path, package_name, version, authorized_by, devi
         rows.append(f"[bold]Device[/]         {', '.join(devices)}"
                     + ("  [yellow](lab auto mode: in-scope actions run without asking, each logged)[/]"
                        if lab_auto else "  (each device action waits for your approval)"))
+        rows.append("[bold]Probe[/]          read-only capability probe of the device before the agent starts")
     else:
         rows.append("[bold]Device[/]         none (static analysis only)")
+    if also_packages:
+        rows.append(f"[bold]Also in scope[/]  {escape(', '.join(also_packages))}")
+    rows.append("[bold]Network[/]        " + (f"in-scope hosts only: {escape(', '.join(lab_hosts))}" if lab_hosts
+                                             else "none"))
+    if exclusions:
+        rows.append(f"[bold]Excluded[/]       {escape(', '.join(exclusions))}")
     if instruction_text:
         rows.append(f"[bold]Instruction[/]    {escape(instruction_text if len(instruction_text) < 100 else instruction_text[:97] + '…')}")
     rows.append("[bold]Sent[/]           tool results about this app"
-                + (" and the authorized device" if devices else "") + ", redacted for secrets, to the provider")
+                + (" and the authorized device (properties, app state, log lines, action output)" if devices else "")
+                + ", to the provider, "
+                + ("with secrets and e-mail addresses masked" if mask_provider
+                   else "as-is (--mask-provider masks secrets and e-mail addresses)"))
     console.print(Panel("\n".join(rows), title="DroidReaver engagement", border_style="cyan"))
-
-
-@click.command("pentest")
-@click.argument("apk", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--package", "package_name", default=None,
-              help="Application ID to test (default: read from the APK manifest)")
-@click.option("--authorized-by", default=None,
-              help="Who authorized this test (default: saved by `agent setup`)")
-@click.option("--note", default="", help="Authorization reference or rules of engagement")
-@click.option("--device", "devices", multiple=True,
-              help="Authorized device/emulator serial (repeatable); default: the one connected device, if any")
-@click.option("--no-device", is_flag=True, help="Static-only run; ignore any connected device")
-@click.option("--lab/--no-lab", "lab", default=None,
-              help="Lab auto mode: run in-scope device actions without asking (default: on when a device is used)")
-@click.option("--depth", type=click.Choice([d.value for d in Depth]), default="extended", show_default=True,
-              help="Thoroughness intent; never changes scope")
-@click.option("--budget-usd", type=str, default=None,
-              help="Money limit for model usage (USD); default: saved by `agent setup`")
-@click.option("--max-tokens", type=click.IntRange(min=1), default=None, help="Token limit instead of a USD budget")
-@click.option("--max-steps", type=click.IntRange(1, 200), default=40, show_default=True,
-              help="Maximum model calls by the agent")
-@click.option("--workers", "max_workers", type=click.IntRange(0, 8), default=3, show_default=True,
-              help="Workers the agent may delegate to; 0 disables delegation")
-@click.option("--parallel", "max_parallel", type=click.IntRange(1, 4), default=2, show_default=True,
-              help="Workers that may run at the same time")
-@click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
-              help="Report file (default: <package>-<session>-report.md in the current folder)")
-@click.option("--plain", is_flag=True, help="No live view; show a spinner only")
-@click.option("--yes", "-y", "assume_yes", is_flag=True, help="Skip the single start prompt")
-@click.pass_context
-def pentest(
-    ctx: click.Context,
-    apk: Path,
-    package_name: str | None,
-    authorized_by: str | None,
-    note: str,
-    devices: tuple[str, ...],
-    no_device: bool,
-    lab: bool | None,
-    depth: str,
-    budget_usd: str | None,
-    max_tokens: int | None,
-    max_steps: int,
-    max_workers: int,
-    max_parallel: int,
-    output: Path | None,
-    plain: bool,
-    assume_yes: bool,
-) -> None:
-    """Pentest an authorized APK in one command.
-
-    Reads the package from the APK, takes the provider, budget and
-    "authorized by" saved by `droidreaver agent setup`, offers the one
-    connected device (with lab auto mode so in-scope device actions run
-    without per-action prompts), runs the agent with a live view and writes
-    the report. One confirmation unless you pass -y.
-
-    \b
-    Example:
-      droidreaver pentest app.apk
-      droidreaver pentest app.apk --device emulator-5554 --budget-usd 1.00
-      droidreaver pentest app.apk --no-device --depth basic
-
-    Every flag of `session init`/`run`/`report` is available here as an
-    override; the step-by-step `session ...` commands still work unchanged.
-    """
-    from droidreaver.config import ensure_config, load_config
-
-    ensure_config()
-    cfg = load_config()
-    agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
-
-    manifest_pkg, version = _read_manifest_basics(apk)
-    package_name = package_name or manifest_pkg
-    if not package_name:
-        raise click.UsageError(
-            "could not read the package from the APK; name it with --package")
-
-    authorized_by = authorized_by or agent_cfg.get("authorized_by")
-    if not authorized_by:
-        if sys.stdin.isatty():
-            authorized_by = click.prompt("Authorized by (who authorized this test)")
-        else:
-            raise click.UsageError(
-                "no authorizer: pass --authorized-by, or save one with `droidreaver agent setup`")
-
-    if budget_usd is None and max_tokens is None:
-        budget_usd = agent_cfg.get("default_budget_usd")
-        if budget_usd is None:
-            raise click.UsageError(
-                "no budget: pass --budget-usd or --max-tokens, or save a default with `droidreaver agent setup`")
-    if budget_usd is not None:
-        budget_usd = str(budget_usd)
-
-    _provider_ready(budget_usd)
-
-    device_note = ""
-    if no_device:
-        devices = ()
-    elif not devices:
-        serial, installed, device_note = _one_connected_device(package_name)
-        if serial is not None:
-            devices = (serial,)
-            if not installed:
-                device_note = (f"{package_name} is not installed on {serial}; install it for device checks, "
-                               "or the run stays static")
-
-    lab_auto = bool(devices) if lab is None else (lab and bool(devices))
-
-    _pentest_summary(apk, package_name, version, authorized_by, devices, lab_auto,
-                     depth, budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, device_note)
-    if not assume_yes:
-        if not sys.stdin.isatty():
-            console.print("[red]A pentest must be confirmed. Re-run interactively or pass --yes.[/]")
-            sys.exit(2)
-        if not click.confirm("Start the pentest", default=False):
-            console.print("[yellow]Not started.[/]")
-            sys.exit(1)
-
-    sid = ctx.invoke(
-        session_init, apk=apk, package_name=package_name, authorized_by=authorized_by, note=note,
-        devices=devices, lab_hosts=(), exclusions=(), depth=depth, budget_usd=budget_usd,
-        max_tokens=max_tokens, assume_yes=True, lab_auto=lab_auto, quiet=True,
-    )
-    console.print(f"[dim]Session [cyan]{sid}[/]. Watch from another terminal with "
-                  f"[cyan]droidreaver session watch {sid}[/].[/]")
-
-    try:
-        ctx.invoke(session_run, session_id=sid, max_steps=max_steps, max_workers=max_workers,
-                   max_parallel=max_parallel, assume_yes=True, plain=plain, quiet=True)
-    except SystemExit as e:
-        if e.code not in (0, None):
-            console.print(f"Session [cyan]{sid}[/] was created but did not finish. Resume it with "
-                          f"[cyan]droidreaver session run {sid}[/].")
-            raise
-
-    if output is None:
-        output = Path.cwd() / f"{_SAFE_NAME.sub('_', package_name)}-{sid}-report.md"
-    ctx.invoke(session_report, session_id=sid, fmt="md", output=output)
-
-
-def _pentest_summary(apk, package_name, version, authorized_by, devices, lab_auto, depth,
-                     budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, device_note) -> None:
-    agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
-    provider = agent_cfg.get("provider", "?")
-    model = agent_cfg.get("model", "?")
-    if budget_usd is not None:
-        budget = f"${budget_usd}"
-    elif max_tokens is not None:
-        budget = f"{max_tokens:,} tokens"
-    else:
-        budget = "no limit"
-    rows = [
-        f"[bold]APK[/]            {apk}",
-        f"[bold]Package[/]        {escape(package_name)}" + (f"  v{escape(version)}" if version else ""),
-        f"[bold]Authorized by[/]  {escape(authorized_by)}",
-        f"[bold]Provider[/]       {escape(provider)} / {escape(model)}",
-        f"[bold]Depth[/]          {depth}",
-        f"[bold]Budget[/]         {budget}",
-        f"[bold]Steps[/]          up to {max_steps} model calls"
-        + (f", up to {max_workers} worker(s), {min(max_parallel, max_workers)} at a time"
-           if max_workers else ""),
-    ]
-    if devices:
-        rows.append(f"[bold]Device[/]         {', '.join(devices)}"
-                    + ("  [yellow](lab auto mode: in-scope actions run without asking, each logged)[/]"
-                       if lab_auto else "  (each device action waits for your approval)"))
-    else:
-        rows.append("[bold]Device[/]         none (static analysis only)")
-    rows.append("[bold]Sent[/]           tool results about this APK"
-                + (" and the authorized device" if devices else "")
-                + ", redacted for secrets, to the provider above")
-    if device_note:
-        rows.append(f"[dim]{escape(device_note)}[/]")
-    console.print(Panel("\n".join(rows), title="DroidReaver pentest", border_style="cyan"))
 
 
 # -- agent setup ------------------------------------------------------------------
@@ -792,8 +573,8 @@ def agent_group() -> None:
 @click.option("--output-price", default=None, help="USD per 1M output tokens")
 @click.option("--cached-price", default=None, help="USD per 1M cached input tokens (optional)")
 @click.option("--no-pricing", is_flag=True, help="Skip pricing (token budgets only)")
-@click.option("--authorized-by", default=None, help="Default authorizer for `pentest` (who authorized the tests)")
-@click.option("--default-budget-usd", default=None, help="Default USD budget for `pentest`")
+@click.option("--authorized-by", default=None, help="Default authorizer for `engage` (who authorized the tests)")
+@click.option("--default-budget-usd", default=None, help="Default USD budget for `engage`")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Replace an existing [agent] section without asking")
 def agent_setup(
     provider: str | None,
@@ -891,14 +672,14 @@ def agent_setup(
     existing_section = existing or {}
     authorized_by = authorized_by if authorized_by is not None else existing_section.get("authorized_by")
     if authorized_by is None and interactive:
-        authorized_by = click.prompt("Default 'authorized by' for pentest (who authorized the tests)",
+        authorized_by = click.prompt("Default 'authorized by' for engage (who authorized the tests)",
                                      default=existing_section.get("authorized_by", ""), show_default=False) or None
     if authorized_by:
         section["authorized_by"] = str(authorized_by).strip()
 
     default_budget = default_budget_usd if default_budget_usd is not None else existing_section.get("default_budget_usd")
     if default_budget is None and interactive:
-        default_budget = click.prompt("Default pentest budget in USD (empty to set one each run)",
+        default_budget = click.prompt("Default engage budget in USD (empty to set one each run)",
                                       default=str(existing_section.get("default_budget_usd", "")),
                                       show_default=False) or None
     if default_budget:
@@ -916,9 +697,9 @@ def agent_setup(
     else:
         lines.append("[bold]Pricing[/]   none: use --max-tokens budgets")
     if "authorized_by" in section:
-        lines.append(f"[bold]Authorizer[/] {section['authorized_by']}  [dim](default for pentest)[/]")
+        lines.append(f"[bold]Authorizer[/] {section['authorized_by']}  [dim](default for engage)[/]")
     if "default_budget_usd" in section:
-        lines.append(f"[bold]Budget[/]     ${section['default_budget_usd']}  [dim](default for pentest)[/]")
+        lines.append(f"[bold]Budget[/]     ${section['default_budget_usd']}  [dim](default for engage)[/]")
     lines.append(f"[bold]Saved to[/]  {config_path_of(cfg) if path is None else path}")
     console.print(Panel("\n".join(lines), title="Agent settings", border_style="cyan"))
 
@@ -934,4 +715,4 @@ def agent_setup(
             console.print(f"  PowerShell (this window):  [cyan]$env:{env} = \"<your key>\"[/]")
             console.print(f"  PowerShell (permanent):    [cyan]setx {env} \"<your key>\"[/]  (open a new window after)")
             console.print(f"  bash/zsh:                  [cyan]export {env}=<your key>[/]")
-    console.print("Next: [cyan]droidreaver pentest <apk>[/]  (or the step-by-step [cyan]session[/] commands)")
+    console.print("Next: [cyan]droidreaver engage -t <apk>[/]  (or the step-by-step [cyan]session[/] commands)")
