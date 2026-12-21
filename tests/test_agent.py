@@ -15,7 +15,7 @@ from droidreaver.assessment.agent import (
     SupervisedAgent,
 )
 from droidreaver.assessment.budget import Ledger
-from droidreaver.assessment.gateway import ParamSpec, ToolOutcome, ToolSpec, register
+from droidreaver.assessment.gateway import ParamSpec, ToolGateway, ToolOutcome, ToolSpec, register
 from droidreaver.assessment.llm import AccountedModel
 from droidreaver.assessment.models import Depth, Risk, Scope, SessionStatus
 from droidreaver.assessment.report import build_report, render_markdown
@@ -125,14 +125,15 @@ def test_full_run_records_evidence_backed_observations(state) -> None:
     assert PKG in first.messages[1].content and _apk(state) in first.messages[1].content
     names = {t.name for t in first.tools}
     base = {
-        "apk_inventory", "apk_manifest", "apk_network_config", "artifact_read", "record_observation",
+        "apk_inventory", "apk_manifest", "apk_network_config", "apk_runtime", "artifact_read", "record_observation",
         "add_question", "finish", "load_skill", "record_coverage", "resolve_question", "propose_finding",
         "update_finding",
         # the arsenal execution plane is always offered (M9.1/M9.2/M9.3)
         "arsenal_list", "arsenal_run", "console_exec", "script_write",
     }
     # Code tools appear only where JADX is installed.
-    assert base <= names and names - base <= {"code_decompile", "code_list", "code_search", "code_read"}
+    assert base <= names and names - base <= {"code_decompile", "code_list", "code_search", "code_read",
+                                              "code_native"}
 
     actions = [e.action for e in state.events()]
     assert actions.count("model.call") == 4 and "agent.started" in actions and "agent.stopped" in actions
@@ -917,3 +918,37 @@ def test_engage_view_shows_the_operators_message_and_the_agents_answer(state) ->
         asyncio.run(scenario())
     finally:
         source.close()
+
+
+def test_install_unblocks_failed_dependent_calls(state) -> None:
+    # A code.native call that failed only because radare2 was missing must become retryable once
+    # radare2 is installed mid-run: the dedup log otherwise refuses the identical call forever.
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    agent, _ = _agent(state, [])
+    res = ToolGateway(state, prereq_check=lambda n: False).invoke(
+        "code.native", {"apk": _apk(state), "lib": "lib/arm64-v8a/libil2cpp.so"}, actor="root")
+    assert res.status.value != "ok"  # failed for lack of radare2
+    agent._calls.put("k", 1, res.invocation_id)
+    agent._own_calls.add("k")
+
+    # Installing an unrelated tool clears nothing.
+    assert agent._clear_failed_dependents("il2cppdumper") is None
+    assert agent._calls.get("k") == (1, res.invocation_id)
+
+    # Installing the missing prerequisite clears the failed call so it can be re-issued.
+    note = agent._clear_failed_dependents("radare2")
+    assert note and "code.native" in note and "radare2" in note
+    assert agent._calls.get("k") == (0, "")
+    assert "k" not in agent._own_calls
+
+
+def test_install_does_not_clear_successful_calls(state) -> None:
+    # A successful call stays deduped after an install; only failures are reopened.
+    state.set_status(SessionStatus.RUNNING, actor="system")
+    agent, _ = _agent(state, [])
+    ok = ToolGateway(state, prereq_check=lambda n: True).invoke(
+        "apk.inventory", {"apk": _apk(state)}, actor="root")
+    assert ok.status.value == "ok"
+    agent._calls.put("k", 1, ok.invocation_id)
+    assert agent._clear_failed_dependents("radare2") is None
+    assert agent._calls.get("k") == (1, ok.invocation_id)

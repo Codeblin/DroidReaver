@@ -22,6 +22,16 @@ AppHeader {
     border-bottom: solid #1c2432;
 }
 
+/* -- approval banner: loud, shown only while an action waits ------------------ */
+
+#approval-banner {
+    height: auto;
+    padding: 1 2;
+    background: #3a2a05;
+    color: #f5d79a;
+    border: heavy #f5a623;
+}
+
 /* -- main body: sidebar + workspace ----------------------------------------- */
 
 #body {

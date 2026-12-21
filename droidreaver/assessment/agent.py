@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -72,6 +73,7 @@ from droidreaver.assessment.models import (
     Confidence,
     Event,
     FindingState,
+    NetworkPolicy,
     Risk,
     SessionStatus,
     Severity,
@@ -98,11 +100,14 @@ DEFAULT_TOOLS = (
     "apk.inventory",
     "apk.manifest",
     "apk.network_config",
+    "apk.runtime",
     "artifact.read",
     "code.decompile",
     "code.list",
     "code.search",
     "code.read",
+    "code.native",
+    "code.il2cpp",
     # The arsenal execution plane (M9.1/M9.2/M9.3): reach DroidReaver's own tools and the
     # console, and author scripts. arsenal.run is read-only static; dynamic execution is a
     # separate, device-gated, consequential tool (DYNAMIC_TOOLS).
@@ -137,6 +142,17 @@ DYNAMIC_TOOLS = (
     "console.ready",
     "arsenal.run_dynamic",
 )
+# Network egress (B4/B6), offered only when the scope authorizes a network (in-scope hosts).
+# Consequential and host-scoped: every call is approval-gated and refused outside program scope.
+NETWORK_TOOLS = (
+    "net.http",
+)
+# Agent-triggered install of a registry-vetted tool (sst, 2026-12-20), offered only when the
+# session opts in with allow_tool_install. Consequential: every install is operator-approved,
+# limited to the non-device-mutating analysis/decoder subset, source fixed by the registry.
+INSTALL_TOOLS = (
+    "arsenal.install",
+)
 
 TITLE_MAX = 200
 DETAIL_MAX = 4000
@@ -159,13 +175,18 @@ EMPTY_HANDED_MIN_EVIDENCE = 3
 WORKER_BRIEFING_CHARS = 4000
 # How often the root checks the session status while it waits for parallel workers.
 WORKER_POLL_S = 0.5
+# Interactive runs only: how often the root checks for an operator approval decision before it would
+# otherwise pause the run awaiting approval (engage, where the operator approves in the dashboard).
+APPROVAL_POLL_S = 1.0
 
 
 def default_tools(scope: Any) -> tuple[str, ...]:
     """The tools a run offers: the static + arsenal + console + scripting tools, plus device
     tools (read-only, approved actions, and dynamic instrumentation) when a device is in scope."""
     device = DEVICE_TOOLS + DEVICE_ACTION_TOOLS + DYNAMIC_TOOLS if scope.permitted_devices else ()
-    return DEFAULT_TOOLS + device
+    network = NETWORK_TOOLS if getattr(scope, "network", None) and scope.network is not NetworkPolicy.NONE else ()
+    install = INSTALL_TOOLS if getattr(scope, "allow_tool_install", False) else ()
+    return DEFAULT_TOOLS + device + network + install
 
 
 class StopReason(str, Enum):
@@ -225,7 +246,8 @@ def _wire_name(tool: str) -> str:
 
 
 _JSON_TYPES = {"str": "string", "text": "string", "artifact": "string", "device": "string",
-               "package": "string", "int": "integer", "bool": "boolean"}
+               "package": "string", "host": "string", "tool": "string",
+               "int": "integer", "bool": "boolean"}
 
 
 def _gateway_tool_def(tool: str, lab_auto: bool = False) -> ToolDef:
@@ -718,6 +740,18 @@ def _clip(value: Any, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _scope_hosts_suffix(scope: Any) -> str:
+    """Name the in-scope backend hosts (and exclusions) so the agent stays inside program scope."""
+    parts = []
+    if scope.lab_hosts:
+        parts.append("In-scope hosts: " + ", ".join(scope.lab_hosts))
+    if scope.exclusions:
+        parts.append("Out of scope: " + ", ".join(scope.exclusions))
+    if not parts:
+        return ""
+    return " " + ". ".join(parts) + ". Never send traffic to a host outside this scope."
+
+
 def _findings_lines(state: SessionState) -> list[str]:
     findings = state.findings()
     if not findings:
@@ -780,6 +814,14 @@ class CallLog:
         with self._lock:
             self._calls[key] = (count, invocation_id)
 
+    def snapshot(self) -> dict[str, tuple[int, str]]:
+        with self._lock:
+            return dict(self._calls)
+
+    def drop(self, key: str) -> None:
+        with self._lock:
+            self._calls.pop(key, None)
+
     @contextmanager
     def slot(self, key: str) -> Iterator[None]:
         with self._lock:
@@ -809,8 +851,14 @@ class SupervisedAgent:
         skills: SkillLibrary | None = None,
         actor: str = ACTOR,
         calls: CallLog | None = None,
+        wait_for_approvals: bool = False,
     ) -> None:
         self.actor = actor
+        # Interactive runs (engage): instead of pausing the moment the agent finishes with actions
+        # still awaiting approval, wait for the operator to decide them in the live view, run the
+        # approved ones, and continue. Non-interactive runs (assess, plain) keep the pause-and-resume
+        # model. Workers never wait (they default False).
+        self.wait_for_approvals = wait_for_approvals
         self.state = state
         self.model = model
         self.gateway = gateway or ToolGateway(state)
@@ -825,7 +873,7 @@ class SupervisedAgent:
         self._loaded_skills: set[str] = set()
         # Tools whose prerequisites are missing (e.g. JADX not installed) are not offered;
         # the briefing names them so the agent can record gaps instead of trying them.
-        self.unavailable_tools = tuple(t for t in tools if not self.gateway.available(t))
+        self.unavailable_tools = tuple(t for t in tools if not self._offerable(t, session.scope))
         tools = tuple(t for t in tools if t not in self.unavailable_tools)
         self._gateway_tools = {_wire_name(t): t for t in tools}
         self._tools = tools
@@ -941,7 +989,7 @@ class SupervisedAgent:
         s = self.state.session()
         lines = [
             f"Session {s.id}. Authorized target: package {s.scope.package_name}, APK SHA-256 {s.scope.apk_sha256}.",
-            f"Network policy: {s.scope.network.value}.",
+            f"Network policy: {s.scope.network.value}." + _scope_hosts_suffix(s.scope),
         ]
         instructions = _operator_instructions(self.state, "root")
         if instructions:
@@ -1290,7 +1338,43 @@ class SupervisedAgent:
         }
         if result.error_category:
             payload["error_category"] = result.error_category.value
+        if tool == "arsenal.install" and result.ok:
+            retryable = self._clear_failed_dependents((result.data or {}).get("tool"))
+            if retryable:
+                payload["retryable"] = retryable
         return payload, result.ok
+
+    def _clear_failed_dependents(self, installed: str | None) -> str | None:
+        """After ``installed`` lands mid-run, let earlier calls that failed for lack of it run again.
+
+        The dedup log (``CallLog``) otherwise refuses an identical call forever, so a ``code.native``
+        or ``code.il2cpp`` call that failed only because its prerequisite was missing would never be
+        retried once that prerequisite is installed. Drop the log entry (and the own-call mark) for
+        every *failed* invocation whose tool now has its newly-installed prerequisite, so the agent
+        can re-issue it. Returns a one-line nudge naming the tools, or None.
+        """
+        if not installed:
+            return None
+        cleared: dict[str, int] = {}
+        for key, (_count, inv) in self._calls.snapshot().items():
+            if not inv:
+                continue
+            stored = self.state.invocation(inv)
+            if stored is None or stored.get("status") == ToolStatus.OK.value:
+                continue
+            spec = get_spec(stored.get("tool") or "")
+            if spec is None or installed not in spec.requires:
+                continue
+            self._calls.drop(key)
+            self._own_calls.discard(key)
+            cleared[spec.name] = cleared.get(spec.name, 0) + 1
+        if not cleared:
+            return None
+        total = sum(cleared.values())
+        tools = ", ".join(f"{name} ({n})" for name, n in sorted(cleared.items()))
+        self._event("agent.retries_unblocked", "ok", tool=installed, cleared=total)
+        return (f"{installed} is now installed. {total} earlier call(s) that failed only because it was "
+                f"missing have been cleared and can be run again now: {tools}.")
 
     # -- run -------------------------------------------------------------------
 
@@ -1479,6 +1563,12 @@ class SupervisedAgent:
                 progress = progress or made
                 messages.append(self._tool_message(call, payload))
             if finished:
+                keep_going, stop = self._await_approvals(messages)
+                if keep_going:
+                    idle = 0
+                    continue
+                if stop is not None:
+                    return stop
                 return StopReason.FINISHED, ""
             # D-synthesis: steer a model that keeps gathering without consolidating. The nudge is a
             # reminder, not a block; reset the streak so it fires again only after another full run of
@@ -1490,6 +1580,65 @@ class SupervisedAgent:
             idle = 0 if progress else idle + 1
             if idle >= self.limits.max_idle_turns:
                 return StopReason.NO_PROGRESS, ""
+
+    def _offerable(self, tool: str, scope: Any) -> bool:
+        """Whether to offer ``tool`` to the model. Available tools are offered. A tool whose only
+        missing prerequisite is an installable registry tool is also offered when the session allows
+        tool install, so the agent can install it (operator-approved) and then use it in the same run;
+        the gateway still refuses the call until the prerequisite is actually installed."""
+        if self.gateway.available(tool):
+            return True
+        if not getattr(scope, "allow_tool_install", False):
+            return False
+        from droidreaver.assessment.adapters.arsenal_install import installable_problem
+        from droidreaver.assessment.gateway import get_spec
+
+        spec = get_spec(tool)
+        if spec is None:
+            return False
+        missing = [r for r in spec.requires if not self.gateway._prereq_check(r)]
+        return bool(missing) and all(installable_problem(r, scope) is None for r in missing)
+
+    def _await_approvals(self, messages: list[Message]) -> tuple[bool, StopReason | None]:
+        """Interactive runs (engage): when the agent finishes but actions still await the operator,
+        wait for them to be decided in the live view instead of pausing. Run the approved ones, feed
+        their results back, and let the agent continue. Returns (continue_loop, stop_reason):
+        - (True, None): an approved action ran; continue so the agent can use it.
+        - (False, None): nothing is waiting (truly finished) — or the operator paused/stopped.
+        - (False, StopReason): the run was cancelled while waiting.
+        Non-interactive runs return (False, None) immediately, keeping the pause-and-resume model.
+        """
+        if not self.wait_for_approvals:
+            return False, None
+        while True:
+            waiting = [a for a in self.state.approvals()
+                       if a["status"] in (ApprovalStatus.PENDING.value, ApprovalStatus.APPROVED.value)]
+            if not waiting:
+                return False, None  # nothing left to approve: the agent is genuinely done
+            if self.cancel.cancelled:
+                return False, (StopReason.SESSION_INACTIVE if self._inactive
+                               else StopReason.CANCELLED)
+            if self._result.steps >= self.limits.max_steps:
+                return False, None  # out of steps; _close pauses awaiting approval as before
+            if self.state.session().status is not SessionStatus.RUNNING:
+                return False, None  # operator paused/stopped from the live view: let _close pause
+            executed = self.gateway.run_approved(actor="system")
+            if executed:
+                for a, r in executed:
+                    messages.append(Message(
+                        Role.USER,
+                        f"The operator approved '{a['tool']}' ({a['id']}) and it has now run: "
+                        f"{_clip(r.summary, 300)}. Use the result and continue; call finish when done.",
+                    ))
+                self._event(
+                    "approvals.resumed", "ok",
+                    executed=[{"approval": a["id"], "invocation": r.invocation_id, "status": r.status.value}
+                              for a, r in executed],
+                    pending=[a["id"] for a in self.state.approvals(status=ApprovalStatus.PENDING.value)],
+                )
+                return True, None  # continue the loop so the agent acts on the newly-installed tool
+            # Still pending, nothing approved yet: wait for the operator's decision in the live view.
+            time.sleep(APPROVAL_POLL_S)
 
     # -- delegation (root only) --------------------------------------------------
 
@@ -1742,7 +1891,8 @@ class WorkerAgent(SupervisedAgent):
         w = self.worker
         lines = [
             f"Session {s.id}. Authorized target: package {s.scope.package_name}, APK SHA-256 {s.scope.apk_sha256}.",
-            f"Network policy: {s.scope.network.value}. Depth: {s.depth.value}. {self.profile.intent}",
+            f"Network policy: {s.scope.network.value}.{_scope_hosts_suffix(s.scope)} "
+            f"Depth: {s.depth.value}. {self.profile.intent}",
             "",
             f"Your task ({w['id']}), from the root agent:",
             w["objective"],

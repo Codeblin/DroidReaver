@@ -102,6 +102,10 @@ def _scope_panel(scope: Scope, apk: Path, depth: Depth) -> Panel:
         + (f"  ({', '.join(scope.lab_hosts)})" if scope.lab_hosts else ""),
         f"[bold]Exclusions[/]     {', '.join(scope.exclusions) or '[dim]none[/]'}",
         f"[bold]Depth[/]          {depth.value}",
+        f"[bold]Tool install[/]   "
+        + ("[yellow]enabled[/]: the agent may install registry-vetted analysis/decoder tools "
+           "(each install waits for your approval; never device-mutating tooling)"
+           if scope.allow_tool_install else "[dim]disabled[/]"),
     ]
     if scope.lab_auto:
         rows.append("[bold]Approvals[/]      [yellow]lab auto mode[/]: device actions on the devices above (start "
@@ -138,6 +142,9 @@ def session_group(ctx: click.Context) -> None:
 )
 @click.option("--budget-usd", type=str, default=None, help="Money limit for model usage (USD); needs pricing")
 @click.option("--max-tokens", type=click.IntRange(min=0), default=None, help="Token limit for model usage")
+@click.option("--allow-tool-install", "allow_tool_install", is_flag=True, default=False,
+              help="Let the agent install registry-vetted analysis/decoder tools (operator-approved "
+                   "per install; never device-mutating tooling). Off by default.")
 @click.option("--lab-auto/--no-lab-auto", "lab_auto", default=None,
               help="Lab auto mode: pre-approve the device actions on the permitted devices. "
                    "Default: on when a --device is in scope. --no-lab-auto queues every device action for approval.")
@@ -154,6 +161,7 @@ def session_init(
     budget_usd: str | None,
     max_tokens: int | None,
     assume_yes: bool,
+    allow_tool_install: bool = False,
     lab_auto: bool | None = None,
     also_packages: tuple[str, ...] = (),
     quiet: bool = False,
@@ -189,6 +197,7 @@ def session_init(
         network=NetworkPolicy.LAB_ONLY if lab_hosts else NetworkPolicy.NONE,
         exclusions=tuple(exclusions),
         lab_auto=lab_auto,
+        allow_tool_install=allow_tool_install,
     )
     if not quiet:
         console.print(_scope_panel(draft, apk, depth_v))
@@ -846,6 +855,11 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                 max_steps=max_steps, max_workers=max_workers, max_parallel_workers=max_parallel,
                 max_finish_nudges=3, max_gather_streak=12))
             from droidreaver.assessment import tui
+
+            # In a live view the operator can approve in place: let the agent wait for a decision and
+            # carry through (install + continue) instead of pausing for a separate `session run`.
+            interactive = not plain and console.is_terminal
+            agent.wait_for_approvals = interactive
 
             if plain or not console.is_terminal:
                 with console.status("[cyan]Agent working…[/]"):

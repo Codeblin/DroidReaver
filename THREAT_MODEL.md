@@ -8,8 +8,8 @@ Sources are declared in `droidreaver/registry.py`.
 
 | Source type | Examples | Pinning model | Verification today |
 | --- | --- | --- | --- |
-| PyPI packages | `frida`, `frida-tools`, `objection`, `mitmproxy` | Optional exact versions through pins and lockfiles | TLS transport and pip's normal package validation |
-| GitHub Releases | `jadx`, `apktool`, `scrcpy`, `nuclei` | Optional release version for some tools | TLS transport, archive extraction checks, SHA-256 verification when an upstream checksum asset or lockfile digest is available |
+| PyPI packages | `frida`, `frida-tools`, `objection`, `mitmproxy`, `hermes-dec`, `reflutter` | Optional exact versions through pins and lockfiles | TLS transport and pip's normal package validation |
+| GitHub Releases | `jadx`, `apktool`, `scrcpy`, `nuclei`, `il2cppdumper` | Optional release version for some tools | TLS transport, archive extraction checks, SHA-256 verification when an upstream checksum asset or lockfile digest is available |
 | Direct archives | Android platform-tools | URL selected by platform | TLS transport, incomplete-download rejection, optional registry or lockfile SHA-256 verification |
 | Git clones or source zips | `medusa` | Default branch today | TLS transport, no commit pin by default yet |
 | System package managers | `apt`, `brew` tools | Managed by OS/package manager | Delegated to the package manager |
@@ -45,12 +45,25 @@ DroidReaver uses network access for:
 - Direct vendor downloads such as Android platform-tools
 - Package manager calls such as `apt`, `brew`, or `npm`
 - Model provider calls made by `droidreaver session model-check` and `droidreaver session run` (see [Model Provider Data](#model-provider-data))
+- Authorized target-backend HTTP requests made by the agent's `net.http` tool during `session run` / `assess`, only to hosts that are in scope (see [Agent Network Egress](#agent-network-egress))
 
 `GITHUB_TOKEN`, when set, is sent only as an Authorization header to the GitHub API/download requests made by DroidReaver's GitHub helpers. It is not written to the lockfile or config by DroidReaver.
 
 Model provider API keys are read only from the environment, one variable per provider: `DROIDREAVER_ZAI_API_KEY` (`zai`), `DROIDREAVER_ANTHROPIC_API_KEY` (`anthropic`), `DROIDREAVER_OPENAI_API_KEY` (`openai`), `DROIDREAVER_OPENROUTER_API_KEY` (`openrouter`), `DROIDREAVER_OPENAI_COMPAT_API_KEY` (`openai-compatible`) and, optionally, `DROIDREAVER_LOCAL_API_KEY` (`local`, which needs none). DroidReaver refuses to load an `[agent]` config section that contains a credential-like key (`api_key`, `key`, `token`, `secret`, ...), sends the key only in a request header (`Authorization: Bearer`, or `x-api-key` for `anthropic`) to the configured endpoint, and does not write it to config, events or transcripts. Endpoints must be `https://`; the only exception is the `local` provider, which also accepts plain `http://` for a server on this machine (`localhost`, `127.0.0.1`, `::1`) and nothing else.
 
 There is no telemetry or analytics phone-home behavior. Release checks and package metadata lookups happen only to resolve versions, status, installs, and updates. Use commands like `droidreaver status --offline` when you need to avoid version-check network calls.
+
+### Agent Network Egress
+
+During an assessment, the agent can make outbound HTTP requests to a target backend through the `net.http` tool. This is distinct from the download and model-provider traffic above: it is the agent reaching the application's own backend to validate findings (for example, checking whether a leaked key or endpoint is live).
+
+- **Off by default.** The session network policy is `none` unless the operator passes at least one `--lab-host` (`assess`/`session init`). With no in-scope host, `net.http` is not offered and every request is refused.
+- **Scope-gated at the gateway.** Every request's host is checked against the session scope's in-scope hosts (`--lab-host`, exact or `*.domain` wildcard) before the request is built. A host that is not in scope, or that matches an `--exclude` pattern (exclusions always win), is denied with `OUT_OF_SCOPE` and no request leaves the machine.
+- **Consequential and approval-gated.** `net.http` is a consequential tool: each request is queued for operator approval (`session approve`) and never sent automatically, with a preview of the method, URL and body shown first.
+- **Bounded.** Requests time out at 30s, do not follow redirects, read at most 256 KB of the response body, and send a generic `DroidReaver` User-Agent with no operator- or engagement-identifying headers.
+- **The response is stored** as an artifact in the session folder; treat it as engagement evidence like any other.
+
+Only name hosts you are authorized to send traffic to under your engagement terms. Starting a request against a target backend is a live, active test, not passive analysis.
 
 ## Privileges
 
@@ -98,6 +111,8 @@ Every model request in a run contains:
   - `apk.network_config`: the decoded network security config (domains, cleartext settings, trust anchors, pins).
   - `artifact.read`: up to 6,000 characters per call of the full inventory, manifest and network config outputs (decoded XML and JSON). It cannot read the APK, decompiled sources or transcripts.
   - `code.list`, `code.search`, `code.read`: JADX-decompiled Java class paths, matching source lines (up to 200 characters each) and up to 400 lines of source per `code.read` call. These tools run only when JADX is installed.
+  - `apk.runtime`: the detected build runtime (e.g. .NET, Unity/IL2CPP, Flutter, React Native, native NDK), the evidence that led to it, and which decoder the agent would need. Derived from entry and native-library names already in the inventory; sends no new file contents.
+  - `code.native`: read-only radare2 output over one native library extracted from the in-scope APK (file header, imports, exported symbols, strings). Runs only when radare2 is installed; the library is never executed and nothing is written back.
   - Device tools, offered only when the session scope authorizes a device (`session init --device` or `assess --device`): `device.probe` (device manufacturer, model, Android version, build type, ABI and security patch level; whether root looks available; the target app's version, flags, install times, installer and whether its SHA-256 matches the scope; airplane mode, default route interface, global proxy setting and private DNS mode), `device.dumpsys` (the target app's `dumpsys package`, `activity services` or `activity providers` output, up to 4,000 characters per call, more through `artifact.read`), `device.logcat` (counts and the last 60 log lines, up to 240 characters each, of the running target app's process) and `device.network`. `device.list` sends the authorized serials and how many other devices are connected, never their serials. The device serial itself is sent with every device call. App log lines often hold personal data, tokens or other secrets that redaction may miss; use a test account and test data.
   - Operator-approved device actions, offered alongside the read-only device tools and run only after you approve each one (`session approve`): `device.start_activity` and `device.send_broadcast` send the command output (a few hundred characters of `am` status lines); `device.query_provider` sends the queried `content://` URI and up to 4,000 characters of the rows the exported provider returns (more through `artifact.read`); `device.run_as` sends up to 4,000 characters of a debuggable app's private file listing or file contents (more through `artifact.read`); `device.backup` sends only the archive size, not its bytes (the `.ab` archive stays in the session folder, like other evidence). Provider rows and app-private files can hold exactly the personal data, tokens and secrets redaction may miss, so use test accounts and test data, and remember that starting an activity or firing a deep link can make the app itself reach its real backend over the device's own network.
 - The model's own earlier replies and tool arguments in the same run.

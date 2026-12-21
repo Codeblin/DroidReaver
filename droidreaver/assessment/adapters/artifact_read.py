@@ -20,7 +20,11 @@ from droidreaver.assessment.models import ErrorCategory, Risk
 VERSION = "1"
 READABLE_KINDS = frozenset(
     {"apk-inventory", "apk-manifest", "manifest-xml", "network-config", "network-config-xml", "tool-output",
-     "device-probe", "device-dumpsys", "device-logcat", "device-provider", "device-run-as"}
+     "device-probe", "device-dumpsys", "device-logcat", "device-provider", "device-run-as",
+     # Native and IL2CPP recovery outputs: the radare2 analysis and the Il2CppDumper dump/metadata are
+     # derived text, and reading a bounded slice is exactly how the agent inspects them. The il2cpp dump
+     # is large, so code.search is the way to find things in it; artifact.read reads a slice around a hit.
+     "native-analysis", "native-meta", "il2cpp-dump", "il2cpp-meta"}
 )
 MAX_CHARS = 6000
 DEFAULT_CHARS = 4000

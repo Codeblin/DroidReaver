@@ -26,6 +26,11 @@ class Tool:
     brew_package: str | None = None
     manual_url: str | None = None
     github_asset_pattern: str | None = None
+    # Per-OS GitHub-release asset patterns (keys: windows/macos/linux from detect_platform),
+    # for tools whose release assets are named per platform in a way the auto-selector cannot
+    # match (e.g. Il2CppDumper's "-win-" build). Takes precedence over github_asset_pattern on a
+    # matching OS; other OSes fall back to github_asset_pattern, then auto-selection.
+    github_asset_pattern_by_os: dict[str, str] = field(default_factory=dict)
     cli_aliases: tuple[str, ...] = ()  # extra invocations (e.g. frida-ps → frida-tools)
     run_module: str | None = None  # python -m module when no binary on PATH
     # Direct download archive URL for install_method="direct". {platform} expands
@@ -241,6 +246,64 @@ _register(
         description="Alternative dex to jar converter",
     )
 )
+# --- Cross-platform runtime decoders (recover app logic from non-DEX runtimes) ---
+_register(
+    Tool(
+        name="ilspy",
+        display_name="ILSpy (ilspycmd)",
+        category="static_analysis",
+        install_method="manual",
+        manual_url="https://www.nuget.org/packages/ilspycmd",
+        binary_name="ilspycmd",
+        version_cmd="ilspycmd --version",
+        description="Decompile .NET (Xamarin/MAUI) managed assemblies to C#",
+        notes="Install with: dotnet tool install -g ilspycmd (needs the .NET SDK). Manual install only.",
+    )
+)
+_register(
+    Tool(
+        name="hermes-dec",
+        display_name="hermes-dec",
+        category="static_analysis",
+        install_method="pip",
+        pip_package="hermes-dec",
+        binary_name="hermes-dec-decompile",
+        version_cmd="hermes-dec-decompile --help",
+        cli_aliases=("hermes-dec-disassemble",),
+        description="Disassemble/decompile React Native Hermes bytecode bundles",
+        notes="P1sec/hermes-dec. Provides hermes-dec-disassemble and hermes-dec-decompile.",
+    )
+)
+_register(
+    Tool(
+        name="reflutter",
+        display_name="reFlutter",
+        category="static_analysis",
+        install_method="pip",
+        pip_package="reflutter",
+        binary_name="reflutter",
+        version_cmd="reflutter --help",
+        description="Recover Dart from Flutter libapp.so and patch the engine for traffic/debug",
+        notes="Impact-I/reFlutter. Works on a copy of the APK; the output APK must be re-signed.",
+    )
+)
+_register(
+    Tool(
+        name="il2cppdumper",
+        display_name="Il2CppDumper",
+        category="static_analysis",
+        install_method="github_release",
+        github_repo="Perfare/Il2CppDumper",
+        binary_name="Il2CppDumper",
+        # On Windows pick the self-contained build (bundles the .NET runtime, no install needed).
+        # Its asset is named "Il2CppDumper-win-vX.Y.Z.zip", which the generic OS-token selector
+        # cannot match, so name it explicitly. Other OSes fall back to the generic .NET build.
+        github_asset_pattern_by_os={"windows": "Il2CppDumper-win-v{version}.zip"},
+        description="Dump Unity IL2CPP metadata (types, methods) from libil2cpp.so + global-metadata.dat",
+        notes="Perfare/Il2CppDumper. Windows uses the self-contained build (no .NET runtime needed); "
+              "on Linux/macOS use the generic .NET build, which needs the .NET runtime.",
+    )
+)
 _register(
     Tool(
         name="ghidra",
@@ -260,10 +323,18 @@ _register(
         install_method="apt",
         apt_package="radare2",
         brew_package="radare2",
-        binary_name="r2",
-        version_cmd="r2 -v",
+        binary_name="radare2",
+        cli_aliases=("r2",),
+        version_cmd="radare2 -v",
+        github_repo="radareorg/radare2",
+        github_asset_pattern="radare2-{version}-w64.zip",
         description="Reverse engineering framework",
-        notes="Install via apt/brew or build from source on unsupported platforms.",
+        notes=(
+            "apt on Linux, brew on macOS. On Windows (no apt/brew) DroidReaver "
+            "falls back to the official GitHub release and installs the w64 build "
+            "(x64; runs under emulation on Windows ARM64). Both `radare2` and `r2` "
+            "are wrapped. `code.native` uses this through the arsenal."
+        ),
     )
 )
 

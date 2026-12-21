@@ -1,10 +1,10 @@
 id = "triage-method"
-version = "1.1.0"
+version = "1.2.0"
 title = "Static triage method and coverage recording"
 summary = "How to work through an APK with the static package, config and code tools, cite evidence and record coverage for every expected area."
 when = "At the start of every run, before deciding which other skills to load."
 areas = []
-tools = ["apk.inventory", "apk.manifest", "apk.network_config", "artifact.read", "code.decompile", "code.list", "code.search", "code.read"]
+tools = ["apk.inventory", "apk.manifest", "apk.runtime", "apk.network_config", "artifact.read", "code.decompile", "code.list", "code.search", "code.read"]
 references = [
   "OWASP MASTG (methodology reference, not proof of exploitability)",
   "OWASP MASVS v2.1.0 (control categories used to name coverage)",
@@ -23,9 +23,13 @@ safety = [
   "This skill does not add tools or permissions. Never propose installing tools or changing device or target state.",
 ]
 guidance = """
-1. Overview first. Run apk.inventory and apk.manifest once each. Their summaries usually answer identity,
-   app-flags, exported-components, permissions, package-structure, signing and native-code. Read an
-   artifact with artifact.read only for detail the summary does not give.
+1. Overview first. Run apk.inventory, apk.manifest and apk.runtime once each. inventory and manifest
+   usually answer identity, app-flags, exported-components, permissions, package-structure, signing and
+   native-code. apk.runtime tells you the build runtime (Java/Kotlin, React Native, Flutter, .NET, Unity,
+   Cordova, native) so you read the right code: DEX for Java/Kotlin, the JS bundle for React Native, and
+   so on. If the runtime reports no built-in decoder yet (its "needs"), the code side of that app is a
+   gap - record it with a precise question rather than guessing. Read an artifact with artifact.read only
+   for detail a summary does not give.
 2. Config next. If network-config is expected, run apk.network_config once; it reports platform defaults
    when no config is set.
 3. Code last, and only for areas the depth expects (component-code, data-storage, webviews, crypto, and

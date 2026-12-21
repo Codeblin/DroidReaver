@@ -53,6 +53,7 @@ KNOWN_NO_VERSION_CMD = frozenset(
         "enjarify",
         "ghidra",
         "httptoolkit",
+        "il2cppdumper",
         "mobsf",
         "pidcat",
         "sqlitebrowser",

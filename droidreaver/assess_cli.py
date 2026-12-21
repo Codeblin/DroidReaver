@@ -113,6 +113,11 @@ def _one_connected_device(package: str | None) -> tuple[str | None, bool, str]:
 @click.option("--note", default="", help="Authorization reference or rules of engagement")
 @click.option("--device", "devices", multiple=True,
               help="Authorized device or emulator serial (repeatable); enables read-only device tools")
+@click.option("--lab-host", "lab_hosts", multiple=True,
+              help="In-scope backend host for active/network work (repeatable); e.g. api.example.com or "
+                   "*.example.com. Sets network to lab-only. Default: no network.")
+@click.option("--exclude", "exclusions", multiple=True,
+              help="Explicitly out-of-scope host (repeatable); an exclusion always wins over an in-scope match")
 @click.option("--depth", type=click.Choice([d.value for d in Depth]), default=DEFAULT_DEPTH.value,
               show_default=True, help="Thoroughness intent; never changes scope")
 @click.option("--budget-usd", type=str, default=None, help="Money limit for model usage (USD); needs pricing")
@@ -125,6 +130,9 @@ def _one_connected_device(package: str | None) -> tuple[str | None, bool, str]:
               help="Workers that may run at the same time (with --workers)")
 @click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Report file (default: <package>-<session>-report.md in the current folder)")
+@click.option("--allow-tool-install", "allow_tool_install", is_flag=True, default=False,
+              help="Let the agent install registry-vetted analysis/decoder tools (operator-approved "
+                   "per install; never device-mutating tooling). Off by default.")
 @click.option("--yes", "-y", "assume_yes", is_flag=True,
               help="Confirm the scope and the data sent to the provider without prompting")
 @click.pass_context
@@ -135,6 +143,8 @@ def assess(
     authorized_by: str,
     note: str,
     devices: tuple[str, ...],
+    lab_hosts: tuple[str, ...],
+    exclusions: tuple[str, ...],
     depth: str,
     budget_usd: str | None,
     max_tokens: int | None,
@@ -142,6 +152,7 @@ def assess(
     max_workers: int,
     max_parallel: int,
     output: Path | None,
+    allow_tool_install: bool,
     assume_yes: bool,
 ) -> None:
     """Assess an authorized APK in one go: create a session, run the agent, write the report.
@@ -167,8 +178,8 @@ def assess(
     console.rule("[bold cyan]1/3 Session")
     sid = ctx.invoke(
         session_init, apk=apk, package_name=package_name, authorized_by=authorized_by, note=note,
-        devices=devices, lab_hosts=(), exclusions=(), depth=depth, budget_usd=budget_usd, max_tokens=max_tokens,
-        assume_yes=assume_yes,
+        devices=devices, lab_hosts=lab_hosts, exclusions=exclusions, depth=depth, budget_usd=budget_usd,
+        max_tokens=max_tokens, allow_tool_install=allow_tool_install, assume_yes=assume_yes,
     )
 
     console.rule("[bold cyan]2/3 Agent run")
@@ -214,6 +225,9 @@ def assess(
 @click.option("--parallel", "-p", "-parallel", "max_parallel", type=click.IntRange(1, 4), default=2, show_default=True)
 @click.option("--max-steps", "-max-steps", "max_steps", type=click.IntRange(1, 200), default=40, show_default=True)
 @click.option("--no-lab", "-no-lab", "no_lab", is_flag=True, help="Keep per-action approvals even on a device")
+@click.option("--allow-tool-install", "allow_tool_install", is_flag=True, default=False,
+              help="Let the agent install registry-vetted analysis/decoder tools (approve each live in "
+                   "the dashboard; never device-mutating tooling). Off by default.")
 @click.option("--output", "-o", "output", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Report file (default: <package>-<session>-report.pdf, password-locked)")
 @click.option("--browser", "-browser", "browser", default=None, metavar="PATH",
@@ -236,6 +250,7 @@ def engage(
     max_parallel: int,
     max_steps: int,
     no_lab: bool,
+    allow_tool_install: bool,
     output: Path | None,
     browser: str | None,
     plain: bool,
@@ -350,7 +365,7 @@ def engage(
     sid = ctx.invoke(
         session_init, apk=apk_path, package_name=package_name, authorized_by=authorized_by, note="",
         devices=devices, lab_hosts=(), exclusions=(), depth=depth, budget_usd=budget_usd,
-        max_tokens=max_tokens, assume_yes=True, lab_auto=lab_auto, quiet=True,
+        max_tokens=max_tokens, allow_tool_install=allow_tool_install, assume_yes=True, lab_auto=lab_auto, quiet=True,
     )
     if instruction_text:
         _store_instruction(sid, instruction_text)
