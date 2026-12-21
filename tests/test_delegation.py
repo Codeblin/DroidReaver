@@ -446,6 +446,84 @@ def test_delegation_rules_make_the_root_a_coordinator_that_delegates_dynamic_wor
     assert "console.setup_frida" in low and "arsenal.run_dynamic" in low
 
 
+# -- soft delegation gate (M5 hybrid) ----------------------------------------------------
+
+from droidreaver.assessment.depth import profile_for  # noqa: E402
+
+_EXTENDED_AREAS = profile_for(Depth.EXTENDED).areas  # 9 areas, above the nudge threshold
+
+
+def _cover_all(start: int, areas=_EXTENDED_AREAS):
+    """One Reply recording a gap for every expected area, numbered from ``start``."""
+    return Reply(tool_calls=tuple(
+        _call("record_coverage", start + i, area=a, status="gap", note="needs review")
+        for i, a in enumerate(areas)
+    ))
+
+
+def test_undelegated_multi_area_run_is_nudged_then_may_justify_solo(state) -> None:
+    # The root covers every area itself and never delegates: finish is refused once to steer it to
+    # its workers, then the gate opens so a justified solo run still completes.
+    script = [
+        _cover_all(1),
+        Reply(tool_calls=(_call("finish", 20, summary="all areas covered solo"),)),  # refused: never delegated
+        Reply(tool_calls=(_call("finish", 21, summary="app is a single-purpose stub; solo was right"),)),
+    ]
+    agent, provider = _agent(state, script, workers=3, limits=AgentLimits(max_workers=3, max_finish_nudges=1))
+    result = agent.run()
+    assert result.reason is StopReason.FINISHED and result.status is SessionStatus.COMPLETED
+    assert result.workers == []
+    nudges = state.events(action="agent.delegation_nudge")
+    assert len(nudges) == 1
+    refused = _payloads(provider.requests[2])[-1]
+    assert refused["status"] == "refused" and "used none" in refused["error"] and "delegate" in refused["error"]
+
+
+def test_delegating_clears_the_gate(state) -> None:
+    # Once the root has delegated, finishing is not blocked by the delegation gate.
+    def worker(req):
+        return Reply(tool_calls=(_call("record_coverage", 11, area="app-flags", status="gap", note="n"),
+                                 _call("finish", 12, summary="done")))
+
+    script = [
+        _cover_all(1),
+        Reply(tool_calls=(_call("delegate", 20, objective="Review the manifest.", areas=["app-flags"],
+                                max_steps=2, budget_share_pct=20),)),
+        worker,
+        Reply(tool_calls=(_call("finish", 30, summary="delegated and done"),)),
+    ]
+    agent, _ = _agent(state, script, workers=3, limits=AgentLimits(max_workers=3, max_finish_nudges=3))
+    result = agent.run()
+    assert result.reason is StopReason.FINISHED and len(result.workers) == 1
+    assert state.events(action="agent.delegation_nudge") == []
+
+
+def test_small_target_is_not_nudged_to_delegate(state) -> None:
+    # A few-area engagement (basic depth = 4 areas, below the threshold) can finish solo with no nudge.
+    basic = profile_for(Depth.BASIC).areas
+    script = [
+        _cover_all(1, basic),
+        Reply(tool_calls=(_call("finish", 20, summary="small app, solo"),)),
+    ]
+    agent, _ = _agent(state, script, workers=3, limits=AgentLimits(max_workers=3, max_finish_nudges=3))
+    agent.profile = profile_for(Depth.BASIC)  # a few-area engagement, below the nudge threshold
+    result = agent.run()
+    assert result.reason is StopReason.FINISHED
+    assert state.events(action="agent.delegation_nudge") == []
+
+
+def test_no_delegation_gate_when_workers_disabled(state) -> None:
+    # With no workers allowed there is nothing to delegate to, so finish is never refused for it.
+    script = [
+        _cover_all(1),
+        Reply(tool_calls=(_call("finish", 20, summary="root only, no workers allowed"),)),
+    ]
+    agent, _ = _agent(state, script, workers=0, limits=AgentLimits(max_workers=0, max_finish_nudges=3))
+    result = agent.run()
+    assert result.reason is StopReason.FINISHED
+    assert state.events(action="agent.delegation_nudge") == []
+
+
 # -- CLI ---------------------------------------------------------------------------------
 
 
