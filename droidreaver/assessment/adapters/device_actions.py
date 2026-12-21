@@ -29,8 +29,9 @@ Safety, enforced here rather than by the prompt (continues the slice 4 model):
   command for ``adb shell`` is built here from fixed verbs plus a few variable
   parts, each validated against a strict pattern and then single-quoted, so a
   shell metacharacter in a URI or path is data, never syntax. Components are
-  constrained to the target package; providers and deep links are shown to the
-  operator in full before approval.
+  scoped to the target package by the ``pkg/`` half of ``-n`` (the class may be in
+  any Java package, as in white-label apps); providers and deep links are shown to
+  the operator in full before approval.
 * Nothing here installs, uninstalls, roots, pushes arbitrary files, changes
   settings or relaxes SELinux. ``run-as`` only reads; ``content`` only queries.
 * Device output is untrusted DATA, like APK content.
@@ -104,16 +105,20 @@ def _uri(value: str, *, require_content: bool) -> str:
 
 
 def _component(pkg: str, value: str) -> str:
-    """``pkg/class`` for ``-n``, constrained to the target package."""
+    """``pkg/class`` for ``-n``, scoped to the target package.
+
+    The ``pkg/`` half is always the in-scope application id, so ``am`` only ever launches a
+    component declared in the target app - that, not the class name, is what keeps the launch in
+    scope. The class half may be relative (``.Foo``, resolved against the app id) or a fully
+    qualified name in any Java package (``com.vendor.Foo``). White-label / repackaged apps ship
+    their classes under a different package than the application id, so refusing a fully qualified
+    name whose package differs from the app id would wrongly block their exported components. A
+    class name cannot contain ``/`` (``_CLASS_RE``), so it can never redirect the launch to another
+    package.
+    """
     value = value.strip()
     if not _CLASS_RE.match(value):
         raise ToolFailure(f"not an activity/receiver class name: {value!r}", ErrorCategory.INVALID_PARAMS)
-    if not value.startswith(".") and not value.startswith(pkg + "."):
-        raise ToolFailure(
-            f"component {value!r} is not in the target package {pkg}; use a relative name like .FooActivity "
-            "or a class under the package. The agent may only drive the target app.",
-            ErrorCategory.OUT_OF_SCOPE,
-        )
     return f"{pkg}/{value}"
 
 
@@ -151,7 +156,10 @@ def _start_argline(pkg: str, params: dict) -> str:
     if component:
         parts += ["-n", _sq(_component(pkg, component))]
     if data_uri:
-        parts += ["-a", "android.intent.action.VIEW", "-d", _sq(_uri(data_uri, require_content=False))]
+        # BROWSABLE: real deep-link intent filters declare it, and without it `am` often fails to
+        # resolve the activity for a VIEW intent (seen live as "unable to resolve Intent").
+        parts += ["-a", "android.intent.action.VIEW", "-c", "android.intent.category.BROWSABLE",
+                  "-d", _sq(_uri(data_uri, require_content=False))]
     return " ".join(parts)
 
 
@@ -348,13 +356,17 @@ register(ToolSpec(
     version=VERSION,
     description=(
         "CONSEQUENTIAL (operator-approved): start an exported activity of the target app, or fire a VIEW intent "
-        "for a deep-link URI, on an authorized device. Give a component (a class in the target package, e.g. "
-        ".ExportedActivity) and/or a data_uri (e.g. myapp://path). Changes app state, so it is queued for approval."
+        "for a deep-link URI, on an authorized device. Give a component - either a relative class (.ExportedActivity, "
+        "resolved against the app id) or the fully qualified class from the manifest (e.g. "
+        "com.vendor.ui.LoginActivity, needed when the app's classes live under a different package than the app id, "
+        "as in white-label apps) - and/or a data_uri (e.g. myapp://path). Changes app state, so it is queued for "
+        "approval."
     ),
     risk=Risk.CONSEQUENTIAL, lab_auto=True, handler=_start_activity,
     params={"device": _DEVICE,
             "component": ParamSpec("str", required=False,
-                                   description="Activity class in the target package (e.g. .ExportedActivity)"),
+                                   description="Activity class: relative (.ExportedActivity) or fully qualified "
+                                               "(com.vendor.ui.LoginActivity) from the manifest"),
             "data_uri": ParamSpec("str", required=False,
                                   description="Deep-link URI for a VIEW intent (e.g. myapp://path)")},
     requires=("adb",), timeout_s=90.0, preview=_start_preview,
