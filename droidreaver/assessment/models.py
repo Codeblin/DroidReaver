@@ -23,6 +23,28 @@ PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
 SUMMARY_LIMIT = 2000
 
 
+def _normalize_host(host: str) -> str:
+    """Lowercased bare hostname: drop any scheme, userinfo, port, path and trailing dot."""
+    h = (host or "").strip().lower()
+    if "://" in h:
+        h = h.split("://", 1)[1]
+    h = h.split("/", 1)[0].split("@")[-1]
+    if h.startswith("[") and "]" in h:  # IPv6 literal, keep inside brackets
+        return h[1:h.index("]")]
+    h = h.split(":", 1)[0]
+    return h.rstrip(".")
+
+
+def _host_matches(host: str, pattern: str) -> bool:
+    """Exact host match, or ``*.example.com`` covering example.com and its subdomains."""
+    pat = _normalize_host(pattern.replace("*.", "", 1)) if pattern.strip().startswith("*.") else _normalize_host(pattern)
+    if not pat:
+        return False
+    if pattern.strip().startswith("*."):
+        return host == pat or host.endswith("." + pat)
+    return host == pat
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
@@ -331,6 +353,12 @@ class Scope:
     # pre-approves, when confirming the scope, every lab-auto device action against the devices listed
     # here. Each call is still recorded as an approval request, an operator decision and a consumption.
     lab_auto: bool = False
+    # Agent-triggered install allowance (sst, 2026-12-20). Off by default. When set, the agent
+    # may request installation of a registry-vetted, non-device-mutating tool through the
+    # approval-gated arsenal.install action. This is a separate switch from network (target)
+    # egress: install egress (PyPI/GitHub/apt) is governed by this flag alone, so installs are
+    # refused when it is off even if a lab host is in scope.
+    allow_tool_install: bool = False
 
     def validate(self) -> None:
         """Raise ScopeError when the scope cannot be trusted as written."""
@@ -368,6 +396,22 @@ class Scope:
         """True for the primary target or any additionally authorized package (Scope v2)."""
         return package_name == self.package_name or package_name in self.permitted_packages
 
+    def permits_host(self, host: str) -> bool:
+        """True when active/network work may touch ``host`` (bug-bounty program scope, B5).
+
+        A backend host is in scope only when the network policy allows interaction, the host
+        matches an authorized host pattern (``lab_hosts``), and it matches no exclusion. An
+        exclusion always wins, so an out-of-scope subdomain is refused even under a wildcard.
+        Patterns are exact, or ``*.example.com`` to cover subdomains. Matching is host-only:
+        pass a bare hostname, not a URL. Under NetworkPolicy.NONE nothing is in scope.
+        """
+        h = _normalize_host(host)
+        if not h or self.network is NetworkPolicy.NONE:
+            return False
+        if any(_host_matches(h, pat) for pat in self.exclusions):
+            return False
+        return any(_host_matches(h, pat) for pat in self.lab_hosts)
+
     @property
     def packages(self) -> tuple[str, ...]:
         """Every in-scope application ID, primary first, without duplicates."""
@@ -398,6 +442,7 @@ class Scope:
             exclusions=tuple(data.get("exclusions", ())),
             confirmed_at=data.get("confirmed_at", ""),
             lab_auto=bool(data.get("lab_auto", False)),
+            allow_tool_install=bool(data.get("allow_tool_install", False)),
         )
 
 

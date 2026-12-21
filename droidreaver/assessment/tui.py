@@ -338,6 +338,33 @@ def _target_renderable(snap: dict[str, Any]):
     return Group(name, sub, dev, status)
 
 
+def _approval_banner_renderable(snap: dict[str, Any]):
+    """A loud, full-width banner shown only while actions wait for the operator's decision.
+
+    The old small 'N approval(s) waiting' line was easy to miss, which stalled runs. This states
+    plainly that the agent is paused on the operator, names the action, and gives the exact keys.
+    """
+    from rich.text import Text
+
+    pend = snap.get("pending_approvals") or []
+    top = pend[0]
+    line = Text()
+    line.append(" ⏸ ACTION NEEDS YOUR APPROVAL ", style="bold #06120f on #f5a623")
+    line.append(f"  {len(pend)} waiting — the agent is paused until you decide.", style=f"bold {YELLOW}")
+    line.append("\n")
+    detail = top.get("preview") or top.get("tool") or "?"
+    line.append(f"   Next: {detail}", style=TEXT)
+    if len(pend) > 1:
+        line.append(f"   (+{len(pend) - 1} more)", style=DIM)
+    line.append("\n")
+    line.append("   Press ", style=MUTED)
+    line.append("Ctrl+A", style=f"bold {GREEN}")
+    line.append(" to approve and continue, or ", style=MUTED)
+    line.append("Ctrl+D", style=f"bold {YELLOW}")
+    line.append(" to deny.", style=MUTED)
+    return line
+
+
 def _conv_header_renderable(ag: dict[str, Any]):
     """The bar above the conversation naming the agent whose stream is shown."""
     from rich.table import Table
@@ -729,6 +756,7 @@ if HAVE_TEXTUAL:
 
         def compose(self) -> ComposeResult:
             yield AppHeader(id="appheader")
+            yield Static(id="approval-banner")
             with Horizontal(id="body"):
                 with Vertical(id="sidebar"):
                     yield Static("AGENTS", classes="section-label")
@@ -756,6 +784,10 @@ if HAVE_TEXTUAL:
         def on_mount(self) -> None:
             try:
                 self.query_one("#findings", VerticalScroll).display = False
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self.query_one("#approval-banner", Static).display = False
             except Exception:  # noqa: BLE001
                 pass
             if self._worker is not None:
@@ -811,6 +843,15 @@ if HAVE_TEXTUAL:
 
         # -- periodic refresh -----------------------------------------------------
 
+        def _render_approval_banner(self, snap: dict[str, Any]) -> None:
+            banner = self.query_one("#approval-banner", Static)
+            pend = snap.get("pending_approvals") or []
+            if pend:
+                banner.update(_approval_banner_renderable(snap))
+                banner.display = True
+            else:
+                banner.display = False
+
         def _tick(self) -> None:
             self._tick_count += 1
             try:
@@ -823,6 +864,7 @@ if HAVE_TEXTUAL:
                 self.selected = max(len(self._agents) - 1, 0)
             try:
                 self.query_one("#appheader", AppHeader).update(_header_renderable(snap))
+                self._render_approval_banner(snap)
                 self.query_one("#metrics", Static).update(_metrics_renderable(snap))
                 self.query_one("#target", Static).update(_target_renderable(snap))
                 self._render_roster()

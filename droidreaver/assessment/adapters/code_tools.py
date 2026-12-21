@@ -365,6 +365,43 @@ def check_regex(pattern: str, flags: int = 0) -> None:
 # -- code.search -------------------------------------------------------------------------
 
 
+# Single-text artifacts that code.search can scan as one file (not a zip of .java). The Il2CppDumper
+# dump.cs holds all recovered IL2CPP logic; the radare2 native analysis is a text report. Both are
+# where an obfuscated Unity/native app's real logic lives, so the agent must be able to grep them.
+TEXT_SEARCHABLE = frozenset({"il2cpp-dump", "native-analysis"})
+
+
+def _run_scan_child(job: dict[str, Any], max_results: int) -> dict[str, Any]:
+    proc = run_argv([sys.executable, "-I", _codescan.__file__, json.dumps(job)],
+                    timeout_s=SEARCH_TIME_S + SEARCH_KILL_GRACE_S, max_output_chars=8 * RESULT_CHARS + 8000)
+    hits: list[str] = []
+    done: dict[str, Any] | None = None
+    for line in proc.stdout.splitlines():
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if "hit" in msg:
+            hits.append(str(msg["hit"]))
+        elif "done" in msg:
+            done = msg["done"]
+    if done is not None:
+        return {**done, "results": hits}
+    if proc.timed_out:
+        return {"results": hits, "matches": len(hits), "files": len({h.split(":", 1)[0] for h in hits}),
+                "stopped": True, "killed": True}
+    tail = " | ".join(proc.stderr.strip().splitlines()[-2:])[:300]
+    raise ToolFailure(f"regex search failed (exit {proc.returncode}): {tail}")
+
+
+def _scan_text_in_child(file_path: Path, pattern: str, flags: int, name: str, max_results: int) -> dict[str, Any]:
+    job = {
+        "file": str(file_path), "name": name, "pattern": pattern, "flags": flags, "max_results": max_results,
+        "result_chars": RESULT_CHARS, "max_line_scan": MAX_LINE_SCAN, "soft_s": SEARCH_TIME_S,
+    }
+    return _run_scan_child(job, max_results)
+
+
 def _scan_in_child(zip_path: Path, pattern: str, flags: int, prefix: str, max_results: int) -> dict[str, Any]:
     job = {
         "zip": str(zip_path), "pattern": pattern, "flags": flags, "prefix": prefix, "max_results": max_results,
@@ -410,14 +447,26 @@ def _search(ctx: ToolContext, params: dict) -> ToolOutcome:
     except (re.error, OverflowError) as e:  # OverflowError: a{99999999999}
         raise ToolFailure(f"invalid regular expression: {e}", ErrorCategory.INVALID_PARAMS) from None
     prefix = _norm_prefix(params.get("prefix", ""))
-    ref, zf = _open_sources(ctx)
-    zf.close()  # opened to validate the artifact; the scanner reopens it
-    zip_path = ctx.state.artifact_path(ref)
-    if use_regex:
-        res = _scan_in_child(zip_path, pattern, flags, prefix, max_results)
+    text_ref = ctx.artifacts["artifact"]
+    if text_ref.kind in TEXT_SEARCHABLE:
+        # A single text artifact (e.g. an IL2CPP dump.cs): scan it as one file; prefix does not apply.
+        ref = text_ref
+        path = ctx.state.artifact_path(ref)
+        name = Path(ref.path).name or ref.kind
+        if use_regex:
+            res = _scan_text_in_child(path, pattern, flags, name, max_results)
+        else:
+            res = _codescan.scan_file(str(path), rx, name=name, max_results=max_results, result_chars=RESULT_CHARS,
+                                      max_line_scan=MAX_LINE_SCAN, deadline=time.monotonic() + SEARCH_TIME_S)
     else:
-        res = _codescan.scan(str(zip_path), rx, prefix=prefix, max_results=max_results, result_chars=RESULT_CHARS,
-                             max_line_scan=MAX_LINE_SCAN, deadline=time.monotonic() + SEARCH_TIME_S)
+        ref, zf = _open_sources(ctx)
+        zf.close()  # opened to validate the artifact; the scanner reopens it
+        zip_path = ctx.state.artifact_path(ref)
+        if use_regex:
+            res = _scan_in_child(zip_path, pattern, flags, prefix, max_results)
+        else:
+            res = _codescan.scan(str(zip_path), rx, prefix=prefix, max_results=max_results, result_chars=RESULT_CHARS,
+                                 max_line_scan=MAX_LINE_SCAN, deadline=time.monotonic() + SEARCH_TIME_S)
     hits, total, files_with_hits = res["results"], res["matches"], res["files"]
     warnings = []
     if res.get("killed"):
@@ -511,13 +560,16 @@ register(
         name="code.search",
         version=VERSION,
         description=(
-            "Search decompiled Java sources line by line. Literal text by default; set regex for a regular "
-            "expression. Returns path:line: text for each match."
+            "Search a code artifact line by line: a decompiled-sources zip (code.decompile), or a single "
+            "recovered-code text artifact — an IL2CPP dump.cs (code.il2cpp) or a native analysis "
+            "(code.native). Literal text by default; set regex for a regular expression. Returns "
+            "path:line: text for each match. For a dump/analysis artifact, prefix is ignored."
         ),
         risk=Risk.READ_ONLY,
         handler=_search,
         params={
-            "artifact": _SOURCES,
+            "artifact": ParamSpec("artifact", description="ID of a decompiled-sources zip, or an il2cpp-dump "
+                                  "/ native-analysis text artifact, to search"),
             "pattern": ParamSpec("str", description=f"Text or regex to find, max {PATTERN_MAX} characters"),
             "regex": ParamSpec("bool", required=False, description="Treat pattern as a regular expression (default false)", default=False),
             "ignore_case": ParamSpec("bool", required=False, description="Case-insensitive (default true)", default=True),

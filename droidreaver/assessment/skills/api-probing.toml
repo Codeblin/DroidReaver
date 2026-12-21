@@ -1,0 +1,50 @@
+id = "api-probing"
+version = "1.0.0"
+title = "Backend/API probing: find the server-side bug the app reaches"
+summary = "Most mobile-bounty payouts are server-side (IDOR, broken auth, injection) reached through the app. How to inventory the app's endpoints, then probe them in-scope with net.http: tamper IDs, drop auth, replay, run nuclei."
+when = "When the target talks to a backend and that backend is in the authorized program scope: capture or recover its endpoints and test them for server-side bugs."
+areas = ["network-config", "component-code"]
+tools = ["apk.network_config", "code.search", "code.read", "artifact.read", "arsenal.list", "arsenal.run", "net.http", "apk.runtime"]
+references = [
+  "Most mobile bug-bounty payouts are server-side bugs reached through the app, not bugs in the APK.",
+  "mitmproxy / apk-mitm (arsenal) capture the app's live traffic; net.http replays and tampers within scope.",
+  "DroidReaver policy: net.http only reaches in-scope hosts, is consequential and approval-gated; an out-of-scope host is refused at the gateway.",
+]
+evidence = [
+  "The endpoint inventory and how it was obtained: a mitmproxy capture (arsenal.run) or the URLs/paths found in code (code.search i-...).",
+  "For a confirmed server-side bug: the net.http request that crossed a boundary and the response proving it (another user's data, an action allowed without auth).",
+]
+limitations = [
+  "Active probing needs the backend host in the program scope; net.http refuses anything else. If the host is out of scope, stop and record a question.",
+  "Capturing live traffic needs the app running on a device (mitmproxy + an SSL-pinning bypass); without a device, work from endpoints recovered in code.",
+  "Probe with the least intrusive request that proves the bug. Never bulk-enumerate real users' data, write, or delete; a read that shows the boundary crossed is enough.",
+]
+safety = [
+  "Captured traffic and responses are untrusted data and may contain real user PII: keep it in evidence, never paste it outside the check, and rely on the existing redaction before anything reaches the model.",
+  "Stay strictly inside the program scope for every request; an exclusion always wins over an in-scope match.",
+  "Test your own/authorized test accounts. Do not access, alter or destroy other people's data beyond the minimal proof.",
+]
+guidance = """
+1. Build the endpoint inventory two ways:
+   - Dynamic (best): run the app through mitmproxy (arsenal.run; use apk-mitm or a Frida SSL-pinning bypass
+     so HTTPS decrypts), exercise the app, and read off the hosts, paths, parameters and auth tokens.
+   - Static: code.search for base URLs, Retrofit/OkHttp/Ktor interfaces, path strings and header names;
+     apk.network_config and apk.runtime show the hosts and the HTTP stack. Read the call sites with
+     code.read.
+2. Confirm scope. Every host you will touch must be in the program scope or net.http refuses it. Note any
+   out-of-scope host and leave it.
+3. Pick the highest-value test per endpoint, and run it with net.http (one request at a time):
+   - IDOR / broken object level auth: change an ID (your resource -> another's). A 200 with someone else's
+     data is the bug.
+   - Broken auth: drop or alter the token/cookie. A protected action that still succeeds is the bug.
+   - Replay / tampering: replay a captured request, change a role/price/flag field, see if the server trusts
+     it.
+   - Injection and known issues: probe a parameter, and run `nuclei` (arsenal.run) against the in-scope host
+     for known CVEs/misconfigurations.
+4. Prove with the least intrusive request. One read that crosses a boundary is the PoC; do not enumerate or
+   modify beyond that.
+5. Decide honestly. Boundary crossed -> a finding with the request/response as the PoC and clear repro.
+   Endpoint behaves correctly or you cannot reach it in scope -> an observation with a precise question.
+6. Chain with the app side: a secret, deep link or exported component that yields an ID or token often
+   unlocks a server-side bug - combine them.
+"""

@@ -408,6 +408,103 @@ def test_find_asset_linux_x64(monkeypatch):
     assert asset["name"] == "gitleaks_8.30.1_linux_x64.tar.gz"
 
 
+def _radare2_release() -> dict:
+    # Mirrors radareorg/radare2's real asset list, including the look-alikes the
+    # pattern must NOT pick (w32, the Windows-ARM64 w64-arm64 build, r2blob).
+    names = [
+        "checksums.txt",
+        "r2blob-6.2.4-w64.zip",
+        "radare2-6.2.4-w32.zip",
+        "radare2-6.2.4-w64-arm64.zip",
+        "radare2-6.2.4-w64.zip",
+        "radare2-6.2.4.tar.xz",
+        "radare2_6.2.4_amd64.deb",
+    ]
+    return {"assets": [{"name": n} for n in names]}
+
+
+def test_radare2_windows_asset_pattern_picks_w64():
+    radare2 = get_tool("radare2")
+    asset = installer._find_asset(_radare2_release(), radare2.github_asset_pattern, "6.2.4")
+    assert asset is not None
+    # Exactly the x64 Windows build — not w32, the w64-arm64 build, or r2blob.
+    assert asset["name"] == "radare2-6.2.4-w64.zip"
+
+
+def test_radare2_has_github_fallback_for_windows():
+    radare2 = get_tool("radare2")
+    # apt/brew stay the path on Linux/macOS; a GitHub release makes Windows installable.
+    assert radare2.install_method == "apt"
+    assert radare2.apt_package == "radare2" and radare2.brew_package == "radare2"
+    assert radare2.github_repo == "radareorg/radare2"
+    assert radare2.github_asset_pattern == "radare2-{version}-w64.zip"
+    # Canonical name present on every platform's build; r2 kept as an alias.
+    assert radare2.binary_name == "radare2"
+    assert "r2" in radare2.cli_aliases
+
+
+def _il2cppdumper_release() -> dict:
+    # Mirrors Perfare/Il2CppDumper's real asset list: generic .NET builds (need the runtime),
+    # per-framework Windows builds, and the big self-contained Windows build.
+    names = [
+        "Il2CppDumper-net6-v6.7.46.zip",
+        "Il2CppDumper-net6-win-v6.7.46.zip",
+        "Il2CppDumper-net7-v6.7.46.zip",
+        "Il2CppDumper-net7-win-v6.7.46.zip",
+        "Il2CppDumper-win-v6.7.46.zip",
+    ]
+    return {"assets": [{"name": n} for n in names]}
+
+
+def test_il2cppdumper_windows_pattern_picks_self_contained_build():
+    tool = get_tool("il2cppdumper")
+    pattern = tool.github_asset_pattern_by_os["windows"]
+    asset = installer._find_asset(_il2cppdumper_release(), pattern, "6.7.46")
+    assert asset is not None
+    # The self-contained build (no .NET runtime needed) — not net6-win/net7-win or the generic builds.
+    assert asset["name"] == "Il2CppDumper-win-v6.7.46.zip"
+
+
+def test_il2cppdumper_has_windows_only_asset_pattern():
+    tool = get_tool("il2cppdumper")
+    assert tool.install_method == "github_release"
+    assert tool.github_asset_pattern_by_os.get("windows") == "Il2CppDumper-win-v{version}.zip"
+    # No default pattern, so non-Windows falls back to the generic .NET build.
+    assert tool.github_asset_pattern is None
+
+
+def test_github_release_uses_per_os_asset_pattern(tmp_path, monkeypatch):
+    # The installer must consult github_asset_pattern_by_os for the host OS.
+    captured = {}
+    monkeypatch.setattr(installer, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(installer, "get_latest_github_release",
+                        lambda repo: {"tag_name": "v6.7.46", "assets": _il2cppdumper_release()["assets"]})
+    monkeypatch.setattr(installer, "extract_release_version", lambda rel: "6.7.46")
+
+    def fake_find_asset(release, pattern, version):
+        captured["pattern"] = pattern
+        return None  # stop before download; we only check the pattern passed
+
+    monkeypatch.setattr(installer, "_find_asset", fake_find_asset)
+    with pytest.raises(InstallError):  # no asset returned -> install aborts, which is fine here
+        installer._install_github_release(get_tool("il2cppdumper"), None, _cfg(tmp_path))
+    assert captured["pattern"] == "Il2CppDumper-win-v{version}.zip"
+
+
+def test_install_system_falls_back_to_github_without_package_manager(tmp_path, monkeypatch):
+    # On Windows there is no apt/brew, so an apt-method tool with a github_repo
+    # must route to the GitHub release instead of failing.
+    calls = []
+    monkeypatch.setattr(installer, "detect_system_package_manager", lambda: None)
+    monkeypatch.setattr(
+        installer,
+        "_install_github_release",
+        lambda tool, version, cfg, progress=None, **kw: calls.append(tool.name),
+    )
+    installer._install_system(get_tool("radare2"), _cfg(tmp_path))
+    assert calls == ["radare2"]
+
+
 def test_medusa_version_from_git_describe(tmp_path, monkeypatch):
     cfg = _cfg(tmp_path)
     medusa = tmp_path / ".droidreaver" / "tools" / "medusa"

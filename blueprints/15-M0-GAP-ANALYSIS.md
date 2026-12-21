@@ -45,7 +45,7 @@ In the target architecture this entire codebase is the **Existing DroidReaver Co
 3. **Tools are not importable libraries.** Tools such as Androguard are installed into separate venvs / the install dir, not the main interpreter. In-process manifest parsing needs either a new core dependency or a call out to apktool (requires Java).
 4. **Unrestricted execution in the console.** `console.py` exposes `do_adb`, `do_adbshell` and `do_run`. These stay manual-only and must never be part of the agent interface.
 5. **State-changing device operations.** `relax_selinux`, `try_adb_root`, `push_frida_server`, `restart_frida_server`, the console proxy setter, `force_stop_app` / `launch_app` and bypass injection change device state. They must be classified as consequential and require approval before any agent use.
-6. **Installing tools changes the environment.** `install` / `update` / `fix` fetch and run third-party code. Agents must not trigger them without explicit approval (see open decision D3).
+6. **Installing tools changes the environment.** `install` / `update` / `fix` fetch and run third-party code. Agents must not trigger them without explicit approval (D3, revised by D16: a session may opt in to let the agent request installation of a registry-vetted, non-device-mutating tool by name, each install operator-approved).
 7. **No typed validation layer.** No pydantic or similar today. Contracts will be dataclasses unless the maintainer accepts a new dependency (D1).
 8. **`utils.run_cmd` accepts a string with `shell=True`.** Agent-facing adapters must always pass argv lists.
 9. **Coverage gate.** New modules must ship with tests to keep `fail_under = 50` meaningful.
@@ -87,6 +87,7 @@ M1 gate (from the roadmap): existing tests pass; invalid scope and tool requests
 | D13 | Severity (M6) | Qualitative (Critical, High, Medium, Low, Info) with a rationale, plus an optional CVSS 3.1 or 4.0 vector entered by the operator only. The agent may suggest a qualitative severity, labelled as a suggestion; it never writes CVSS. Confidence is a separate field |
 | D14 | Finding states and who confirms (M6) | hypothesis, confirmed, inconclusive, rejected, duplicate; append-only revisions with actor, reason and resolvable evidence. The agent may confirm, reject or mark inconclusive when its evidence resolves; the report stays a draft until the operator reviews each finding |
 | D15 | Lab device (M6) | No network or emulator gate; the authorized serial in scope is the only hard device check. Raw adb shell (`do_adb`, `do_adbshell`, `do_run`) is not exposed; a bounded adb adapter (argv only, timeout, captured output) reaches `dumpsys`, `pm`, `am`, `content`, `run-as` and logcat |
+| D16 | Agent-triggered install (revises D3, sst 2026-12-20) | A session may opt in with `Scope.allow_tool_install` (CLI `--allow-tool-install`, off by default). The agent may then *request* installation of a tool by name through the `arsenal.install` gateway action: consequential, so every install is operator-approved per install (never lab-auto). The name must be in `droidreaver/registry.py`, not a `manual` install, and in the curated non-device-mutating subset (categories `static_analysis`, `apk_manipulation`, `data_storage`, `automated_scanners`; never `device_adb`, `dynamic_analysis`, `network`, `traffic_interception`). The agent never chooses the source, version or checksum — all fixed by the registry and run through `installer.install_tool` (TLS + SHA-256 where available + safe extraction). Install egress is a separate allowance from target-backend (`--lab-host`) egress; installs are refused when the flag is off even with a lab host in scope. The gateway enforces all of this (new `tool` param type) before the operator is asked |
 
 ## 6. Milestone status
 
@@ -935,3 +936,29 @@ Likely integration shape (to be confirmed when the work starts):
 - Decisions still open: whether REA runs as a child process we manage or an operator-run server we connect to; dependency/licensing (Ghidra is free, IDA/JEB are not — the toolkit must degrade to what is installed); and how REA evidence bundles map onto our findings/attachments model.
 
 Status: noted at the maintainer's request (2026-12-19); not started. Pick up after the current dynamic-arsenal slice lands.
+
+## 37. M9.3 — dynamic arsenal: agent-triggered install and native/IL2CPP reading (on `feat/m9-3-dynamic-arsenal`)
+
+The slice that gives the agent its own reach into native and managed-runtime code, plus a vetted way to install the tools that reading needs. Validated in live Windows `engage` runs against a Unity IL2CPP game (`com.Z4ki.Arno`).
+
+| Delivered | Where |
+|---|---|
+| `apk.runtime` fingerprints the build runtime (Unity/IL2CPP, Flutter, Hermes, native) so a run plans the right path; cross-platform decoder tools are registered and routed by a skill | `adapters/apk_runtime.py`, `registry.py`, `skills/cross-platform-decoding.toml` |
+| `code.native`: read-only radare2 over one `.so` (info/imports/exports/strings) | `adapters/code_native.py` |
+| `code.il2cpp`: runs Il2CppDumper over `libil2cpp.so` + `global-metadata.dat` from the APK, stores `dump.cs` (success = dump.cs produced, robust to the tool's non-zero exit) | `adapters/code_il2cpp.py` |
+| `net.http`: off-by-default, scope-gated, per-request-approved outbound egress with a bounded response, and a program-scope host model that refuses out-of-scope hosts at the gateway (`host` param type) | `adapters/net_http.py`, `gateway.py`, `models.py` |
+| Agent-triggered install (revises D3; recorded as D16): `arsenal.install` installs a registry-vetted, non-device-mutating tool by name only — opt-in per session (`Scope.allow_tool_install` / `--allow-tool-install`), per-install operator approval, source/checksum fixed by the registry, curated category subset. Install success is the same runnable check `arsenal.list` uses, with a precise error (bin dir, extracted contents, expected filenames) when the archive links no runnable binary | `adapters/arsenal_install.py`, `gateway.py`, `installer.py`, `registry.py` |
+| radare2 and Il2CppDumper install on Windows via GitHub-release fallback with a per-OS asset pattern | `installer.py`, `registry.py` |
+| Approval UX in `engage`: an approval carries through to run the install and continue in the same run; a loud dashboard banner | `agent.py` (`_await_approvals`), `tui.py`, `session_cli.py` |
+| Mid-run install reopens the calls it unblocks: `arsenal.install` success clears the dedup entries for failed calls whose newly-installed tool is their prerequisite, so `code.native`/`code.il2cpp` on the critical libs are retried in the same run | `agent.py` (`_clear_failed_dependents`) |
+| The recovered code is readable and searchable: `artifact.read` reads the `il2cpp-dump`/`-meta` and `native-analysis`/`-meta` kinds, and `code.search` scans a single text artifact (dump.cs, native analysis) through the same safe-regex, time-boxed, killable scanner | `adapters/artifact_read.py`, `adapters/code_tools.py`, `adapters/_codescan.py` |
+
+### Live-run lessons (2026-12-20/21, com.Z4ki.Arno)
+
+Across three Unity runs the chain was hardened end to end: first the installs didn't fire on approval (deferred to resume) and il2cppdumper grabbed the wrong Windows asset; then install "success" was reported from download metadata while `arsenal.list` saw no runnable binary (a silent false positive); then both installs finally landed (radare2 analysed 4 libs, Il2CppDumper recovered 6758 classes / 53170 methods) but the payoff was blocked by cached pre-install failures and an unreadable dump. All of these are fixed above.
+
+### Next capability exposed: a self-PoC runner (not started)
+
+The remaining gap this slice surfaced. On a run that recovered a flag's key/IV/ciphertext, the agent wrote its own offline PoC (`extract_flag.py`) and a Frida hook (`hook_flagcontrol.js`) but could not execute them, so it stopped at the recipe instead of the result. The agent can read, disassemble and reason, but it cannot run the proof it just wrote.
+
+What to build (a note, not yet designed): a sandboxed, bounded runner — a typed, operator-approved gateway tool — that executes the agent's own offline PoC script against artifacts already in the session (no network, no device, resource- and time-boxed, output captured and stored as an artifact like any other tool), and, once a device is in scope, the Frida route for the same (the bounded attach → inject → capture → detach runner already planned for M11 slice 2). Open questions: the language/interpreter surface and how it is sandboxed; whether a PoC may read only session artifacts or also a scratch workspace; how its output becomes evidence on a finding; and the line between this offline runner and the device-bound M10/M11 execution tools. Belongs with M10 (demonstrated exploitation) and M11 slice 2 (Frida). Noted at the operator's request (2026-12-21).

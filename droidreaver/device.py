@@ -19,6 +19,12 @@ from droidreaver.utils import PROBE_CMD_TIMEOUT, detect_platform, github_headers
 console = Console()
 
 DEFAULT_FRIDA_SERVER_PATH = "/data/local/tmp/frida-server"
+# Hard timeouts for adb commands so a dynamic/device step can never hang the run (and so a blocked
+# agent run stays cancellable). A shell command that holds the adb pipe open — e.g. a frida-server
+# started without detaching its stdout/stderr — would otherwise block forever (run_cmd's own timeout
+# defaults to None). Short shell ops reuse PROBE_CMD_TIMEOUT; a binary push gets longer.
+ADB_PUSH_TIMEOUT = 120
+FRIDA_START_TIMEOUT = 20
 FRIDA_TCP_PORT = 27042
 FRIDA_LISTEN = f"0.0.0.0:{FRIDA_TCP_PORT}"
 FRIDA_HOST = f"127.0.0.1:{FRIDA_TCP_PORT}"
@@ -85,7 +91,7 @@ def _adb_cmd(config: dict, serial: str | None = None) -> list[str]:
 
 def force_stop_app(config: dict, package: str, *, serial: str | None = None) -> None:
     """Force-stop an Android app before a Frida cold spawn."""
-    run_cmd(_adb_cmd(config, serial) + ["shell", "am", "force-stop", package])
+    run_cmd(_adb_cmd(config, serial) + ["shell", "am", "force-stop", package], timeout=PROBE_CMD_TIMEOUT)
 
 
 def launch_app(config: dict, package: str, *, serial: str | None = None) -> None:
@@ -229,7 +235,7 @@ def get_device_arch(config: dict, serial: str | None = None) -> str:
     if serial:
         cmd.extend(["-s", serial])
     cmd.extend(["shell", "getprop", "ro.product.cpu.abi"])
-    result = run_cmd(cmd)
+    result = run_cmd(cmd, timeout=PROBE_CMD_TIMEOUT)
     if result.returncode != 0:
         raise DeviceError(f"Could not detect device architecture: {result.stderr}")
     abi = (result.stdout or "").strip()
@@ -400,10 +406,10 @@ def push_frida_server(
                 local_bin.chmod(local_bin.stat().st_mode | stat.S_IEXEC)
             if _remote_file_size(cmd_base, dest) != local_bin.stat().st_size:
                 with work_spinner(f"[cyan]Pushing {arch} to {dest}…[/]", console=console):
-                    result = run_cmd(cmd_base + ["push", str(local_bin), dest])
+                    result = run_cmd(cmd_base + ["push", str(local_bin), dest], timeout=ADB_PUSH_TIMEOUT)
                 if result.returncode != 0:
                     raise DeviceError(f"adb push failed ({arch}): {result.stderr}")
-                run_cmd(cmd_base + ["shell", f"chmod 755 {dest}"])
+                run_cmd(cmd_base + ["shell", f"chmod 755 {dest}"], timeout=PROBE_CMD_TIMEOUT)
                 console.print(f"[green]✓[/] Pushed frida-server {frida_ver} ({arch})")
             else:
                 console.print(f"[dim]Device already has {arch} frida-server — skip push[/]")
@@ -435,7 +441,7 @@ def get_remote_frida_server_version(config: dict, serial: str | None = None) -> 
     cmd = "frida-ps -U"
     if serial:
         cmd = f"frida-ps -D {serial}"
-    result = run_cmd(cmd)
+    result = run_cmd(cmd, timeout=PROBE_CMD_TIMEOUT)
     if result.returncode != 0:
         return None
     # frida-ps doesn't show server version directly; use frida CLI
@@ -465,7 +471,7 @@ def check_frida_server_running(config: dict, serial: str | None = None) -> bool:
     if serial:
         cmd.extend(["-s", serial])
     cmd.extend(["shell", "pgrep frida-server"])
-    result = run_cmd(cmd)
+    result = run_cmd(cmd, timeout=PROBE_CMD_TIMEOUT)
     return result.returncode == 0 and bool((result.stdout or "").strip())
 
 
@@ -514,9 +520,10 @@ def _kill_frida_server(base: list[str]) -> None:
             "su",
             "-c",
             "pkill -9 frida-server 2>/dev/null; killall frida-server 2>/dev/null; true",
-        ]
+        ],
+        timeout=PROBE_CMD_TIMEOUT,
     )
-    run_cmd(base + ["shell", "pkill -9 -f frida-server 2>/dev/null || true"])
+    run_cmd(base + ["shell", "pkill -9 -f frida-server 2>/dev/null || true"], timeout=PROBE_CMD_TIMEOUT)
 
 
 def wait_for_frida_tcp(*, timeout: float = 8.0) -> bool:
@@ -579,14 +586,22 @@ def _start_frida_daemon(base: list[str], remote_path: str) -> None:
 
 
 def _root_frida_start_strategies(remote_path: str) -> list[list[str]]:
-    """ADB shell argv suffixes to try when starting frida-server as root."""
+    """ADB shell argv suffixes to try when starting frida-server as root.
+
+    Every strategy fully detaches frida-server's stdin/stdout/stderr (``</dev/null >/dev/null 2>&1``)
+    before backgrounding it. Without that redirection the started process keeps the ``adb shell``
+    output pipe open, so ``adb shell`` never returns and the caller blocks indefinitely — the cause
+    of the engage dynamic-phase hang. With it, ``adb shell`` returns as soon as the child is
+    backgrounded.
+    """
+    redir = "</dev/null >/dev/null 2>&1 &"
     return [
-        ["su", "-c", f"chmod 755 {remote_path}; exec {remote_path} &"],
-        ["su", "-c", f"nohup {remote_path} >/dev/null 2>&1 &"],
-        ["su", "-mm", "-c", f"{remote_path} &"],
-        ["su", "0", "sh", "-c", f"{remote_path} &"],
-        ["su", "-c", f"({remote_path} &) &"],
-        ["su", "-c", f"setsid {remote_path} &"],
+        ["su", "-c", f"chmod 755 {remote_path}; exec {remote_path} {redir}"],
+        ["su", "-c", f"nohup {remote_path} {redir}"],
+        ["su", "-mm", "-c", f"{remote_path} {redir}"],
+        ["su", "0", "sh", "-c", f"{remote_path} {redir}"],
+        ["su", "-c", f"setsid {remote_path} {redir}"],
+        ["su", "-c", f"nohup setsid {remote_path} {redir}"],
     ]
 
 
@@ -659,7 +674,7 @@ def restart_frida_server(
                     f"[dim]Trying Magisk su start strategy "
                     f"{idx}/{len(_root_frida_start_strategies(primary))}…[/]"
                 )
-            run_cmd(base + ["shell"] + strat)
+            run_cmd(base + ["shell"] + strat, timeout=FRIDA_START_TIMEOUT)
             time.sleep(1.5)
             status = frida_server_status(config, serial)
             if status.running and status.runs_as_root:
