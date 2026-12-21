@@ -324,14 +324,14 @@ def test_approval_records_are_append_only(state, device) -> None:
         db.close()
 
 
-def test_schema_is_v10_and_v9_databases_gain_the_tables(state) -> None:
-    assert SCHEMA_VERSION == 11
+def test_schema_has_the_approval_and_exploit_tables(state) -> None:
+    assert SCHEMA_VERSION == 12
     db = sqlite3.connect(state.dir / "state.db")
     try:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     finally:
         db.close()
-    assert {"approvals", "approval_decisions", "approval_consumptions"} <= tables
+    assert {"approvals", "approval_decisions", "approval_consumptions", "exploits"} <= tables
 
 
 # -- agent --------------------------------------------------------------------------------
