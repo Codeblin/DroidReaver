@@ -145,8 +145,9 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
     counts = _summarize(dump_text)
     warnings = ["dump.cs truncated to {} bytes".format(MAX_DUMP_BYTES)] if truncated else []
     summary = (f"Il2CppDumper recovered {counts['classes']} classes / {counts['methods']} methods from {lib} "
-               f"into dump.cs ({counts['lines']} lines). Search it for crypto, endpoints, keys and storage; "
-               "RVAs map each method back into the native binary for radare2/Ghidra.")
+               f"into the dump.cs artifact ({counts['lines']} lines). Search it with code_search (pass the "
+               "il2cpp-dump artifact id) for crypto, endpoints, keys and storage, and read a slice around a "
+               "hit with artifact_read. RVAs map each method back into the native binary for code_native.")
     return ToolOutcome(summary=summary, data={"lib": lib, "metadata": meta_member, **counts},
                        files=files, warnings=warnings)
 

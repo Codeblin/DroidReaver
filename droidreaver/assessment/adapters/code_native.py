@@ -81,8 +81,10 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
     payload = out.encode("utf-8", "replace")
     meta = json.dumps({"lib": lib, "commands": _R2_COMMANDS, "source": {"artifact": ref.id}},
                       indent=2).encode("utf-8")
-    summary = (f"radare2 read {lib}: {len(out.splitlines())} lines of info/imports/exports/strings "
-               f"(symbols and strings are the JNI entry points and constants to pivot from).")
+    summary = (f"radare2 read {lib}: {len(out.splitlines())} lines of info/imports/exports/strings into the "
+               "native-analysis artifact (symbols and strings are the JNI entry points and constants to pivot "
+               "from). Search it with code_search (pass the native-analysis artifact id) or read it with "
+               "artifact_read.")
     return ToolOutcome(
         summary=summary,
         data={"lib": lib, "lines": len(out.splitlines())},

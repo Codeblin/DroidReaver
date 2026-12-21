@@ -73,6 +73,44 @@ def scan(
     return {"results": hits, "matches": total, "files": files_with_hits, "stopped": stopped}
 
 
+def scan_file(
+    file_path: str,
+    rx: re.Pattern[str],
+    *,
+    name: str,
+    max_results: int,
+    result_chars: int,
+    max_line_scan: int,
+    deadline: float,
+    on_hit: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Search one text file (e.g. an Il2CppDumper ``dump.cs`` or a radare2 analysis).
+
+    Same deadline/result semantics as :func:`scan`, but over a single file instead of the ``.java``
+    members of a zip. Read line by line so a 500k-line dump never loads whole into memory.
+    """
+    hits: list[str] = []
+    total = 0
+    used = 0
+    stopped = False
+    with open(file_path, encoding="utf-8", errors="replace") as fh:
+        for i, raw in enumerate(fh, 1):
+            if time.monotonic() >= deadline:
+                stopped = True
+                break
+            line = raw.rstrip("\n")
+            if rx.search(line[:max_line_scan]):
+                total += 1
+                if len(hits) < max_results:
+                    hit = f"{name}:{i}: {line.strip()[:200]}"
+                    if used + len(hit) <= result_chars:
+                        hits.append(hit)
+                        used += len(hit) + 4
+                        if on_hit is not None:
+                            on_hit(hit)
+    return {"results": hits, "matches": total, "files": 1 if total else 0, "stopped": stopped}
+
+
 def _emit(obj: dict[str, Any]) -> None:
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -81,16 +119,17 @@ def _emit(obj: dict[str, Any]) -> None:
 def main(argv: list[str]) -> int:
     job = json.loads(argv[0])
     rx = re.compile(job["pattern"], job["flags"])
-    done = scan(
-        job["zip"],
-        rx,
-        prefix=job["prefix"],
+    common = dict(
         max_results=job["max_results"],
         result_chars=job["result_chars"],
         max_line_scan=job["max_line_scan"],
         deadline=time.monotonic() + job["soft_s"],
         on_hit=lambda hit: _emit({"hit": hit}),
     )
+    if "file" in job:
+        done = scan_file(job["file"], rx, name=job["name"], **common)
+    else:
+        done = scan(job["zip"], rx, prefix=job["prefix"], **common)
     del done["results"]  # already streamed
     _emit({"done": done})
     return 0

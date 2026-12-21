@@ -814,6 +814,14 @@ class CallLog:
         with self._lock:
             self._calls[key] = (count, invocation_id)
 
+    def snapshot(self) -> dict[str, tuple[int, str]]:
+        with self._lock:
+            return dict(self._calls)
+
+    def drop(self, key: str) -> None:
+        with self._lock:
+            self._calls.pop(key, None)
+
     @contextmanager
     def slot(self, key: str) -> Iterator[None]:
         with self._lock:
@@ -1330,7 +1338,43 @@ class SupervisedAgent:
         }
         if result.error_category:
             payload["error_category"] = result.error_category.value
+        if tool == "arsenal.install" and result.ok:
+            retryable = self._clear_failed_dependents((result.data or {}).get("tool"))
+            if retryable:
+                payload["retryable"] = retryable
         return payload, result.ok
+
+    def _clear_failed_dependents(self, installed: str | None) -> str | None:
+        """After ``installed`` lands mid-run, let earlier calls that failed for lack of it run again.
+
+        The dedup log (``CallLog``) otherwise refuses an identical call forever, so a ``code.native``
+        or ``code.il2cpp`` call that failed only because its prerequisite was missing would never be
+        retried once that prerequisite is installed. Drop the log entry (and the own-call mark) for
+        every *failed* invocation whose tool now has its newly-installed prerequisite, so the agent
+        can re-issue it. Returns a one-line nudge naming the tools, or None.
+        """
+        if not installed:
+            return None
+        cleared: dict[str, int] = {}
+        for key, (_count, inv) in self._calls.snapshot().items():
+            if not inv:
+                continue
+            stored = self.state.invocation(inv)
+            if stored is None or stored.get("status") == ToolStatus.OK.value:
+                continue
+            spec = get_spec(stored.get("tool") or "")
+            if spec is None or installed not in spec.requires:
+                continue
+            self._calls.drop(key)
+            self._own_calls.discard(key)
+            cleared[spec.name] = cleared.get(spec.name, 0) + 1
+        if not cleared:
+            return None
+        total = sum(cleared.values())
+        tools = ", ".join(f"{name} ({n})" for name, n in sorted(cleared.items()))
+        self._event("agent.retries_unblocked", "ok", tool=installed, cleared=total)
+        return (f"{installed} is now installed. {total} earlier call(s) that failed only because it was "
+                f"missing have been cleared and can be run again now: {tools}.")
 
     # -- run -------------------------------------------------------------------
 

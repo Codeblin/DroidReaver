@@ -131,3 +131,29 @@ def test_non_lib_path_is_refused(tmp_path: Path) -> None:
 
 def test_code_il2cpp_is_a_default_tool() -> None:
     assert "code.il2cpp" in DEFAULT_TOOLS
+
+
+def _dump_artifact_id(state) -> str:
+    ToolGateway(state, prereq_check=lambda n: True).invoke(
+        "code.il2cpp", {"apk": _apk_id(state), "lib": LIB}, actor="root")
+    return next(a.id for a in state.artifacts() if a.kind == "il2cpp-dump")
+
+
+def test_dump_is_searchable_with_code_search(state) -> None:
+    # The whole point of the dump is finding crypto/endpoints/keys in it; code.search must reach it.
+    dump = _dump_artifact_id(state)
+    gw = ToolGateway(state, prereq_check=lambda n: True)
+    literal = gw.invoke("code.search", {"artifact": dump, "pattern": "get_ApiKey"}, actor="root")
+    assert literal.status is ToolStatus.OK and literal.data["matches"] >= 1
+    assert any("get_ApiKey" in h for h in literal.data["results"])
+    rx = gw.invoke("code.search",
+                   {"artifact": dump, "pattern": r"get_[A-Za-z]+", "regex": True}, actor="root")
+    assert rx.status is ToolStatus.OK and rx.data["matches"] >= 1
+    assert any("get_ApiKey" in h for h in rx.data["results"])
+
+
+def test_dump_is_readable_with_artifact_read(state) -> None:
+    dump = _dump_artifact_id(state)
+    r = ToolGateway(state, prereq_check=lambda n: True).invoke(
+        "artifact.read", {"artifact": dump, "length": 300}, actor="root")
+    assert r.status is ToolStatus.OK and "ApiClient" in r.data["text"]
