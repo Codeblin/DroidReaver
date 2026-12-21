@@ -405,6 +405,43 @@ def test_engage_stores_an_operator_instruction_for_the_root(env, tmp_path: Path,
         assert _operator_instructions(st, "root") == ["ignore intents"]
 
 
+@pytest.mark.parametrize("flag, expected", [([], False), (["-mask-provider"], True)])
+def test_engage_mask_provider_flag_threads_to_the_model(env, tmp_path: Path, monkeypatch, flag, expected) -> None:
+    # Provider-egress masking is off by default (agent sees raw); --mask-provider turns it on.
+    from droidreaver.assessment import llm
+
+    store, apk, script = env
+    _finish_script(script)
+    monkeypatch.chdir(tmp_path)
+    seen: list[bool] = []
+    real = llm.AccountedModel
+
+    def spy(*a, **k):
+        seen.append(bool(k.get("mask_provider")))
+        return real(*a, **k)
+
+    monkeypatch.setattr(llm, "AccountedModel", spy)
+    r = _cli("engage", "-target", str(apk), "-basic", "-max-tokens", "500000",
+             "-authorized-by", "lab", "-workers", "0", "-y", *flag)
+    assert r.exit_code == 0, r.output
+    assert seen and all(m is expected for m in seen)
+
+
+def test_engage_report_is_unredacted_by_default(env, tmp_path: Path, monkeypatch) -> None:
+    # Non-interactive (and the default answer) means the report is the full findings.
+    store, apk, script = env
+    _finish_script(script)
+    monkeypatch.chdir(tmp_path)
+    r = _cli("engage", "-target", str(apk), "-basic", "-max-tokens", "500000",
+             "-authorized-by", "lab", "-workers", "0", "-y")
+    assert r.exit_code == 0, r.output
+    assert "unredacted" in r.output.lower()
+    [sid] = store.list_ids()
+    with store.open(sid) as st:
+        [ev] = [e for e in st.events(action="report.rendered")] or st.events(action="report.locked")
+    assert ev.data.get("redacted") is False
+
+
 def test_engage_errors_clearly_when_no_model_is_configured(cfg_path, tmp_path: Path, monkeypatch) -> None:
     apk = tmp_path / "app.apk"
     apk.write_bytes(fixture_apk())

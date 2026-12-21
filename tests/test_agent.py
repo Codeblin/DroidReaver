@@ -83,7 +83,8 @@ def _call(name: str, n: int = 0, **args) -> ToolCall:
 
 def _agent(state, script, **kw) -> tuple[SupervisedAgent, MockProvider]:
     provider = MockProvider(script)
-    model = AccountedModel(state, provider, pricing=None, max_retries=kw.pop("max_retries", 0))
+    model = AccountedModel(state, provider, pricing=None, max_retries=kw.pop("max_retries", 0),
+                           mask_provider=kw.pop("mask_provider", False))
     return SupervisedAgent(state, model, **kw), provider
 
 
@@ -139,7 +140,7 @@ def test_full_run_records_evidence_backed_observations(state) -> None:
     assert actions.count("model.call") == 4 and "agent.started" in actions and "agent.stopped" in actions
 
 
-def test_reasoning_and_narration_are_recorded_and_redacted(state) -> None:
+def test_reasoning_and_narration_are_recorded_raw_for_the_live_view(state) -> None:
     apk = _apk(state)
     script = [
         Reply(reasoning=f"Plan: inspect the manifest. I noticed the key {API_KEY} earlier.",
@@ -155,9 +156,10 @@ def test_reasoning_and_narration_are_recorded_and_redacted(state) -> None:
     data = events[0].data
     assert "manifest" in (data.get("reasoning", "") + data.get("narration", ""))
     assert data.get("narration") == "First I'll look at the manifest."
-    # a secret the model echoes in its thinking is redacted before it is stored
+    # The live conversation is never redacted during the engagement: the operator sees
+    # exactly what the agent thought, secrets and all (redaction is only for the report).
     blob = json.dumps([e.data for e in events])
-    assert API_KEY not in blob and "[REDACTED:google-api-key]" in blob
+    assert API_KEY in blob and "[REDACTED" not in blob
     # the empty finish turn (no text) records nothing
     assert all(e.data.get("reasoning") or e.data.get("narration") for e in events)
 
@@ -210,21 +212,36 @@ def test_system_prompt_requires_per_turn_narration() -> None:
         assert "never leave the content empty" in low
 
 
-def test_secrets_from_the_target_never_reach_the_provider(state) -> None:
+def test_provider_masking_is_off_by_default_so_the_agent_sees_raw(state) -> None:
+    # Default: the agent reasons over the raw tool output, so secrets do reach the
+    # provider as-is and nothing is counted as redacted.
     agent, provider = _agent(state, _happy_script(_apk(state)))
+    agent.run()
+    sent = json.dumps([[m.content for m in r.messages] for r in provider.requests])
+    assert API_KEY in sent and "[REDACTED:google-api-key]" not in sent
+    calls = state.events(action="model.call")
+    assert all(not e.data.get("redactions") for e in calls)
+    # The transcript records exactly what was sent (raw), and is still not evidence.
+    transcripts = state.artifacts(kind="transcript")
+    assert len(transcripts) == 4
+    assert any(API_KEY in state.artifact_path(t).read_text() for t in transcripts)
+    assert "not produced by a successful tool invocation" in state.check_evidence([transcripts[0].id])
+
+
+def test_mask_provider_redacts_secrets_before_they_reach_the_provider(state) -> None:
+    # Opt-in: with masking on, secrets are stripped from every outgoing message and the
+    # stored transcript, and the redaction is counted on the model.call event.
+    agent, provider = _agent(state, _happy_script(_apk(state)), mask_provider=True)
     agent.run()
     sent = json.dumps([[m.content for m in r.messages] for r in provider.requests])
     assert "[REDACTED:google-api-key]" in sent  # artifact.read returned the decoded manifest
     assert API_KEY not in sent
     calls = state.events(action="model.call")
     assert any(e.data["redactions"].get("google-api-key") for e in calls)
-
-    # Each call's transcript is stored, redacted, and is not usable as evidence.
     transcripts = state.artifacts(kind="transcript")
     assert len(transcripts) == 4
     for t in transcripts:
         assert API_KEY not in state.artifact_path(t).read_text()
-    assert "not produced by a successful tool invocation" in state.check_evidence([transcripts[0].id])
 
 
 # -- evidence and policy ----------------------------------------------------------
@@ -821,7 +838,7 @@ def test_engage_view_runs_a_real_session_on_its_worker_thread(state) -> None:
     assert state.session().status is SessionStatus.COMPLETED
 
 
-def test_operator_reply_is_redacted_and_asked_for(state) -> None:
+def test_operator_reply_is_recorded_raw_and_asked_for(state) -> None:
     from droidreaver.assessment.agent import OPERATOR_INSTRUCTION
     from droidreaver.assessment.models import Event
 
@@ -839,8 +856,9 @@ def test_operator_reply_is_redacted_and_asked_for(state) -> None:
 
     injected = [m.content for m in provider.requests[1].messages if "what key did you see?" in m.content]
     assert injected and "answer the operator" in injected[0]
+    # The live conversation is never redacted: the operator's reply is shown exactly.
     [reply] = state.events(action="operator.reply")
-    assert key not in reply.data["text"] and "[REDACTED:aws-access-key]" in reply.data["text"]
+    assert key in reply.data["text"] and "[REDACTED" not in reply.data["text"]
 
 
 def test_a_queued_worker_still_gets_a_note_sent_to_it_before_it_started(state) -> None:
