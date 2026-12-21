@@ -233,6 +233,9 @@ def assess(
 @click.option("--browser", "-browser", "browser", default=None, metavar="PATH",
               help="Browser to print the PDF with (default: DROIDREAVER_BROWSER, then an installed one)")
 @click.option("--plain", is_flag=True, help="No live view; show a spinner only")
+@click.option("--mask-provider", "-mask-provider", "mask_provider", is_flag=True,
+              help="Mask secrets and personal data out of everything sent to the model provider (and the stored "
+                   "transcript). Off by default: the agent reasons over the raw tool output.")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Skip the single start prompt")
 @click.pass_context
 def engage(
@@ -254,6 +257,7 @@ def engage(
     output: Path | None,
     browser: str | None,
     plain: bool,
+    mask_provider: bool,
     assume_yes: bool,
 ) -> None:
     """Engage a target with the pentest agent — one command, one window.
@@ -374,7 +378,8 @@ def engage(
 
     try:
         ctx.invoke(session_run, session_id=sid, max_steps=max_steps, max_workers=max_workers,
-                   max_parallel=max_parallel, assume_yes=True, plain=plain, quiet=True)
+                   max_parallel=max_parallel, assume_yes=True, plain=plain, quiet=True,
+                   mask_provider=mask_provider)
     except SystemExit as e:
         if e.code not in (0, None):
             console.print(f"Session [cyan]{sid}[/] did not finish. Resume it with "
@@ -395,45 +400,64 @@ def _engage_end_summary(sid: str) -> None:
         console.print(render_summary(snapshot(state)))
 
 
+def _ask_redact_report() -> bool:
+    """Ask, right before the report is written, whether to redact secrets and personal
+    data from it. Default (and the non-interactive answer) is no: the report then shows
+    exactly what was found. Redaction is only ever for the final report, never for the
+    live conversation during the engagement."""
+    if not sys.stdin.isatty():
+        return False
+    return click.confirm("Redact secrets and personal data from the report?", default=False)
+
+
 def _engage_locked_report(ctx: click.Context, sid: str, package_name: str, output: Path | None,
                           browser: str | None) -> None:
     """Write the report as a password-locked PDF (random password, shown once).
 
-    Falls back to a Markdown report when no browser is available to print the PDF,
-    or when pypdf is not installed, and says so.
+    Asks first whether to redact the report (default no → the full findings). Falls back
+    to a Markdown report when no browser is available to print the PDF, or when pypdf is
+    not installed, and says so.
     """
     from droidreaver.assessment.client_report import for_audience, render_html
     from droidreaver.assessment.models import Event
     from droidreaver.assessment.pdf import PdfError, encrypt_pdf, find_browser, generate_password, html_to_pdf
-    from droidreaver.assessment.report import build_report
+    from droidreaver.assessment.report import build_report, render_markdown
     from droidreaver.session_cli import _store
 
     stem = f"{_SAFE_NAME.sub('_', package_name)}-{sid}-report"
+    redact_secrets = _ask_redact_report()
+    kind_label = "redacted" if redact_secrets else "full (unredacted)"
     try:
         browser_path = find_browser(browser)
     except PdfError:
         browser_path = None
-    if browser_path is None:
-        md_out = output if (output and output.suffix == ".md") else Path.cwd() / f"{stem}.md"
-        console.print("[yellow]No browser found to print a PDF, so the report is Markdown (unlocked).[/] "
-                      "Install Edge/Chrome/Chromium for the password-locked PDF, or use "
-                      f"[cyan]droidreaver session report {sid} --format pdf[/].")
-        ctx.invoke(session_report, session_id=sid, fmt="md", output=md_out)
-        return
 
-    pdf_out = output if (output and output.suffix == ".pdf") else Path.cwd() / f"{stem}.pdf"
     store, _cfg = _store()
     with store.open(sid) as state:
-        report = for_audience(build_report(state), "internal")
+        report = for_audience(build_report(state), "internal", redact_secrets=redact_secrets)
+
+        # No browser (or PDF printing failed): write the report as unlocked Markdown.
+        def _write_markdown(reason: str | None) -> None:
+            md_out = output if (output and output.suffix == ".md") else Path.cwd() / f"{stem}.md"
+            md_out.write_text(render_markdown(report), encoding="utf-8")
+            note = f"[yellow]{reason}[/] " if reason else ""
+            console.print(f"{note}Report written to {md_out} [dim](Markdown, unlocked, {kind_label})[/].")
+            state.add_event(Event(session_id=sid, actor="operator", action="report.rendered", result="ok",
+                                  data={"path": str(md_out), "format": "md", "redacted": redact_secrets,
+                                        "redactions": report["redactions"]}))
+
+        if browser_path is None:
+            _write_markdown("No browser found to print a PDF, so the report is Markdown. "
+                            "Install Edge/Chrome/Chromium for the password-locked PDF.")
+            return
+
+        pdf_out = output if (output and output.suffix == ".pdf") else Path.cwd() / f"{stem}.pdf"
         try:
             printed = html_to_pdf(render_html(report), browser_path)
             password = generate_password()
             locked = encrypt_pdf(printed.data, password)
         except PdfError as e:
-            md_out = Path.cwd() / f"{stem}.md"
-            console.print(f"[yellow]Could not produce the locked PDF ({escape(str(e))}); writing Markdown "
-                          "instead.[/]")
-            ctx.invoke(session_report, session_id=sid, fmt="md", output=md_out)
+            _write_markdown(f"Could not produce the locked PDF ({escape(str(e))}); writing Markdown instead.")
             return
         pdf_out.write_bytes(locked)
         # Persist the key so a frozen or closed window can never trap it: a sidecar file
@@ -455,9 +479,10 @@ def _engage_locked_report(ctx: click.Context, sid: str, package_name: str, outpu
             key_note = f"\n[yellow]Could not write the key file ({escape(str(e))}).[/]"
         state.add_event(Event(session_id=sid, actor="operator", action="report.locked", result="ok",
                               data={"path": str(pdf_out), "encrypted": True, "password": password,
-                                    "key_file": str(key_out) if key_out else None}))
+                                    "key_file": str(key_out) if key_out else None,
+                                    "redacted": redact_secrets, "redactions": report["redactions"]}))
     console.print(Panel(
-        f"[bold]Report[/]    {pdf_out}\n[bold]Password[/]  [bold cyan]{password}[/]{key_note}\n"
+        f"[bold]Report[/]    {pdf_out}  [dim]({kind_label})[/]\n[bold]Password[/]  [bold cyan]{password}[/]{key_note}\n"
         "[dim]The PDF is encrypted. The password is saved in the key file above and in the\n"
         "session, so you can recover it with 'droidreaver session report-key " + sid + "'. "
         "The report\nalso regenerates unlocked with 'droidreaver session report " + sid + "'.[/]",

@@ -184,6 +184,23 @@ def test_client_report_redacts_restricts_and_leaves_out_working_notes(state) -> 
     assert "Left out of this client report" in render_markdown(client)
 
 
+def test_internal_report_is_unredacted_by_default_but_can_opt_into_redaction(state) -> None:
+    _session(state)
+    # Default internal report shows exactly what was found (no redaction).
+    plain = for_audience(build_report(state, generated_at=GEN))
+    assert FAKE_KEY in json.dumps(plain) and plain["redactions"] == {}
+    # Opt-in: secrets masked, but everything the internal report shows is kept (working
+    # notes, observations, usage) - unlike the client audience.
+    redacted = for_audience(build_report(state, generated_at=GEN), "internal", redact_secrets=True)
+    assert FAKE_KEY not in json.dumps(redacted)
+    assert redacted["redactions"]["aws-access-key"] >= 1
+    assert redacted["audience"] == "internal"
+    assert redacted["observations_included"] is True and redacted["observations"] != []
+    assert redacted["usage"] is not None
+    for text in (render_html(redacted), render_markdown(redacted)):
+        assert FAKE_KEY not in text and "[REDACTED:aws-access-key]" in text
+
+
 def test_client_report_can_include_observations(state) -> None:
     _session(state)
     client = for_audience(build_report(state), "client", include_observations=True)

@@ -88,11 +88,20 @@ class FakeAdb:
 ACTIONS = {
     S + "shell am start -W -n 'com.example.app/.ExportedActivity'":
         {"out": "Starting: Intent { cmp=com.example.app/.ExportedActivity }\nStatus: ok\n"},
-    S + "shell am start -W -a android.intent.action.VIEW -d 'myapp://pay?to=bob&amt=1'":
+    # White-label app: the exported class lives under a different Java package than the app id.
+    S + "shell am start -W -n 'com.example.app/com.vendor.ui.LoginActivity'":
+        {"out": "Starting: Intent { cmp=com.example.app/com.vendor.ui.LoginActivity }\nStatus: ok\n"},
+    S + "shell am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE "
+        "-d 'myapp://pay?to=bob&amt=1'":
         {"out": "Starting: Intent { act=android.intent.action.VIEW dat=myapp://pay?to=bob }\nStatus: ok\n"},
     S + "shell am start -W -n 'com.example.app/.Missing'":
         {"out": "Starting: Intent { cmp=com.example.app/.Missing }\n"
                 "Error: Activity class {com.example.app/.Missing} does not exist.\n"},
+    # A foreign-package class name is still launched under the in-scope app id, so it cannot reach
+    # another app; here the target app declares no such class, so the device reports it is missing.
+    S + "shell am start -W -n 'com.example.app/com.other.app.Evil'":
+        {"out": "Starting: Intent { cmp=com.example.app/com.other.app.Evil }\n"
+                "Error: Activity class {com.example.app/com.other.app.Evil} does not exist.\n"},
     S + "shell am broadcast -a com.example.ACTION_SYNC":
         {"out": "Broadcasting: Intent { act=com.example.ACTION_SYNC }\nBroadcast completed: result=0\n"},
     S + "shell content query --uri 'content://com.example.app.provider/items'":
@@ -215,6 +224,19 @@ def test_start_activity_follows_a_deep_link_and_quotes_the_uri_safely(state, adb
     # The URI (with ? and &) reached the device single-quoted, never as shell syntax.
     sent = [" ".join(c) for c in adb.calls() if any("am start" in a for a in c)]
     assert sent and "-d 'myapp://pay?to=bob&amt=1'" in sent[-1]
+    # The VIEW intent carries the BROWSABLE category so real deep-link filters resolve.
+    assert "-c android.intent.category.BROWSABLE" in sent[-1]
+
+
+def test_start_activity_launches_a_fully_qualified_white_label_component(state, adb) -> None:
+    # A repackaged / white-label app ships its classes under a package other than the app id.
+    # The manifest-exact fully qualified class must launch, scoped under the in-scope app id.
+    r = _run(state, "device.start_activity",
+             {"device": SERIAL, "component": "com.vendor.ui.LoginActivity"})
+    assert r.status is ToolStatus.OK and "Status: ok" in r.data["status_line"]
+    sent = [" ".join(c) for c in adb.calls() if any("am start" in a for a in c)]
+    assert sent and "-n 'com.example.app/com.vendor.ui.LoginActivity'" in sent[-1]
+    assert state.check_evidence([r.invocation_id]) is None
 
 
 def test_start_activity_reports_a_launch_error(state, adb) -> None:
@@ -222,9 +244,20 @@ def test_start_activity_reports_a_launch_error(state, adb) -> None:
     assert r.status is ToolStatus.ERROR and "did not launch" in r.summary
 
 
-def test_start_activity_refuses_a_component_outside_the_target_package(state, adb) -> None:
+def test_start_activity_scopes_a_foreign_package_class_under_the_target_app(state, adb) -> None:
+    # A class name is just the class half of `-n pkg/class`; the pkg half is always the in-scope
+    # app id, so even a foreign-looking package name cannot redirect the launch to another app.
     r = _run(state, "device.start_activity", {"device": SERIAL, "component": "com.other.app.Evil"})
-    assert r.status is ToolStatus.ERROR and r.error_category is ErrorCategory.OUT_OF_SCOPE
+    sent = [" ".join(c) for c in adb.calls() if any("am start" in a for a in c)]
+    assert sent and "-n 'com.example.app/com.other.app.Evil'" in sent[-1]
+    # The target app declares no such class, so the device reports it is missing (not a scope bypass).
+    assert r.status is ToolStatus.ERROR and "did not launch" in r.summary
+
+
+def test_start_activity_refuses_a_component_with_a_slash(state, adb) -> None:
+    # The class half can never carry its own `pkg/` and escape the in-scope app id.
+    r = _run(state, "device.start_activity", {"device": SERIAL, "component": "com.other.app/Evil"})
+    assert r.status is ToolStatus.ERROR and r.error_category is ErrorCategory.INVALID_PARAMS
     assert not any("am start" in " ".join(c) for c in adb.calls())
 
 

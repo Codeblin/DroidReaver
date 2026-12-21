@@ -66,7 +66,6 @@ from droidreaver.assessment.depth import AREAS, CoverageStatus, profile_for
 from droidreaver.assessment.adapters.device_tools import latest_probes
 from droidreaver.assessment.gateway import ACTIVE_STATUSES, ToolGateway, get_spec
 from droidreaver.assessment.llm import AccountedModel, SessionInactive
-from droidreaver.assessment.redact import redact
 from droidreaver.assessment.models import (
     ATTACHMENT_KIND,
     ApprovalStatus,
@@ -1509,15 +1508,17 @@ class SupervisedAgent:
     def _record_reply(self, content: str) -> None:
         """Store the agent's answer to an operator instruction, so the live view shows it.
 
-        Only the turn right after an instruction is recorded (not every turn's text);
-        it is redacted like outgoing text, since a model may quote APK secrets.
+        Only the turn right after an instruction is recorded (not every turn's text).
+        It is stored as-is (just capped): the live conversation is never redacted during
+        the engagement, so the operator sees exactly what the agent said. Redaction, when
+        asked for, applies only to the final report.
         """
         if not self._reply_due:
             return
         self._reply_due = False
         text = (content or "").strip()
         if text:
-            self._event("operator.reply", "ok", text=_clip(redact(text).text, REPLY_MAX))
+            self._event("operator.reply", "ok", text=_clip(text, REPLY_MAX))
 
     def _record_reasoning(self, response: Any) -> None:
         """Surface the model's thinking and narration for this turn (M9.4).
@@ -1525,8 +1526,10 @@ class SupervisedAgent:
         Records one ``agent.reasoning`` event per turn so the live view and report
         show the investigation in plain language, not just a stream of tool calls.
         ``reasoning`` is the provider's separate thinking channel (when it has one);
-        ``narration`` is the assistant's own words. Both are redacted (a model may
-        quote APK secrets) and capped; the full text is also in the call transcript.
+        ``narration`` is the assistant's own words. Both are stored as-is (just capped):
+        the live conversation is never redacted during the engagement, so the operator
+        sees exactly what is happening. Redaction, when asked for, applies only to the
+        final report. The full text is also in the call transcript.
         """
         reasoning = (getattr(response, "reasoning", "") or "").strip()
         narration = (response.content or "").strip()
@@ -1534,9 +1537,9 @@ class SupervisedAgent:
             return
         data: dict[str, Any] = {}
         if reasoning:
-            data["reasoning"] = _clip(redact(reasoning).text, REASONING_MAX)
+            data["reasoning"] = _clip(reasoning, REASONING_MAX)
         if narration:
-            data["narration"] = _clip(redact(narration).text, REASONING_MAX)
+            data["narration"] = _clip(narration, REASONING_MAX)
         self._event("agent.reasoning", "ok", **data)
 
     def _loop(self, messages: list[Message]) -> tuple[StopReason, str]:
