@@ -6,6 +6,7 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 
 ### Fixed
 
+- Reports include what the agent demonstrated live. An exploit record appears under Proof-of-concept evidence (and under its finding in Markdown) with its result, technique and evidence, kept apart from the tester's PoCs. A finding that cites its exploit is no longer reported as having evidence that is missing. The scope section no longer says that nothing was changed, started or tested over the network when the run did exactly that. Report format 12.
 - Runs no longer stop with `no-progress` while approved or undecided actions are open. An approved action now runs at the agent's next step instead of only when the agent finishes or the session is resumed, workers included. After an install, calls that failed for lack of that tool can be made again. When only your decision can move the run forward, `engage` waits for it; without a live view the run pauses as `awaiting-approval`. The dashboard shows approved actions that have not run and says in words why a run stopped. Cancelling while the agent waits for an approval no longer crashes the run.
 
 ### Added

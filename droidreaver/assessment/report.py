@@ -14,6 +14,9 @@ from droidreaver.assessment.adapters.device_tools import latest_probes
 from droidreaver.assessment.budget import Ledger
 from droidreaver.assessment.depth import AREAS, profile_for
 from droidreaver.assessment.models import (
+    LIVE_EVIDENCE_TOOLS,
+    ExploitState,
+    Risk,
     OPERATOR_ACTOR,
     Review,
     SessionStatus,
@@ -23,7 +26,7 @@ from droidreaver.assessment.models import (
 )
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "11"
+REPORT_FORMAT_VERSION = "12"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
@@ -82,6 +85,11 @@ class _Evidence:
         if art is not None:
             return {"id": ref, "type": "artifact", "kind": art.kind, "sha256": art.sha256, "path": art.path,
                     "origin": art.origin, "intact": self.intact(art)}
+        ex = state.exploit(ref)
+        if ex is not None:
+            # A finding may cite the exploit that proves it; the exploit stands on its own live evidence.
+            return {"id": ref, "type": "exploit", "title": ex["title"], "state": ex["state"],
+                    "intact": self.problem(ex["evidence"], state.exploit_evidence_problem(ex)) is None}
         return {"id": ref, "type": "unresolved", "intact": False}
 
     def problem(self, refs: list[str], base: str | None) -> str | None:
@@ -112,6 +120,33 @@ def _pocs(ev: _Evidence, finding_id: str) -> list[dict[str, Any]]:
     return out
 
 
+def _exploits(ev: _Evidence) -> list[dict[str, Any]]:
+    """The agent's live demonstrations, with their evidence resolved and hash-checked."""
+    out = []
+    for x in ev.state.exploits():
+        problem = ev.problem(x["evidence"], ev.state.exploit_evidence_problem(x))
+        out.append({**x, "evidence": [ev.resolve(r) for r in x["evidence"]], "current": x["superseded_by"] is None,
+                    "evidence_problem": problem, "evidence_valid": problem is None})
+    return out
+
+
+def _exploit_status(exploits: list[dict[str, Any]]) -> str:
+    """How far the agent got in demonstrating a finding live, from its current exploit records."""
+    states = {x["state"] for x in exploits if x["current"]}
+    for s in (ExploitState.PROVEN, ExploitState.INCONCLUSIVE, ExploitState.ATTEMPTED):
+        if s.value in states:
+            return s.value
+    return "none"
+
+
+def _acting_tools(tools_used: dict[str, str]) -> list[str]:
+    """Tools of this session that act on a device, the app or a host, as opposed to reading."""
+    from droidreaver.assessment.gateway import get_spec
+
+    return sorted(t for t in tools_used if t in LIVE_EVIDENCE_TOOLS or (
+        t.startswith(("device.", "console.", "arsenal.console")) and (spec := get_spec(t)) and spec.risk is not Risk.READ_ONLY))
+
+
 def _poc_status(pocs: list[dict[str, Any]]) -> str:
     """One word for a finding's demonstration status, from its current (not superseded) PoCs."""
     outcomes = {p["outcome"] for p in pocs if p["current"]}
@@ -124,8 +159,10 @@ def _poc_status(pocs: list[dict[str, Any]]) -> str:
 def _findings(ev: _Evidence) -> list[dict[str, Any]]:
     state = ev.state
     out = []
+    exploits = _exploits(ev)
     for f in state.findings():
         pocs = _pocs(ev, f["id"])
+        demos = [x for x in exploits if f["id"] in x["finding_ids"]]
         history = state.finding_history(f["id"])
         agent_revs = [h for h in history if h["actor"] != OPERATOR_ACTOR]
         reviewed = f["review"] != Review.UNREVIEWED.value
@@ -147,6 +184,8 @@ def _findings(ev: _Evidence) -> list[dict[str, Any]]:
             "section": _section(f),
             "pocs": pocs,
             "poc_status": _poc_status(pocs),
+            "exploits": demos,
+            "exploit_status": _exploit_status(demos),
             "history": [{k: h[k] for k in ("rev", "actor", "state", "confidence", "reason", "created_at",
                                            "review", "severity", "cvss", "suggested_severity")}
                         for h in history],
@@ -294,12 +333,23 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         limitations[0] = ("DroidReaver performed static analysis of the APK only; the PoC results in this report "
                           "were carried out and recorded by the tester, not by DroidReaver.")
     device_tools = sorted(t for t in tools_used if t.startswith("device."))
-    if device_tools:
+    acting = _acting_tools(tools_used)
+    exploits = list({x["id"]: x for f in findings for x in f["exploits"]}.values())
+    if acting:
+        limitations[0] = ("Static analysis of the APK plus live testing by DroidReaver within the authorized scope ("
+                          + ", ".join(acting) + "). Only what these runs exercised was tested live.")
+        if any(p["results"] for p in all_pocs):
+            limitations[0] += " PoC results were carried out and recorded by the tester."
+    elif device_tools:
         limitations[0] = ("Static analysis of the APK plus read-only device checks (" + ", ".join(device_tools)
                           + "); nothing on the device was changed, the app was not started by DroidReaver, and "
                           "no network testing was performed.")
         if any(p["results"] for p in all_pocs):
             limitations[0] += " PoC results were carried out and recorded by the tester."
+    if any(x["state"] == ExploitState.PROVEN.value for x in exploits):
+        limitations[1] = ("Observations are unverified facts about the package and need human review. What the agent "
+                          "demonstrated live is listed with the proof-of-concept evidence and is not reviewed yet "
+                          "unless the finding is.")
     for d in devices:
         if d["probe"] is None:
             limitations.append(f"Device {d['serial']} is in scope but was never probed successfully; nothing "
@@ -311,7 +361,8 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         elif app.get("matches_scope") is False:
             limitations.append(f"The app installed on {d['serial']} is not the APK in scope (different SHA-256); "
                                "device evidence describes another build.")
-        skipped = [m for m in d["probe"]["data"].get("methods", []) if m["status"] != "available"]
+        skipped = [m for m in d["probe"]["data"].get("methods", []) if m["status"] != "available"
+                   and not (m["id"] == "frida" and "arsenal.run_dynamic" in tools_used)]
         if skipped:
             limitations.append(f"Validation methods not used on {d['serial']}: "
                                + "; ".join(f"{m['id']} ({m['status']}: {m['reason']})" for m in skipped))
@@ -400,6 +451,14 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         limitations.append(f"{len(bad_findings)} finding(s) cite evidence that no longer resolves: "
                            f"{', '.join(bad_findings)}.")
 
+    by_exploit: dict[str, int] = {}
+    for x in exploits:
+        if x["current"]:
+            by_exploit[x["state"]] = by_exploit.get(x["state"], 0) + 1
+    bad_exploits = [x["id"] for x in exploits if not x["evidence_valid"]]
+    if bad_exploits:
+        limitations.append(f"{len(bad_exploits)} live demonstration(s) cite evidence that no longer resolves or "
+                           f"matches its hash: {', '.join(bad_exploits)}.")
     current_pocs = [p for p in all_pocs if p["current"]]
     by_outcome: dict[str, int] = {}
     for p in current_pocs:
@@ -475,6 +534,10 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
             # Current (not superseded) PoCs by their latest result; not_run means no result yet.
             "pocs_by_outcome": dict(sorted(by_outcome.items())),
             "findings_with_succeeded_poc": sum(f["poc_status"] == "succeeded" for f in findings),
+            # The agent's own live demonstrations (current records), kept apart from the tester's PoCs.
+            "exploits": len(exploits),
+            "exploits_by_state": dict(sorted(by_exploit.items())),
+            "findings_proven_live": sum(f["exploit_status"] == ExploitState.PROVEN.value for f in findings),
             "attachments": len(attachments),
             "approvals": len(approvals),
             "approvals_by_status": dict(sorted(by_approval.items())),
@@ -516,6 +579,9 @@ def _md_ref(e: dict[str, Any]) -> str:
         return f"`{e['id']}` ({e['tool']}{'' if e['intact'] else ', OUTPUT MODIFIED OR MISSING'})"
     if e["type"] == "artifact":
         return f"`{e['id']}` ({e['kind']}{'' if e['intact'] else ', MODIFIED OR MISSING'})"
+    if e["type"] == "exploit":
+        return (f"`{e['id']}` (live demonstration, {e['state']}"
+                f"{'' if e['intact'] else ', EVIDENCE MODIFIED OR MISSING'})")
     return f"`{e['id']}` (does not resolve)"
 
 
@@ -525,6 +591,30 @@ _POC_STATUS_TEXT = {
     "inconclusive": "the tester's PoC was inconclusive",
     "not_run": "PoC proposed, not yet run",
 }
+
+
+EXPLOIT_STATUS_TEXT = {
+    "proven": "demonstrated live by the agent",
+    "attempted": "tried live by the agent, not demonstrated",
+    "inconclusive": "tried live by the agent, inconclusive",
+    "none": "not tried live",
+}
+
+
+def _render_exploits(w, f: dict[str, Any]) -> None:
+    w(f"Live demonstration *(agent)*: {EXPLOIT_STATUS_TEXT[f['exploit_status']]}.")
+    w("")
+    for x in f["exploits"]:
+        state = "" if x["current"] else f" — superseded by `{x['superseded_by']}`"
+        w(f"- **`{x['id']}`: {_md_escape(x['title'])}** — **{x['state']}** at {x['created_at']}{state}")
+        w(f"  - Technique: {_md_escape(x['technique'])}")
+        w(f"  - What it shows *(model-written)*: {_md_escape(x['claim'])}")
+        if x["parent_ids"]:
+            w("  - Builds on: " + ", ".join(f"`{p}`" for p in x["parent_ids"]))
+        w("  - Evidence: " + ", ".join(_md_ref(e) for e in x["evidence"]))
+        if not x["evidence_valid"]:
+            w(f"  - **Evidence problem:** {_md_escape(x['evidence_problem'])}")
+    w("")
 
 
 def _render_pocs(w, f: dict[str, Any]) -> None:
@@ -602,6 +692,10 @@ def render_markdown(report: dict[str, Any]) -> str:
         w("")
         w("Suggested by the agent, not yet set by a tester *(model-written, unverified)*: " + ", ".join(
             f"{k.capitalize()} {v}" for k, v in c["findings_by_suggested_severity"].items()) + ".")
+    if c["exploits"]:
+        w("")
+        w("Live demonstrations *(agent)*: " + ", ".join(f"{k} {v}" for k, v in c["exploits_by_state"].items())
+          + f". Findings demonstrated live: {c['findings_proven_live']}.")
     if c["pocs"]:
         w("")
         w(f"PoC records *(tester)*: {c['pocs']}; current ones by latest result: "
@@ -793,17 +887,14 @@ def render_markdown(report: dict[str, Any]) -> str:
             w(f"Observations: {', '.join(f'`{o}`' for o in f['observations'])}")
             for label, refs in (("Supporting evidence", f["supporting"]), ("Refuting evidence", f["refuting"])):
                 if refs:
-                    w(f"{label}: " + ", ".join(
-                        f"`{e['id']}`" + (f" ({e['tool']}{'' if e['intact'] else ', OUTPUT MODIFIED OR MISSING'})"
-                                          if e["type"] == "invocation" else
-                                          f" ({e['kind']}{'' if e['intact'] else ', MODIFIED OR MISSING'})"
-                                          if e["type"] == "artifact" else " (does not resolve)")
-                        for e in refs))
+                    w(f"{label}: " + ", ".join(_md_ref(e) for e in refs))
             if not f["evidence_valid"]:
                 w(f"- **Evidence problem:** {f['evidence_problem']}")
             if f["last_agent_change"]:
                 w(f"Last agent change *(model-written reason)*: {_md_escape(f['last_agent_change']['reason'])}")
             w("")
+            if f["exploits"]:
+                _render_exploits(w, f)
             if f["pocs"]:
                 _render_pocs(w, f)
 
