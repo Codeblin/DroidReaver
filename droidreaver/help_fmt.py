@@ -64,7 +64,7 @@ CORE_SECTIONS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "info",
         ),
     ),
-    ("Assessment", ("assess", "agent", "session")),
+    ("Assessment", ("engage", "agent", "session")),
     ("Configuration", ("config",)),
 )
 

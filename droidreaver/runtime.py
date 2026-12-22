@@ -52,7 +52,7 @@ RESERVED_COMMANDS = frozenset(
         "get",
         "device",
         "session",
-        "assess",
+        "engage",
         "agent",
     }
 )

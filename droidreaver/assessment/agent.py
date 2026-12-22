@@ -911,7 +911,7 @@ class SupervisedAgent:
         self.actor = actor
         # Interactive runs (engage): instead of pausing the moment the agent finishes with actions
         # still awaiting approval, wait for the operator to decide them in the live view, run the
-        # approved ones, and continue. Non-interactive runs (assess, plain) keep the pause-and-resume
+        # approved ones, and continue. Non-interactive runs (`engage --plain`) keep the pause-and-resume
         # model. Workers never wait (they default False).
         self.wait_for_approvals = wait_for_approvals
         self.state = state

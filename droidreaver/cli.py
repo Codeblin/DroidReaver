@@ -93,7 +93,7 @@ from droidreaver.versions import (
     use_frida_version,
 )
 from droidreaver.workspace import find_git_root, init_workspace
-from droidreaver.assess_cli import agent_group, assess, engage, pentest
+from droidreaver.assess_cli import agent_group, engage
 from droidreaver.session_cli import session_group
 from droidreaver.eval_cli import eval_group
 from droidreaver.mcp_cli import mcp_group
@@ -1698,8 +1698,6 @@ def _register_tool_runners() -> None:
 
 
 main.add_command(session_group)
-main.add_command(assess)
-main.add_command(pentest)
 main.add_command(engage)
 main.add_command(agent_group)
 main.add_command(eval_group)

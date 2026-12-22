@@ -1,4 +1,4 @@
-"""One-command flow (`assess`), guided provider setup (`agent setup`) and latest-session defaults."""
+"""The run command (`engage`), guided provider setup (`agent setup`) and latest-session defaults."""
 
 from __future__ import annotations
 
@@ -11,10 +11,12 @@ from click.testing import CliRunner
 from droidreaver.assessment.models import SessionStatus
 from droidreaver.assessment.store import SessionStore
 from droidreaver.providers import ToolCall
+from droidreaver.providers.factory import build_provider
 from droidreaver.providers.mock import MockProvider, Reply
 from tests.axml_builder import fixture_apk
 
 PKG = "com.example.app"
+_REAL_BUILD_PROVIDER = build_provider  # the `env` fixture replaces it
 
 
 def _cli(*args: str):
@@ -70,72 +72,152 @@ def _finish_script(script: list) -> None:
     ])
 
 
-# -- assess ---------------------------------------------------------------------------
+# -- engage: checks before anything is created ------------------------------------------
 
 
-def test_assess_runs_init_run_and_report(env, tmp_path: Path, monkeypatch) -> None:
-    store, apk, script = env
-    _finish_script(script)
-    monkeypatch.chdir(tmp_path)
-    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "500000", "--yes")
-    assert r.exit_code == 0, r.output
-    [sid] = store.list_ids()
-    assert "1/3 Session" in r.output and "2/3 Agent run" in r.output and "3/3 Report" in r.output
-    report = tmp_path / f"{PKG}-{sid}-report.md"
-    assert report.is_file() and PKG in report.read_text(encoding="utf-8")
-    with store.open(sid) as st:
-        assert st.session().status is SessionStatus.COMPLETED
-        assert len(st.artifacts(kind="report")) == 1
-
-
-def test_assess_needs_a_budget(env) -> None:
+@pytest.mark.parametrize("command", ["assess", "pentest"])
+def test_the_old_run_commands_are_gone(env, command: str) -> None:
     store, apk, _ = env
-    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--yes")
-    assert r.exit_code == 2 and "--budget-usd or --max-tokens" in r.output
+    r = _cli(command, str(apk), "--yes")
+    assert r.exit_code == 2 and f"No such command '{command}'" in r.output
     assert store.list_ids() == []
 
 
-def test_assess_checks_the_provider_before_creating_a_session(cfg_path, monkeypatch, tmp_path) -> None:
-    from droidreaver import session_cli
-
-    store = SessionStore(tmp_path / "sessions")
-    monkeypatch.setattr(session_cli, "_store", lambda: (store, {}))
-    apk = tmp_path / "app.apk"
-    apk.write_bytes(fixture_apk())
-    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "1000", "--yes")
-    assert r.exit_code == 2 and "agent setup" in r.output
+def test_engage_needs_a_budget(env) -> None:
+    store, apk, _ = env
+    r = _cli("engage", "-t", str(apk), "--authorized-by", "lab", "--yes")
+    assert r.exit_code == 2 and "no budget" in r.output
     assert store.list_ids() == []
 
-    # zai configured, key missing: same early refusal.
+
+def test_engage_checks_the_provider_before_creating_a_session(env) -> None:
+    store, apk, _ = env
+    # zai configured, key missing: refused before a session exists.
     assert _cli("agent", "setup", "--provider", "zai", "--model", "glm-4.6", "--no-pricing", "--yes").exit_code == 0
-    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "1000", "--yes")
+    from droidreaver.providers import factory
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(factory, "build_provider", _REAL_BUILD_PROVIDER)
+        r = _cli("engage", "-t", str(apk), "--authorized-by", "lab", "--max-tokens", "1000", "--yes")
     assert r.exit_code == 2 and "DROIDREAVER_ZAI_API_KEY" in r.output
     assert store.list_ids() == []
 
 
-def test_assess_money_budget_needs_pricing(env) -> None:
+def test_engage_money_budget_needs_pricing(env) -> None:
     store, apk, _ = env
-    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--budget-usd", "0.5", "--yes")
+    r = _cli("engage", "-t", str(apk), "--authorized-by", "lab", "--budget-usd", "0.5", "--yes")
     assert r.exit_code == 2 and "needs pricing" in r.output
     assert store.list_ids() == []
 
 
-def test_assess_without_confirmation_creates_nothing(env) -> None:
+def test_engage_without_confirmation_creates_nothing(env) -> None:
     store, apk, _ = env
-    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "1000")
+    r = _cli("engage", "-t", str(apk), "--authorized-by", "lab", "--max-tokens", "1000")
     assert r.exit_code == 2 and "must be confirmed" in r.output
     assert store.list_ids() == []
 
 
-def test_assess_report_is_written_when_the_run_stops_early(env, tmp_path: Path) -> None:
-    _, apk, script = env
-    script.extend([Reply("thinking")] * 5)  # no tool calls: no-progress stop
-    out = tmp_path / "r.md"
-    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--max-tokens", "500000",
-             "--yes", "-o", str(out))
+# -- engage: scope and output flags -------------------------------------------------------
+
+
+def _engage(apk: Path, *extra: str):
+    return _cli("engage", "-t", str(apk), "--authorized-by", "lab", "--max-tokens", "500000", "-w", "0",
+                "--plain", "-y", *extra)
+
+
+def test_engage_scope_flags_reach_the_scope_and_the_summary(env, tmp_path: Path) -> None:
+    store, apk, script = env
+    _finish_script(script)
+    r = _engage(apk, "--extended", "--also-package", "com.example.helper", "--lab-host", "*.example.com",
+                "--exclude", "prod.example.com", "--note", "ticket 42", "-o", str(tmp_path / "r.md"))
     assert r.exit_code == 0, r.output
-    assert "no-progress" in r.output and out.is_file()
-    assert "not complete" in out.read_text(encoding="utf-8")
+    for shown in ("com.example.helper", "*.example.com", "prod.example.com", "ticket 42", "as-is"):
+        assert shown in r.output
+    [sid] = store.list_ids()
+    with store.open(sid) as st:
+        scope = st.session().scope
+    assert scope.permits_package("com.example.helper") and scope.authorization_note == "ticket 42"
+    assert scope.permits_host("api.example.com") and not scope.permits_host("prod.example.com")
+    assert scope.permitted_devices == () and scope.lab_auto is False
+
+
+def test_engage_package_overrides_the_manifest_and_says_so(env, tmp_path: Path) -> None:
+    store, apk, script = env
+    _finish_script(script)
+    r = _engage(apk, "--package", "com.other.app", "-o", str(tmp_path / "r.md"))
+    assert r.exit_code == 0, r.output
+    assert "manifest says" in r.output
+    [sid] = store.list_ids()
+    with store.open(sid) as st:
+        assert st.session().scope.package_name == "com.other.app"
+
+
+def test_engage_package_must_match_a_package_target(env) -> None:
+    store, _apk, _ = env
+    r = _cli("engage", "-t", "com.dev.ai", "-d", "emulator-5554", "--package", "com.other.app", "-y")
+    assert r.exit_code == 2 and "--also-package" in r.output
+    assert store.list_ids() == []
+
+
+def test_engage_devices_repeat_and_auto(monkeypatch) -> None:
+    import click
+
+    from droidreaver import device
+    from droidreaver.assess_cli import _resolve_devices
+
+    connected = ["emulator-5554"]
+    monkeypatch.setattr(device, "list_devices", lambda cfg: connected)
+    assert _resolve_devices(()) == ()  # a connected device is never used unless asked for
+    assert _resolve_devices(("a", "b", "a")) == ("a", "b")
+    assert _resolve_devices(("auto",)) == ("emulator-5554",)
+    with pytest.raises(click.UsageError, match="combined"):
+        _resolve_devices(("auto", "a"))
+    connected.append("emulator-5556")
+    with pytest.raises(click.UsageError, match="2 devices"):
+        _resolve_devices(("auto",))
+    connected.clear()
+    with pytest.raises(click.UsageError, match="no device is connected"):
+        _resolve_devices(("auto",))
+
+
+def test_engage_writes_markdown_when_asked_even_with_a_browser(env, tmp_path: Path, monkeypatch) -> None:
+    from droidreaver.assessment import pdf
+
+    _store, apk, script = env
+    script.extend([Reply("thinking")] * 5)  # no tool calls: the run stops early and still gets a report
+    monkeypatch.setattr(pdf, "find_browser", lambda explicit=None: Path("chrome"))
+    monkeypatch.chdir(tmp_path)
+    out = tmp_path / "r.md"
+    r = _engage(apk, "-o", str(out))
+    assert r.exit_code == 0, r.output
+    assert "no-progress" in r.output and "not complete" in out.read_text(encoding="utf-8")
+    assert not list(tmp_path.glob("*.pdf"))
+
+
+def test_engage_refuses_an_output_type_it_cannot_write(env, tmp_path: Path) -> None:
+    store, apk, _ = env
+    r = _engage(apk, "-o", str(tmp_path / "r.docx"))
+    assert r.exit_code == 2 and ".pdf" in r.output
+    assert store.list_ids() == []
+
+
+@pytest.mark.parametrize("flag, redacted", [("--redact-report", True), ("--no-redact-report", False)])
+def test_engage_redact_flag_answers_the_question(env, tmp_path: Path, monkeypatch, flag, redacted) -> None:
+    from droidreaver import assess_cli
+
+    store, apk, script = env
+    _finish_script(script)
+
+    def asked() -> bool:
+        raise AssertionError("the flag already answered this")
+
+    monkeypatch.setattr(assess_cli, "_ask_redact_report", asked)
+    r = _engage(apk, flag, "-o", str(tmp_path / "r.md"))
+    assert r.exit_code == 0, r.output
+    [sid] = store.list_ids()
+    with store.open(sid) as st:
+        [ev] = st.events(action="report.rendered")
+    assert ev.data["redacted"] is redacted
 
 
 # -- latest-session defaults ---------------------------------------------------------------

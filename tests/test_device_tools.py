@@ -380,7 +380,7 @@ def test_report_without_devices_has_no_device_section(store, tmp_path) -> None:
 # -- CLI -------------------------------------------------------------------------------
 
 
-def test_assess_with_a_device_probes_it_and_reports_it(env, tmp_path, monkeypatch) -> None:
+def test_engage_with_a_device_probes_it_and_reports_it(env, tmp_path, monkeypatch) -> None:
     from droidreaver import utils
 
     store, apk, script = env
@@ -392,14 +392,14 @@ def test_assess_with_a_device_probes_it_and_reports_it(env, tmp_path, monkeypatc
         Reply(tool_calls=(ToolCall("c2", "finish", {"summary": "Checked the device."}),)),
     ])
     out = tmp_path / "report.md"
-    r = _cli("assess", str(apk), "--package", PKG, "--authorized-by", "lab", "--device", SERIAL,
+    r = _cli("engage", "-t", str(apk), "--authorized-by", "lab", "--device", SERIAL, "--no-lab", "-w", "0",
              "--max-tokens", "100000", "--yes", "-o", str(out))
     assert r.exit_code == 0, r.output
-    # The run panel renders inside a Rich box, which soft-wraps long lines (the tool list) and puts
+    # The engagement panel renders inside a Rich box, which soft-wraps long lines (what is sent) and puts
     # box-drawing borders between the wrapped pieces. Drop the non-ASCII box chars and collapse
     # whitespace before checking the content is present.
     flat = " ".join("".join(c if c.isascii() else " " for c in r.output).split())
-    assert "capability probe" in flat and f"device tools on {SERIAL}" in flat
+    assert "capability probe" in flat and f"{SERIAL} (each device action waits for your approval)" in flat
     [sid] = store.list_ids()
     with store.open(sid) as st:
         s = st.session()

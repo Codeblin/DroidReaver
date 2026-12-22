@@ -398,7 +398,7 @@ def session_watch(session_id: str | None, interval: float, once: bool) -> None:
     Shows budget, steps, workers, findings, coverage, pending approvals and
     recent activity, refreshed from the session's records. It only reads: it
     never takes the runner lock or changes the session, so it is safe to run
-    in a second terminal next to `session run` or `assess`. Ctrl+C or q stops
+    in a second terminal next to `session run` or `engage`. Ctrl+C or q stops
     watching; the run continues.
 
     Keys: p pauses the run, s stops it (asks first), a lists pending approvals
@@ -570,7 +570,7 @@ def _resolve(store: SessionStore, session_id: str | None) -> str:
         return session_id
     ids = store.list_ids()  # IDs sort by creation time
     if not ids:
-        err_console.print("[red]No sessions yet.[/] Start one with [cyan]droidreaver assess <apk> ...[/]")
+        err_console.print("[red]No sessions yet.[/] Start one with [cyan]droidreaver engage -t <apk> ...[/]")
         sys.exit(1)
     err_console.print(f"[dim]Using the latest session {ids[-1]}[/]")
     return ids[-1]
