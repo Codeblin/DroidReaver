@@ -66,6 +66,9 @@ KNOWN_NO_VERSION_CMD = frozenset(
 # Do not spawn these even if installed (GUI / long-running servers).
 LIVE_SPAWN_SKIP = frozenset(
     {
+        "analyzeHeadless",
+        "ghidra",
+        "ghidraRun",
         "fastboot",  # `fastboot version` waits on USB
         "mitmproxy",
         "mitmweb",

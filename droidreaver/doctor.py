@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass
 from typing import Callable
@@ -65,6 +66,30 @@ def check_java() -> CheckResult:
     combined = (result.stderr or "") + (result.stdout or "")
     ver = parse_version(combined)
     return CheckResult("Java", "ok", ver or combined.strip().split("\n")[0])
+
+
+def check_ghidra(config: dict) -> CheckResult:
+    from droidreaver.ghidra import (
+        find_jdk, java_requirement, missing_jdk_message, resolve_install_dir,
+    )
+
+    ghidra_dir = resolve_install_dir(config, os.environ)
+    if ghidra_dir is None:
+        return CheckResult("Ghidra", "info", "Not installed (optional): droidreaver install ghidra")
+    requirement = java_requirement(ghidra_dir)
+    if requirement is None:
+        return CheckResult(
+            "Ghidra", "warn", f"No readable Ghidra at {ghidra_dir}",
+            "Correct GHIDRA_INSTALL_DIR, or unset it and run: droidreaver install ghidra",
+            automated=False,
+        )
+    jdk = find_jdk(requirement, config, os.environ)
+    if jdk is None:
+        return CheckResult(
+            "Ghidra", "warn", f"Installed, but no JDK {requirement.minimum}+ was found",
+            missing_jdk_message(requirement), automated=False,
+        )
+    return CheckResult("Ghidra", "ok", f"{ghidra_dir.name}, JDK at {jdk}")
 
 
 def check_adb(config: dict) -> CheckResult:
@@ -285,6 +310,7 @@ def run_doctor(config: dict) -> list[CheckResult]:
     steps: list[tuple[str, Callable[[], CheckResult]]] = [
         ("Python", check_python),
         ("Java", check_java),
+        ("Ghidra", lambda: check_ghidra(config)),
         ("ADB", lambda: check_adb(config)),
         ("Node.js", check_nodejs),
         ("Frida pin group", lambda: check_frida_pin_group(config)),

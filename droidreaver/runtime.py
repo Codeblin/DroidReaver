@@ -13,6 +13,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from droidreaver.config import get_setting, install_dir
+from droidreaver.ghidra import ENV_INSTALL_DIR, managed_install_dir
 from droidreaver.registry import FRIDA_PIN_GROUP, TOOLS, Tool, get_tool
 from droidreaver.utils import detect_platform, which
 from droidreaver.versions import frida_venv_path, get_active_frida_version
@@ -189,6 +190,10 @@ def build_run_env(config: dict) -> dict[str, str]:
     java = get_setting(config, "java_path", "java")
     if java:
         env.setdefault("DROIDREAVER_JAVA", java)
+    if not env.get(ENV_INSTALL_DIR, "").strip():
+        ghidra_dir = managed_install_dir(config)
+        if ghidra_dir:
+            env[ENV_INSTALL_DIR] = str(ghidra_dir)
     env["DROIDREAVER_SHELL"] = "1"
     return env
 

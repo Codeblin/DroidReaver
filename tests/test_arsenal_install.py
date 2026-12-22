@@ -47,9 +47,15 @@ def test_unknown_tool_is_refused() -> None:
 
 
 def test_manual_install_tool_is_refused() -> None:
-    # ghidra/ilspy/apksigner are manual/SDK installs — not auto-installable.
-    problem = AI.installable_problem("ghidra", _Sc())
+    # ilspy/apksigner are manual/SDK installs — not auto-installable.
+    problem = AI.installable_problem("apksigner", _Sc())
     assert problem and "manual" in problem
+
+
+def test_operator_only_tool_is_refused() -> None:
+    # Ghidra installs automatically for the operator, but the agent may not request it.
+    problem = AI.installable_problem("ghidra", _Sc())
+    assert problem and "operator only" in problem
 
 
 def test_device_mutating_tools_are_refused() -> None:

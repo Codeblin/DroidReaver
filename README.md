@@ -422,7 +422,7 @@ auto_push_frida_server = false
 frida = "16.1.4"   # pins the entire frida group
 
 [ignored]
-tools = ["ghidra", "wireshark"]
+tools = ["burp-suite", "wireshark"]
 ```
 
 ### Frida pin group (important)
@@ -460,7 +460,7 @@ Resolution order: **active frida venv** → `~/.droidreaver/tools/*/bin` → sys
 ## Tool Categories
 
 - **Dynamic Analysis** — frida, objection, r2frida, medusa
-- **Static Analysis** — jadx, apktool, smali, radare2, ghidra (manual)
+- **Static Analysis** — jadx, apktool, smali, radare2, ghidra (needs a JDK)
 - **Traffic Interception** — mitmproxy, apk-mitm, Burp (manual)
 - **Device & ADB** — adb, scrcpy, pidcat, androguard
 - **APK Manipulation** — uber-apk-signer, apksigner (manual)

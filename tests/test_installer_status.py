@@ -11,9 +11,9 @@ def test_get_latest_version_manual_and_cache():
 
     inst._latest_version_cache.clear()
     try:
-        ghidra = get_tool("ghidra")
-        assert get_latest_version(ghidra, fetch=False) is None
-        assert get_latest_version(ghidra) is None
+        burp = get_tool("burp-suite")
+        assert get_latest_version(burp, fetch=False) is None
+        assert get_latest_version(burp) is None
 
         frida = get_tool("frida")
         with patch("droidreaver.installer.fetch_pypi_latest_version", return_value="17.25.2"):
@@ -27,8 +27,8 @@ def test_get_latest_version_manual_and_cache():
 
 def test_get_tool_status_manual_missing_ok_outdated():
     cfg = {"pins": {}, "ignored": {"tools": []}, "settings": {"install_dir": "/tmp"}}
-    ghidra = get_tool("ghidra")
-    status = get_tool_status(ghidra, cfg, fetch_latest=False)
+    burp = get_tool("burp-suite")
+    status = get_tool_status(burp, cfg, fetch_latest=False)
     assert status["status"] == "manual"
 
     adb = get_tool("adb")

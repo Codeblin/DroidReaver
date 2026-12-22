@@ -1048,7 +1048,7 @@ Item 4 (native decompilation, RE and patching) begins with the reverse-engineeri
 | `native.investigate(apk, lib, objective)`: extracts one `.so` to a scratch copy, writes an MCP config, runs the brain headless (`claude -p … --mcp-config`) under `proc.py`, stores the transcript + any `evidence.json` as `native-investigation` / `native-evidence` artifacts | `adapters/native_investigate.py` |
 | Consequential, **never lab-auto** (always queued); approval preview spells out the cost + data-egress disclaimer; refused unless the session opts in | `native_investigate.py` (`_preview`, handler guard), `gateway.py` (adapter load) |
 | `scope.allow_rea_agent` + `engage --rea-agent` / `session init --rea-agent`; offered to the agent only when set; scope panel row | `models.py`, `session_cli.py`, `assess_cli.py`, `agent.py` (`REA_TOOLS`) |
-| `rea-agents` + `claude-code` registered under a new `native_re` category, **excluded** from the agent-installable subset; Ghidra stays manual — the agent never installs its brain or RE backend | `registry.py`, `arsenal_install.py` (category not in `INSTALLABLE_CATEGORIES`) |
+| `rea-agents` + `claude-code` registered under a new `native_re` category, **excluded** from the agent-installable subset; Ghidra stays manual (since §44: operator-installed through DroidReaver) — the agent never installs its brain or RE backend | `registry.py`, `arsenal_install.py` (category not in `INSTALLABLE_CATEGORIES`) |
 | Brain key/base-URL/model from env only (`DROIDREAVER_REA_AGENT_API_KEY` / `_BASE_URL` / `_MODEL`; defaults GLM-4.6 via Z.ai) | `native_investigate.py` |
 | `native-investigation` skill: when to reach for it (after `code.native` is not enough), how to treat its untrusted output, proof stays live-only | `skills/native-investigation.toml` |
 | THREAT_MODEL: new "External Reverse-Engineering Agent" section — out-of-ledger spend, out-of-redaction code egress, both opt-in and per-call approved | `THREAT_MODEL.md` |
@@ -1058,3 +1058,18 @@ Item 4 (native decompilation, RE and patching) begins with the reverse-engineeri
 **Not in this slice:** REA has no patch capability, so patch → repackage → re-sign → install (M10/M10b) stays a separate, future, operator-gated path on our own apktool/smali/apksigner tooling.
 
 **Not tested:** a live run spends money and needs Node + `rea-agents` + a brain CLI + Ghidra — exercised in CI only with a fake brain/REA (canned evidence bundle), like the `code.native` fake-binary tests. The real run (one `.so`, Ghidra, brain on GLM/Z.ai) is a Windows manual test; the `claude -p` and REA-MCP command templates are centralized in `native_investigate.py` to verify against the installed versions. Full suite on Linux: 1943 passed, 32 skipped, 78.9 % coverage.
+
+## 44. Managed Ghidra install (on `feat/ghidra-managed-install`, not merged)
+
+`droidreaver install ghidra` now installs Ghidra from its GitHub release, so `native.investigate` works without hand-downloading it or setting `GHIDRA_INSTALL_DIR`.
+
+| Area | What landed |
+|---|---|
+| Registry entry is `github_release`; new `Tool` fields `github_tag_pattern` (tags look like `Ghidra_12.2_build`), `probe_version` (never run a GUI to ask its version) and `agent_installable` | `registry.py`, `installer.py` |
+| SHA-256 taken from the release notes when there is one uploaded file and one labelled hash (Ghidra ships no checksum file); zip extraction keeps execute bits on Linux/macOS; Windows wraps the `.bat`, not the shell script next to it | `installer.py` |
+| The JDK range is read from the installed copy's `application.properties` (21 for 12.1, 25 for 12.2). JDKs are looked up in `JAVA_HOME`, `PATH`, `java_path` and the usual folders; a JRE or 32-bit Java is not accepted | `ghidra.py` |
+| Install, `doctor` and `native.investigate` report a missing JDK; the last one before the brain starts, so before any spend. The folders are passed to REA in its MCP config | `installer.py`, `doctor.py`, `native_investigate.py` |
+
+**Boundaries kept:** DroidReaver does not install Java, and the agent cannot install Ghidra (`agent_installable=False`).
+
+**Not tested:** a real download and a real Ghidra run. The release host was not reachable from the development container, so the install is tested against a fixture zip with the release's layout.

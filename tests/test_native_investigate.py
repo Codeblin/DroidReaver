@@ -162,6 +162,7 @@ def test_handler_refuses_when_allowance_off(make_state, monkeypatch) -> None:
 def test_missing_ghidra_is_a_clear_error(make_state, monkeypatch) -> None:
     monkeypatch.setattr(NI, "run_argv", _fake_brain())
     monkeypatch.delenv("GHIDRA_INSTALL_DIR", raising=False)
+    monkeypatch.setattr("droidreaver.ghidra.managed_install_dir", lambda cfg: None)
     st = make_state(allow_rea_agent=True)
     with pytest.raises(ToolFailure) as ei:
         NI._handler(_ctx(st, {}), {"apk": _apk_id(st), "lib": LIB, "objective": OBJECTIVE})

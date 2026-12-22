@@ -17,7 +17,7 @@ evidence = [
 limitations = [
   "The brain's spend is OUTSIDE DroidReaver's budget ledger; the run cannot be metered or capped by the budget.",
   "Decompiled native code and strings are sent to the brain's model provider, OUTSIDE DroidReaver's redaction.",
-  "Requires REA, the brain CLI and Ghidra (GHIDRA_INSTALL_DIR) present; the agent never installs them.",
+  "Requires REA, the brain CLI and Ghidra with its JDK present; the operator installs them (`droidreaver install ghidra`), never the agent.",
   "The result changes nothing on a device or in the app; it only reads a scratch copy of the library.",
 ]
 safety = [

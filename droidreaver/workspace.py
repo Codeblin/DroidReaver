@@ -60,7 +60,7 @@ def _project_config_body(profile: str) -> str:
         "[active]\n"
         "\n"
         "[ignored]\n"
-        'tools = ["ghidra", "wireshark", "burp-suite", "httptoolkit"]\n'
+        'tools = ["wireshark", "burp-suite", "httptoolkit"]\n'
     )
 
 
