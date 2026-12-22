@@ -138,7 +138,11 @@ def session_group(ctx: click.Context) -> None:
 @click.option("--authorized-by", required=True, help="Who authorized this test (person, ticket or program)")
 @click.option("--note", default="", help="Authorization reference or rules of engagement")
 @click.option("--device", "devices", multiple=True, help="Permitted device serial (repeatable)")
-@click.option("--lab-host", "lab_hosts", multiple=True, help="Permitted lab host (repeatable); default is no network")
+@click.option("--lab-host", "lab_hosts", multiple=True,
+              help="Pre-authorized backend host (repeatable); makes the policy a strict allow-list. "
+                   "Default (no --lab-host): the agent proposes hosts it discovers for per-call approval")
+@click.option("--no-network", "no_network", is_flag=True, default=False,
+              help="No network egress at all: the agent cannot test any backend host (overrides discretionary)")
 @click.option("--exclude", "exclusions", multiple=True, help="Explicitly excluded system (repeatable)")
 @click.option(
     "--depth",
@@ -163,6 +167,7 @@ def session_init(
     note: str,
     devices: tuple[str, ...],
     lab_hosts: tuple[str, ...],
+    no_network: bool,
     exclusions: tuple[str, ...],
     depth: str,
     budget_usd: str | None,
@@ -190,6 +195,14 @@ def session_init(
         lab_auto = bool(devices)  # on by default once a device is in scope
     if lab_auto and not devices:
         raise click.UsageError("lab auto mode needs at least one --device")
+    if no_network and lab_hosts:
+        raise click.UsageError("--no-network cannot be combined with --lab-host")
+    if no_network:
+        network = NetworkPolicy.NONE
+    elif lab_hosts:
+        network = NetworkPolicy.LAB_ONLY
+    else:
+        network = NetworkPolicy.DISCRETIONARY
     store, cfg = _store()
     max_cost = _parse_usd(budget_usd)
     depth_v = Depth(depth)
@@ -201,7 +214,7 @@ def session_init(
         permitted_packages=tuple(also_packages),
         permitted_devices=tuple(devices),
         lab_hosts=tuple(lab_hosts),
-        network=NetworkPolicy.LAB_ONLY if lab_hosts else NetworkPolicy.NONE,
+        network=network,
         exclusions=tuple(exclusions),
         lab_auto=lab_auto,
         allow_tool_install=allow_tool_install,

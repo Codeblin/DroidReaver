@@ -335,8 +335,13 @@ DEFAULT_DEPTH = Depth.EXTENDED
 class NetworkPolicy(str, Enum):
     """What external interaction the operator authorized (blueprint 08)."""
 
-    NONE = "none"  # default: no interaction with services the app references
-    LAB_ONLY = "lab-only"  # only the explicitly listed lab hosts
+    NONE = "none"  # no interaction with services the app references; net.http is not offered
+    LAB_ONLY = "lab-only"  # strict allow-list: only the explicitly listed lab hosts (each still approved)
+    # The agent may propose any backend host it discovers (manifest, network-security-config,
+    # decompiled code); every net.http call is queued for the operator's per-call approval before
+    # any request is sent, and an approved call records the host into the scope. No host is
+    # pre-authorized unless also listed in lab_hosts. This is the engage default (item 3, 2026-12-22).
+    DISCRETIONARY = "discretionary"
 
 
 class Risk(str, Enum):
@@ -433,13 +438,17 @@ class Scope:
         return package_name == self.package_name or package_name in self.permitted_packages
 
     def permits_host(self, host: str) -> bool:
-        """True when active/network work may touch ``host`` (bug-bounty program scope, B5).
+        """True when ``host`` is already an authorized in-scope host (bug-bounty program scope, B5).
 
-        A backend host is in scope only when the network policy allows interaction, the host
+        A backend host is pre-authorized only when the network policy allows interaction, the host
         matches an authorized host pattern (``lab_hosts``), and it matches no exclusion. An
         exclusion always wins, so an out-of-scope subdomain is refused even under a wildcard.
         Patterns are exact, or ``*.example.com`` to cover subdomains. Matching is host-only:
         pass a bare hostname, not a URL. Under NetworkPolicy.NONE nothing is in scope.
+
+        Under NetworkPolicy.DISCRETIONARY this returns False for a host not yet in ``lab_hosts``;
+        such a host is not refused outright but routed through per-call operator approval at the
+        gateway, and an approved call records it here (so later probes to it then return True).
         """
         h = _normalize_host(host)
         if not h or self.network is NetworkPolicy.NONE:

@@ -71,7 +71,8 @@ def state(tmp_path: Path):
         yield st
 
 
-def test_out_of_scope_host_is_denied_before_any_request(state) -> None:
+def test_out_of_scope_host_is_denied_under_strict_lab_only(state) -> None:
+    # LAB_ONLY is a strict allow-list: a host not listed is refused at the gateway.
     r = ToolGateway(state, prereq_check=lambda n: True).invoke(
         "net.http", {"host": "evil.com", "path": "/"}, actor="root")
     assert r.status is ToolStatus.DENIED and r.error_category is ErrorCategory.OUT_OF_SCOPE
@@ -84,11 +85,70 @@ def test_in_scope_consequential_call_is_queued_for_approval(state) -> None:
     assert r.status is ToolStatus.PENDING
 
 
-def test_net_http_offered_only_with_a_network_policy() -> None:
-    with_net = Scope(apk_sha256="a" * 64, package_name=PKG, authorized_by="me", confirmed_at="t",
-                     network=NetworkPolicy.LAB_ONLY, lab_hosts=("api.example.com",))
+def test_net_http_offered_for_lab_only_and_discretionary_but_not_none() -> None:
+    lab = Scope(apk_sha256="a" * 64, package_name=PKG, authorized_by="me", confirmed_at="t",
+                network=NetworkPolicy.LAB_ONLY, lab_hosts=("api.example.com",))
+    disc = Scope(apk_sha256="a" * 64, package_name=PKG, authorized_by="me", confirmed_at="t",
+                 network=NetworkPolicy.DISCRETIONARY)
     no_net = Scope(apk_sha256="a" * 64, package_name=PKG, authorized_by="me", confirmed_at="t",
                    network=NetworkPolicy.NONE)
-    assert "net.http" in default_tools(with_net)
+    assert "net.http" in default_tools(lab)
+    assert "net.http" in default_tools(disc)
     assert "net.http" not in default_tools(no_net)
     assert NETWORK_TOOLS == ("net.http",)
+
+
+# -- discretionary egress: discovered host -> per-call approval -> recorded in scope ---
+
+@pytest.fixture
+def disc_state(tmp_path: Path):
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(fixture_apk())
+    scope = Scope(apk_sha256=sha256_file(apk), package_name=PKG, authorized_by="me", confirmed_at="t",
+                  network=NetworkPolicy.DISCRETIONARY)
+    store = SessionStore(tmp_path / "sessions")
+    s = store.create(apk, scope, depth=Depth.EXTENDED, droidreaver_version="t")
+    with store.open(s.id) as st:
+        st.set_status(SessionStatus.RUNNING, actor="system")
+        yield st
+
+
+def test_discovered_host_is_queued_not_denied(disc_state) -> None:
+    # Under DISCRETIONARY an unlisted host is proposed for approval rather than refused.
+    r = ToolGateway(disc_state, prereq_check=lambda n: True).invoke(
+        "net.http", {"host": "discovered.example.com", "path": "/", "reason": "open Firebase DB"}, actor="root")
+    assert r.status is ToolStatus.PENDING
+    assert not disc_state.session().scope.permits_host("discovered.example.com")  # not yet authorized
+
+
+def test_approving_a_discovered_host_runs_it_and_records_the_host(disc_state, monkeypatch) -> None:
+    from droidreaver.assessment.adapters import net_http as N
+    from droidreaver.assessment.models import ApprovalStatus, OPERATOR_ACTOR
+    monkeypatch.setattr(N, "_do_request", lambda m, u, b: {
+        "status": 200, "reason": "OK", "content_type": "application/json",
+        "location": "", "bytes": 2, "truncated": False, "body": b"{}",
+    })
+    gw = ToolGateway(disc_state, prereq_check=lambda n: True)
+    pending = gw.invoke("net.http", {"host": "discovered.example.com", "path": "/.json"}, actor="root")
+    approval_id = pending.data["approval_id"]
+    disc_state.decide_approval(approval_id, actor=OPERATOR_ACTOR, approve=True)
+    results = gw.run_approved(actor="system")
+    assert len(results) == 1 and results[0][1].status is ToolStatus.OK
+    # The operator's approval recorded the host into the scope, for the report and later checks.
+    assert disc_state.session().scope.permits_host("discovered.example.com")
+    actions = [e.action for e in disc_state.events()]
+    assert "scope.host_authorized" in actions
+
+
+def test_discretionary_read_only_host_tool_still_denies_out_of_scope(disc_state, monkeypatch) -> None:
+    # A read-only tool cannot be approval-gated, so an unlisted host is refused even under DISCRETIONARY.
+    from droidreaver.assessment import gateway as gw_mod
+    from droidreaver.assessment.gateway import ParamSpec, ToolOutcome, ToolSpec
+    from droidreaver.assessment.models import Risk
+    spec = ToolSpec("test.read_host", "1", "read-only host probe", Risk.READ_ONLY,
+                    lambda ctx, p: ToolOutcome(summary="ok"),
+                    params={"host": ParamSpec("host", description="host")})
+    monkeypatch.setitem(gw_mod._SPECS, "test.read_host", spec)
+    r = ToolGateway(disc_state, prereq_check=lambda n: True).invoke(
+        "test.read_host", {"host": "evil.com"}, actor="root")
+    assert r.status is ToolStatus.DENIED and r.error_category is ErrorCategory.OUT_OF_SCOPE
