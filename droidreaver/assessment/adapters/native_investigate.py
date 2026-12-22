@@ -39,6 +39,7 @@ from droidreaver.assessment.gateway import (
 )
 from droidreaver.assessment.models import ErrorCategory, Risk
 from droidreaver.assessment.proc import run_argv
+from droidreaver.utils import detect_platform
 
 VERSION = "1"
 MAX_LIB_BYTES = 300 * 1024 * 1024
@@ -73,12 +74,14 @@ def _mcp_config(rea_argv: list[str], env: dict[str, str]) -> dict:
                                    "env": env}}}
 
 
-def _brain_argv(brain_argv: list[str], prompt: str, mcp_path: Path) -> list[str]:
+def _brain_argv(brain_argv: list[str], mcp_path: Path) -> list[str]:
+    # The prompt goes to stdin, never into argv: on Windows an npm-installed brain is a .cmd file,
+    # so cmd.exe would cut a multi-line prompt short and interpret model-written text in it.
     # Claude Code headless: one-shot prompt, JSON transcript, REA tools allowed, no interactive
     # permission prompts (it runs on an extracted scratch copy only).
     return [
         *brain_argv,
-        "-p", prompt,
+        "-p",
         "--output-format", "json",
         "--mcp-config", str(mcp_path),
         "--allowedTools", "mcp__rea__*",
@@ -140,6 +143,12 @@ def _engine_env() -> dict[str, str]:
         ENV_INSTALL_DIR, find_jdk, java_requirement, missing_jdk_message, resolve_install_dir,
     )
 
+    if detect_platform() == "windows":
+        # REA answers target_format_unsupported for every ELF there; the brain would only burn money.
+        raise ToolFailure(
+            "REA cannot analyse Android .so files with Ghidra on Windows. Run DroidReaver, REA and "
+            "Ghidra inside WSL2 (or on Linux or macOS) for native.investigate; code.native works here.",
+            ErrorCategory.UNAVAILABLE)
     cfg = load_config(default_config_path())
     ghidra_dir = resolve_install_dir(cfg, os.environ)
     if ghidra_dir is None:
@@ -230,8 +239,9 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
         lib_path = _extract_lib(ctx.state.artifact_path(ref), lib, tmp_path)
         mcp_path = tmp_path / "rea-mcp.json"
         mcp_path.write_text(json.dumps(_mcp_config(rea_argv, engine_env)), encoding="utf-8")
-        argv = _brain_argv(brain_argv, _prompt(lib_path.name, objective), mcp_path)
-        proc = run_argv(argv, timeout_s=TIMEOUT_S, cwd=tmp_path, env=env)
+        argv = _brain_argv(brain_argv, mcp_path)
+        proc = run_argv(argv, timeout_s=TIMEOUT_S, cwd=tmp_path, env=env,
+                        stdin_data=_prompt(lib_path.name, objective))
 
         evidence_path = tmp_path / EVIDENCE_FILE
         evidence_bytes = b""
@@ -286,7 +296,7 @@ SPEC = register(
             "objective": ParamSpec("text", description="What the investigation should find, e.g. "
                                    "'locate the root/license check and how it decides'"),
         },
-        requires=("rea-agents", "claude-code"),
+        requires=("rea-agents", "claude-code", "ghidra"),
         timeout_s=TIMEOUT_S + 30.0,
         preview=_preview,
         # lab_auto stays False (default): this is never auto-approved, even in a lab session.

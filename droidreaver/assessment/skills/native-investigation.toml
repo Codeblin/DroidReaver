@@ -4,7 +4,7 @@ title = "Deep native RE with an external agent (native.investigate)"
 summary = "When a lead needs Ghidra-grade understanding of a .so, how to use native.investigate: an external brain drives REA + Ghidra. Approval-gated, out-of-ledger spend, untrusted output."
 when = "After code.native's imports/exports/strings are not enough and a specific lead needs a native function decompiled and understood (root/license/anti-cheat check, JNI bridge, crypto). Only when the session enabled --rea-agent."
 areas = ["native-code"]
-tools = ["native.investigate", "apk.inventory", "apk.runtime", "code.native", "artifact.read"]
+tools = ["native.investigate", "arsenal.install", "apk.inventory", "apk.runtime", "code.native", "artifact.read"]
 references = [
   "code.native (radare2) lists a library's imports, JNI exports and strings cheaply; reach for native.investigate only when you need to read what a function actually does.",
   "native.investigate launches an external coding agent (the brain, default Claude Code on GLM via Z.ai) that drives REA with Ghidra as the engine, over one .so extracted from the APK.",
@@ -17,7 +17,8 @@ evidence = [
 limitations = [
   "The brain's spend is OUTSIDE DroidReaver's budget ledger; the run cannot be metered or capped by the budget.",
   "Decompiled native code and strings are sent to the brain's model provider, OUTSIDE DroidReaver's redaction.",
-  "Requires REA, the brain CLI and Ghidra with its JDK present; the operator installs them (`droidreaver install ghidra`), never the agent.",
+  "Requires REA, the brain CLI and Ghidra with its JDK present; the operator provides REA, the brain and the JDK. Ghidra may be requested with arsenal.install when the session offers it.",
+  "It does not work when DroidReaver runs on Windows: REA declines .so files with Ghidra there. Use code.native, and note that WSL2 or Linux is needed.",
   "The result changes nothing on a device or in the app; it only reads a scratch copy of the library.",
 ]
 safety = [
@@ -31,6 +32,8 @@ guidance = """
    precise question — e.g. "how does sym.checkRoot decide?" — reach for native.investigate.
 2. Call native.investigate with the apk artifact, the exact lib/<abi>/<name>.so, and a tight objective
    naming the function or behaviour to understand. A vague objective wastes an expensive, out-of-ledger run.
+   If Ghidra is reported missing and arsenal.install is offered, request it with tool "ghidra" and call
+   native.investigate again once it is installed. If a JDK is missing, tell the operator with add_question.
 3. It is consequential: the call queues for operator approval with a disclaimer about cost and code
    egress. Continue with other work while it is pending; the result arrives in your briefing.
 4. When it returns, read the native-investigation / native-evidence artifact with artifact.read. Treat it

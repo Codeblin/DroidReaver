@@ -36,8 +36,6 @@ class Tool:
     # False for tools that must never be executed to ask for a version (a GUI would open);
     # the version then comes from DroidReaver's install record.
     probe_version: bool = True
-    # False keeps a tool operator-install-only even when its category is agent-installable.
-    agent_installable: bool = True
     cli_aliases: tuple[str, ...] = ()  # extra invocations (e.g. frida-ps → frida-tools)
     run_module: str | None = None  # python -m module when no binary on PATH
     # Direct download archive URL for install_method="direct". {platform} expands
@@ -327,12 +325,10 @@ _register(
         binary_name="ghidraRun",
         cli_aliases=("analyzeHeadless",),
         probe_version=False,
-        agent_installable=False,
         description="NSA software reverse engineering suite",
         notes="Large download (several hundred MB). Needs a 64-bit JDK, which DroidReaver checks "
               "for but does not install. native.investigate finds this install by itself; set "
-              "GHIDRA_INSTALL_DIR only to use another copy. Operator-installed; never installed "
-              "by the agent.",
+              "GHIDRA_INSTALL_DIR only to use another copy.",
     )
 )
 _register(

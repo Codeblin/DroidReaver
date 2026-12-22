@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -241,6 +242,12 @@ def _default_prereq_check(tool_name: str) -> bool:
         tool = get_tool(tool_name)
     except KeyError:
         return False
+    if tool_name == "ghidra":
+        # Used through its folder, which the operator may point to without having it on PATH.
+        from droidreaver.config import default_config_path, load_config
+        from droidreaver.ghidra import resolve_install_dir
+
+        return resolve_install_dir(load_config(default_config_path()), os.environ) is not None
     try:
         from droidreaver.config import default_config_path, load_config
         from droidreaver.runtime import resolve_executable

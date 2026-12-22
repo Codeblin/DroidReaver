@@ -11,8 +11,7 @@ Three gates, enforced before the operator is ever asked (see ``installable_probl
 1. The session must opt in (``scope.allow_tool_install``). This is a separate allowance from
    target-backend egress: install egress is governed by this flag alone, so installs are refused
    when it is off even if a lab host is in scope.
-2. The name must be a real registry tool, and not a ``manual``/GUI install or one the registry
-   marks operator-only (``agent_installable=False``, e.g. Ghidra).
+2. The name must be a real registry tool, and not a ``manual``/GUI install.
 3. The tool must be in the curated, non-device-mutating subset (analysis and decoder tooling);
    device drivers and dynamic-instrumentation tooling are excluded.
 
@@ -36,8 +35,8 @@ from droidreaver.assessment.gateway import (
 from droidreaver.assessment.models import ErrorCategory, Risk
 
 VERSION = "1"
-# Generous: a cold install may download a release archive and run pip.
-TIMEOUT_S = 900.0
+# Generous: a cold install may download a large release archive (Ghidra) and run pip.
+TIMEOUT_S = 1800.0
 
 # The curated, installable subset: analysis and decoder tooling that reads files and never drives
 # or mutates a device. Device drivers (``device_adb``), dynamic instrumentation
@@ -86,8 +85,6 @@ def installable_problem(name: str, scope: Any) -> str | None:
         return f"{name!r} is not a DroidReaver registry tool"
     if tool.install_method == "manual":
         return f"{name} is a manual/GUI install and cannot be installed automatically"
-    if not tool.agent_installable:
-        return f"{name} is installed by the operator only: ask them to run `droidreaver install {name}`"
     if tool.category not in INSTALLABLE_CATEGORIES:
         return (
             f"{name} ({tool.category}) is outside the installable subset: only analysis and "
@@ -174,6 +171,13 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
     meta = json.dumps(data, indent=2).encode("utf-8")
     ver = f" (version {version})" if version else ""
     summary = f"Installed {name}{ver} via {source}. It is now runnable through the arsenal."
+    if name == "ghidra":
+        # Installed is not enough: without its JDK every native.investigate call would fail.
+        from droidreaver.ghidra import missing_jdk
+
+        problem = missing_jdk(cfg)
+        if problem:
+            summary += f" Not usable yet, the operator must act: {problem}"
     from droidreaver.assessment.gateway import OutputFile
 
     return ToolOutcome(

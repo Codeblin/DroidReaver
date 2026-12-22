@@ -1073,3 +1073,13 @@ Item 4 (native decompilation, RE and patching) begins with the reverse-engineeri
 **Boundaries kept:** DroidReaver does not install Java, and the agent cannot install Ghidra (`agent_installable=False`).
 
 **Not tested:** a real download and a real Ghidra run. The release host was not reachable from the development container, so the install is tested against a fixture zip with the release's layout.
+
+### Follow-up: the agent may request Ghidra (on `feat/agent-ghidra-install`, not merged)
+
+sst reversed the operator-only choice on 2026-12-22. Ghidra is now in the agent-installable subset: with `--allow-tool-install` the agent can request it, every request waits for the operator, and lab auto never approves it. `agent_installable` was removed.
+
+- `native.investigate` now lists Ghidra as a prerequisite, so a missing Ghidra is reported before the operator is asked to approve an investigation. After an approved install, calls refused for lack of that tool can run again in the same run.
+- On Windows, executables are looked up as `.exe`/`.bat`/`.cmd` before an extensionless file, because npm installs a shell script beside `rea.cmd`. The brain's prompt goes to stdin, because `cmd.exe` would truncate a multi-line argument and interpret model-written text in it.
+- REA declines ELF files (so every Android `.so`) with Ghidra on native Windows (`docs/providers/windows-ghidra-p0.md` in `morluto/rea`, 7.1.0). `native.investigate` therefore stops there before the brain starts. Live runs need WSL2, Linux or macOS.
+
+**Not tested:** a live engage run with REA, the brain and a real Ghidra.
