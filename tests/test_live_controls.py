@@ -75,8 +75,8 @@ def test_approvals_pane_shows_the_exact_action_and_approves_after_confirmation(s
     _press(ctl, state, "y")
     assert state.approval(second)["status"] == ApprovalStatus.APPROVED.value
     assert state.approval(first)["status"] == ApprovalStatus.PENDING.value
-    assert device.runs == []  # approving never runs the action; the next resume does
-    assert "runs once when the session is resumed" in ctl.message
+    assert device.runs == []  # approving never runs the action; the agent's next step or a resume does
+    assert "runs once at the agent's next step, or when the session is resumed" in ctl.message
 
 
 def test_deny_from_the_pane_records_the_reason_and_cancel_leaves_it_pending(state, device) -> None:

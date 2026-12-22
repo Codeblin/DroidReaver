@@ -3,7 +3,7 @@
 The controller turns keys into the same store operations the CLI commands use
 (`session pause`, `session stop`, `session approve`, `session deny`), so the
 runtime still owns execution: the agent sees a pause or stop before its next
-step, and an approved action runs once when the session is resumed. Every
+step, and an approved action runs once at that point too (or on resume). Every
 action is recorded as an operator event by the store, exactly as from the CLI.
 Anything that changes the session asks for a second key (y) first, except pause,
 which is undone by resuming.
@@ -124,7 +124,7 @@ class LiveController:
         except StoreError as e:
             return f"{target}: {e}"
         if action == "approve":
-            return f"approved {target} until {a['expires_at']}; it runs once when the session is resumed"
+            return f"approved {target} until {a['expires_at']}; it runs once at the agent's next step, or when the session is resumed"
         return f"{'revoked' if a.get('revoked') else 'denied'} {target}"
 
     @staticmethod
@@ -430,6 +430,9 @@ def _sidebar(controller, snap: dict[str, Any]):
     pend = snap.get("pending_approvals") or []
     if pend:
         fb.append(f"\n\n{len(pend)} approval(s) waiting", style="bold yellow")
+    ready = snap.get("approved_not_run") or []
+    if ready:
+        fb.append(f"\n\n{len(ready)} approved, not run yet", style="yellow")
     findings_panel = Panel(fb, title="Findings", border_style="dim", padding=(0, 1))
 
     from rich.table import Table as _T

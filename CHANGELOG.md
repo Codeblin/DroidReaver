@@ -4,6 +4,10 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 
 ## [Unreleased]
 
+### Fixed
+
+- Runs no longer stop with `no-progress` while approved or undecided actions are open. An approved action now runs at the agent's next step instead of only when the agent finishes or the session is resumed, workers included. After an install, calls that failed for lack of that tool can be made again. When only your decision can move the run forward, `engage` waits for it; without a live view the run pauses as `awaiting-approval`. The dashboard shows approved actions that have not run and says in words why a run stopped. Cancelling while the agent waits for an approval no longer crashes the run.
+
 ### Added
 
 - Managed Ghidra: `droidreaver install ghidra` downloads the official release, checks it against the SHA-256 in the release notes and unpacks it. `native.investigate` and `droidreaver shell` then find it without `GHIDRA_INSTALL_DIR` (which still wins when set). Ghidra needs a 64-bit JDK (25 for Ghidra 12.2), which DroidReaver looks for but does not install: the install, `droidreaver doctor` and `native.investigate` all say when it is missing. Ghidra is no longer in the default ignore list, so `up --profile full` includes it. With `engage --allow-tool-install` the agent can request the install, which runs only after you approve it.
