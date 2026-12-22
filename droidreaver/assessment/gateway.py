@@ -46,6 +46,7 @@ from droidreaver.assessment.models import (
     utc_now,
 )
 from droidreaver.assessment.store import SessionState, StoreError
+from droidreaver.utils import detect_platform
 
 # Parameter types the gateway understands. "artifact" and "device" are checked
 # against the session scope, not just their Python type.
@@ -141,6 +142,8 @@ class ToolSpec:
     params: dict[str, ParamSpec] = field(default_factory=dict)
     # Registry tool names that must be installed (decision D3: never auto-installed).
     requires: tuple[str, ...] = ()
+    # Platforms (``detect_platform`` names) where the tool cannot work, with the reason shown.
+    unsupported: dict[str, str] = field(default_factory=dict)
     timeout_s: float = 60.0
     # Consequential tools: renders the exact operation (e.g. the adb argv) for the
     # operator's approval prompt. Without one, the tool name and parameters are shown.
@@ -283,7 +286,11 @@ class ToolGateway:
     def available(self, tool: str) -> bool:
         """True when ``tool`` is registered and every prerequisite is installed."""
         spec = get_spec(tool)
-        return spec is not None and all(self._prereq_check(n) for n in spec.requires)
+        return (
+            spec is not None
+            and detect_platform() not in spec.unsupported
+            and all(self._prereq_check(n) for n in spec.requires)
+        )
 
     def invoke(self, tool: str, params: dict[str, Any] | None = None, *, actor: str = "system") -> ToolResult:
         """Run ``tool``; the invocation is recorded under ``actor`` (``root``, a worker ID or ``system``).
@@ -458,6 +465,10 @@ class ToolGateway:
                 problem = installable_problem(value, session.scope)
                 if problem:
                     return deny(ErrorCategory.OUT_OF_SCOPE, f"{pname}: {problem}", v)
+
+        unsupported = spec.unsupported.get(detect_platform())
+        if unsupported:
+            return finish(ToolStatus.ERROR, unsupported, category=ErrorCategory.UNAVAILABLE, version=v)
 
         missing = [name for name in spec.requires if not self._prereq_check(name)]
         if missing:

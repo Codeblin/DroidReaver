@@ -211,7 +211,7 @@ def test_doctor_reports_each_state(cfg, upstream, tmp_path, monkeypatch) -> None
 @pytest.fixture
 def agent_cfg(cfg, monkeypatch):
     monkeypatch.setattr("droidreaver.config.load_config", lambda path=None: cfg)
-    monkeypatch.setattr(NI, "detect_platform", lambda: "linux")
+    monkeypatch.setattr("droidreaver.assessment.gateway.detect_platform", lambda: "linux")
     return cfg
 
 
@@ -286,7 +286,7 @@ def test_agent_requests_ghidra_then_investigates_in_one_run(
         zf.writestr("AndroidManifest.xml", b"\x03\x00\x08\x00")
         zf.writestr("lib/arm64-v8a/libfoo.so", b"\x7fELF" + b"\x00" * 64)
     scope = Scope(sha256_file(apk), "com.example.app", "lab", confirmed_at="t",
-                  allow_tool_install=True, allow_rea_agent=True)
+                  allow_tool_install=True)
     store = SessionStore(tmp_path / "sessions")
     session = store.create(apk, scope, depth=Depth.BASIC, droidreaver_version="t")
 

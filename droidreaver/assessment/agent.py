@@ -110,6 +110,9 @@ DEFAULT_TOOLS = (
     "code.read",
     "code.native",
     "code.il2cpp",
+    # External-agent native RE. Always on the menu when its prerequisites are installed: the agent
+    # picks the route, and the operator approves every call after a cost and data-egress warning.
+    "native.investigate",
     # The arsenal execution plane (M9.1/M9.2/M9.3): reach DroidReaver's own tools and the
     # console, and author scripts. arsenal.run is read-only static; dynamic execution is a
     # separate, device-gated, consequential tool (DYNAMIC_TOOLS).
@@ -156,13 +159,6 @@ NETWORK_TOOLS = (
 INSTALL_TOOLS = (
     "arsenal.install",
 )
-# External-agent native reverse engineering (item 4), offered only when the session opts in with
-# allow_rea_agent. Consequential and never lab-auto: each call is operator-approved after a cost +
-# data-egress disclaimer, because it runs a second agent that spends outside the budget ledger and
-# sends decompiled native code to the brain's own provider.
-REA_TOOLS = (
-    "native.investigate",
-)
 
 TITLE_MAX = 200
 DETAIL_MAX = 4000
@@ -203,8 +199,7 @@ def default_tools(scope: Any) -> tuple[str, ...]:
     device = DEVICE_TOOLS + DEVICE_ACTION_TOOLS + DYNAMIC_TOOLS if scope.permitted_devices else ()
     network = NETWORK_TOOLS if getattr(scope, "network", None) and scope.network is not NetworkPolicy.NONE else ()
     install = INSTALL_TOOLS if getattr(scope, "allow_tool_install", False) else ()
-    rea = REA_TOOLS if getattr(scope, "allow_rea_agent", False) else ()
-    return DEFAULT_TOOLS + device + network + install + rea
+    return DEFAULT_TOOLS + device + network + install
 
 
 class StopReason(str, Enum):

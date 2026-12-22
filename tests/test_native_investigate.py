@@ -75,10 +75,11 @@ def make_state(tmp_path: Path):
     apk = _apk_with_lib(tmp_path)
     store = SessionStore(tmp_path / "sessions")
 
-    def _make(*, allow_rea_agent: bool = True):
+    def _make(*, lab_auto: bool = False):
         s = store.create(
             apk,
-            Scope(sha256_file(apk), PKG, "lab", confirmed_at="t", allow_rea_agent=allow_rea_agent),
+            Scope(sha256_file(apk), PKG, "lab", confirmed_at="t",
+                  permitted_devices=("emulator-5554",) if lab_auto else (), lab_auto=lab_auto),
             depth=Depth.EXTENDED, droidreaver_version="t")
         cm = store.open(s.id)
         st = cm.__enter__()
@@ -92,7 +93,7 @@ def make_state(tmp_path: Path):
 def _fakes(monkeypatch):
     monkeypatch.setattr(arsenal, "_resolve",
                         lambda name: ((["rea"] if name == "rea-agents" else ["claude"]), {}))
-    monkeypatch.setattr(NI, "detect_platform", lambda: "linux")
+    monkeypatch.setattr("droidreaver.assessment.gateway.detect_platform", lambda: "linux")
     monkeypatch.setenv("GHIDRA_INSTALL_DIR", "/opt/ghidra")
     monkeypatch.setenv(NI.ENV_API_KEY, FAKE_KEY)
     monkeypatch.delenv(NI.ENV_MODEL, raising=False)
@@ -111,10 +112,13 @@ def _ctx(state, params) -> ToolContext:
 
 # -- gating & offering ---------------------------------------------------------------------
 
-def test_offered_only_when_allowance_on() -> None:
-    base = dict(apk_sha256="a" * 64, package_name=PKG, authorized_by="me", confirmed_at="t")
-    assert "native.investigate" not in default_tools(Scope(**base))
-    assert "native.investigate" in default_tools(Scope(allow_rea_agent=True, **base))
+def test_agent_decides_and_the_operator_approves(make_state) -> None:
+    # No switch: it is always on the menu, and every call waits, also in a lab-auto session.
+    st = make_state(lab_auto=True)
+    assert "native.investigate" in default_tools(st.session().scope)
+    r = ToolGateway(st, prereq_check=lambda n: True).invoke(
+        "native.investigate", {"apk": _apk_id(st), "lib": LIB, "objective": OBJECTIVE}, actor="root")
+    assert r.status is ToolStatus.PENDING
 
 
 def test_not_agent_installable() -> None:
@@ -126,7 +130,7 @@ def test_not_agent_installable() -> None:
 
 def test_consequential_call_is_queued_with_disclaimer(make_state, monkeypatch) -> None:
     monkeypatch.setattr(NI, "run_argv", _fake_brain())
-    st = make_state(allow_rea_agent=True)
+    st = make_state()
     r = ToolGateway(st, prereq_check=lambda n: True).invoke(
         "native.investigate", {"apk": _apk_id(st), "lib": LIB, "objective": OBJECTIVE}, actor="root")
     assert r.status is ToolStatus.PENDING  # never auto-run, even though a scope is "lab"
@@ -137,7 +141,7 @@ def test_consequential_call_is_queued_with_disclaimer(make_state, monkeypatch) -
 
 def test_approved_run_investigates_and_stores_untrusted_output(make_state, monkeypatch) -> None:
     monkeypatch.setattr(NI, "run_argv", _fake_brain())
-    st = make_state(allow_rea_agent=True)
+    st = make_state()
     gw = ToolGateway(st, prereq_check=lambda n: True)
     r = gw.invoke("native.investigate", {"apk": _apk_id(st), "lib": LIB, "objective": OBJECTIVE},
                   actor="root")
@@ -160,30 +164,25 @@ def test_missing_ghidra_is_reported_before_asking_for_approval(make_state) -> No
     assert not st.approvals()
 
 
-def test_windows_is_refused_before_the_brain_starts(make_state, monkeypatch) -> None:
+def test_not_offered_or_queued_on_windows(make_state, monkeypatch) -> None:
     # REA declines ELF targets with Ghidra on Windows, so a run there could only waste money.
-    monkeypatch.setattr(NI, "detect_platform", lambda: "windows")
-    monkeypatch.setattr(NI, "run_argv", lambda *a, **k: pytest.fail("the brain was started"))
+    monkeypatch.setattr("droidreaver.assessment.gateway.detect_platform", lambda: "windows")
     st = make_state()
-    with pytest.raises(ToolFailure, match="WSL2"):
-        NI._handler(_ctx(st, {}), {"apk": _apk_id(st), "lib": LIB, "objective": OBJECTIVE})
+    gw = ToolGateway(st, prereq_check=lambda n: True)
+    assert not gw.available("native.investigate") and gw.available("code.native")
+    r = gw.invoke("native.investigate", {"apk": _apk_id(st), "lib": LIB, "objective": OBJECTIVE},
+                  actor="root")
+    assert r.status is ToolStatus.ERROR and "WSL2" in r.summary
+    assert not st.approvals()
 
 
 # -- handler guards ------------------------------------------------------------------------
-
-def test_handler_refuses_when_allowance_off(make_state, monkeypatch) -> None:
-    monkeypatch.setattr(NI, "run_argv", _fake_brain())
-    st = make_state(allow_rea_agent=False)
-    with pytest.raises(ToolFailure) as ei:
-        NI._handler(_ctx(st, {}), {"apk": _apk_id(st), "lib": LIB, "objective": OBJECTIVE})
-    assert ei.value.category is ErrorCategory.POLICY_DENIED
-
 
 def test_missing_ghidra_is_a_clear_error(make_state, monkeypatch) -> None:
     monkeypatch.setattr(NI, "run_argv", _fake_brain())
     monkeypatch.delenv("GHIDRA_INSTALL_DIR", raising=False)
     monkeypatch.setattr("droidreaver.ghidra.managed_install_dir", lambda cfg: None)
-    st = make_state(allow_rea_agent=True)
+    st = make_state()
     with pytest.raises(ToolFailure) as ei:
         NI._handler(_ctx(st, {}), {"apk": _apk_id(st), "lib": LIB, "objective": OBJECTIVE})
     assert ei.value.category is ErrorCategory.UNAVAILABLE
@@ -192,7 +191,7 @@ def test_missing_ghidra_is_a_clear_error(make_state, monkeypatch) -> None:
 def test_missing_api_key_is_a_clear_error(make_state, monkeypatch) -> None:
     monkeypatch.setattr(NI, "run_argv", _fake_brain())
     monkeypatch.delenv(NI.ENV_API_KEY, raising=False)
-    st = make_state(allow_rea_agent=True)
+    st = make_state()
     with pytest.raises(ToolFailure) as ei:
         NI._handler(_ctx(st, {}), {"apk": _apk_id(st), "lib": LIB, "objective": OBJECTIVE})
     assert ei.value.category is ErrorCategory.UNAVAILABLE
@@ -200,7 +199,7 @@ def test_missing_api_key_is_a_clear_error(make_state, monkeypatch) -> None:
 
 def test_objective_required(make_state, monkeypatch) -> None:
     monkeypatch.setattr(NI, "run_argv", _fake_brain())
-    st = make_state(allow_rea_agent=True)
+    st = make_state()
     with pytest.raises(ToolFailure) as ei:
         NI._handler(_ctx(st, {}), {"apk": _apk_id(st), "lib": LIB, "objective": "  "})
     assert ei.value.category is ErrorCategory.INVALID_PARAMS
@@ -208,7 +207,7 @@ def test_objective_required(make_state, monkeypatch) -> None:
 
 def test_non_lib_path_refused(make_state, monkeypatch) -> None:
     monkeypatch.setattr(NI, "run_argv", _fake_brain())
-    st = make_state(allow_rea_agent=True)
+    st = make_state()
     for bad in ("classes.dex", "../etc/passwd", "lib/arm64-v8a/app.txt"):
         with pytest.raises(ToolFailure):
             NI._handler(_ctx(st, {}), {"apk": _apk_id(st), "lib": bad, "objective": OBJECTIVE})
@@ -217,7 +216,7 @@ def test_non_lib_path_refused(make_state, monkeypatch) -> None:
 def test_runs_without_evidence_bundle(make_state, monkeypatch) -> None:
     # The brain may not export a bundle; the transcript alone is still stored.
     monkeypatch.setattr(NI, "run_argv", _fake_brain(write_evidence=False))
-    st = make_state(allow_rea_agent=True)
+    st = make_state()
     out = NI._handler(_ctx(st, {}), {"apk": _apk_id(st), "lib": LIB, "objective": OBJECTIVE})
     assert out.data["evidence"] is False
     assert {f.kind for f in out.files} == {"native-investigation", "native-meta"}

@@ -13,9 +13,9 @@ Why it is consequential and never lab-auto (blueprint 07/08, D12):
 - That agent sends **decompiled native code** to **its own model provider**, outside DroidReaver's
   redaction. The approval preview says so, and THREAT_MODEL documents it.
 
-So every call is queued for per-call operator approval (like binary patch / install), gated behind
-``scope.allow_rea_agent`` (``engage --rea-agent``), and refused when that allowance is off. Nothing
-is executed from the app and nothing is written back to it: the library is extracted to a scratch
+So every call is queued for per-call operator approval (like binary patch / install). There is no
+separate switch: the agent decides when a lead needs this route and asks, and the approval, which
+shows both warnings, is the gate. Nothing is executed from the app and nothing is written back to it: the library is extracted to a scratch
 copy and only read. The agent's output is **untrusted data** — it is cited as evidence for an
 observation, never auto-promoted to a finding, and proof stays live-only.
 """
@@ -39,7 +39,6 @@ from droidreaver.assessment.gateway import (
 )
 from droidreaver.assessment.models import ErrorCategory, Risk
 from droidreaver.assessment.proc import run_argv
-from droidreaver.utils import detect_platform
 
 VERSION = "1"
 MAX_LIB_BYTES = 300 * 1024 * 1024
@@ -143,12 +142,6 @@ def _engine_env() -> dict[str, str]:
         ENV_INSTALL_DIR, find_jdk, java_requirement, missing_jdk_message, resolve_install_dir,
     )
 
-    if detect_platform() == "windows":
-        # REA answers target_format_unsupported for every ELF there; the brain would only burn money.
-        raise ToolFailure(
-            "REA cannot analyse Android .so files with Ghidra on Windows. Run DroidReaver, REA and "
-            "Ghidra inside WSL2 (or on Linux or macOS) for native.investigate; code.native works here.",
-            ErrorCategory.UNAVAILABLE)
     cfg = load_config(default_config_path())
     ghidra_dir = resolve_install_dir(cfg, os.environ)
     if ghidra_dir is None:
@@ -209,12 +202,6 @@ def _preview(params: dict) -> str:
 
 def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
     from droidreaver.assessment.adapters.arsenal import _resolve
-
-    if not getattr(ctx.session.scope, "allow_rea_agent", False):
-        raise ToolFailure(
-            "native.investigate is not enabled for this session (start it with --rea-agent to allow "
-            "the external-agent native RE path; it spends outside the budget ledger and sends "
-            "decompiled code to the brain's provider)", ErrorCategory.POLICY_DENIED)
 
     ref = ctx.artifacts["apk"]
     if ref.kind != "apk":
@@ -297,6 +284,10 @@ SPEC = register(
                                    "'locate the root/license check and how it decides'"),
         },
         requires=("rea-agents", "claude-code", "ghidra"),
+        # REA answers target_format_unsupported for every ELF there; a run would only burn money.
+        unsupported={"windows": "REA cannot analyse Android .so files with Ghidra on Windows. Run "
+                                "DroidReaver, REA and Ghidra inside WSL2 (or on Linux or macOS) for "
+                                "native.investigate; code.native works here."},
         timeout_s=TIMEOUT_S + 30.0,
         preview=_preview,
         # lab_auto stays False (default): this is never auto-approved, even in a lab session.
