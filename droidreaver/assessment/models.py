@@ -400,6 +400,13 @@ class Scope:
     # egress: install egress (PyPI/GitHub/apt) is governed by this flag alone, so installs are
     # refused when it is off even if a lab host is in scope.
     allow_tool_install: bool = False
+    # External-agent native RE allowance (item 4, sst 2026-12-22). Off by default. When set, the
+    # agent may call the approval-gated ``native.investigate`` tool, which launches an external
+    # coding agent (the "brain", default Claude Code) to drive REA's reverse-engineering tools over
+    # one native library with Ghidra as the engine. This is a separate switch from tool install and
+    # from network egress: it is the only gate for spawning a second, out-of-ledger agent that sends
+    # decompiled native code to its own model provider, so the capability is refused when it is off.
+    allow_rea_agent: bool = False
 
     def validate(self) -> None:
         """Raise ScopeError when the scope cannot be trusted as written."""
@@ -488,6 +495,7 @@ class Scope:
             confirmed_at=data.get("confirmed_at", ""),
             lab_auto=bool(data.get("lab_auto", False)),
             allow_tool_install=bool(data.get("allow_tool_install", False)),
+            allow_rea_agent=bool(data.get("allow_rea_agent", False)),
         )
 
 

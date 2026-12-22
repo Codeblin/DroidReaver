@@ -75,6 +75,9 @@ _CATEGORIES = (
     "automated_scanners",
     "data_storage",
     "network",
+    # External reverse-engineering backend + the coding agent that drives it (item 4). Kept out
+    # of INSTALLABLE_CATEGORIES on purpose: the agent never installs its own brain or RE backend.
+    "native_re",
 )
 
 
@@ -335,6 +338,44 @@ _register(
             "(x64; runs under emulation on Windows ARM64). Both `radare2` and `r2` "
             "are wrapped. `code.native` uses this through the arsenal."
         ),
+    )
+)
+
+# --- Native reverse-engineering backend (item 4) ---
+# REA and its brain are driven by the approval-gated ``native.investigate`` agent tool. They are
+# deliberately NOT auto-installable (category native_re is outside INSTALLABLE_CATEGORIES and the
+# install method is manual): the agent never installs the external agent it runs or the RE backend.
+_register(
+    Tool(
+        name="rea-agents",
+        display_name="REA (Reverse Engineer Anything)",
+        category="native_re",
+        install_method="manual",
+        binary_name="rea",
+        version_cmd="rea --version",
+        manual_url="https://github.com/morluto/rea",
+        description="External reverse-engineering backend (CLI + MCP server); drives Ghidra/IDA/Hopper",
+        notes="Node.js + `npm i -g rea-agents` (or run via `npx rea-agents`). Needs a disassembler "
+              "engine present; DroidReaver uses Ghidra (set GHIDRA_INSTALL_DIR). The agent never "
+              "installs it; the operator provides it. Driven only through the approval-gated "
+              "`native.investigate` tool.",
+    )
+)
+_register(
+    Tool(
+        name="claude-code",
+        display_name="Claude Code (REA brain)",
+        category="native_re",
+        install_method="manual",
+        binary_name="claude",
+        version_cmd="claude --version",
+        manual_url="https://docs.claude.com/en/docs/claude-code",
+        description="Headless coding agent used as REA's brain for native.investigate",
+        notes="The external 'brain' that drives REA headlessly (`claude -p ... --mcp-config`). "
+              "Point it at a provider through its own env (e.g. ANTHROPIC_BASE_URL for GLM via "
+              "Z.ai); its API key is DROIDREAVER_REA_AGENT_API_KEY and is read from the environment "
+              "only. Its spend is outside DroidReaver's budget ledger. Operator-installed; never "
+              "installed by the agent.",
     )
 )
 

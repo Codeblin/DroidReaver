@@ -155,6 +155,13 @@ NETWORK_TOOLS = (
 INSTALL_TOOLS = (
     "arsenal.install",
 )
+# External-agent native reverse engineering (item 4), offered only when the session opts in with
+# allow_rea_agent. Consequential and never lab-auto: each call is operator-approved after a cost +
+# data-egress disclaimer, because it runs a second agent that spends outside the budget ledger and
+# sends decompiled native code to the brain's own provider.
+REA_TOOLS = (
+    "native.investigate",
+)
 
 TITLE_MAX = 200
 DETAIL_MAX = 4000
@@ -195,7 +202,8 @@ def default_tools(scope: Any) -> tuple[str, ...]:
     device = DEVICE_TOOLS + DEVICE_ACTION_TOOLS + DYNAMIC_TOOLS if scope.permitted_devices else ()
     network = NETWORK_TOOLS if getattr(scope, "network", None) and scope.network is not NetworkPolicy.NONE else ()
     install = INSTALL_TOOLS if getattr(scope, "allow_tool_install", False) else ()
-    return DEFAULT_TOOLS + device + network + install
+    rea = REA_TOOLS if getattr(scope, "allow_rea_agent", False) else ()
+    return DEFAULT_TOOLS + device + network + install + rea
 
 
 class StopReason(str, Enum):
