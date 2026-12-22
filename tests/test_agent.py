@@ -128,7 +128,7 @@ def test_full_run_records_evidence_backed_observations(state) -> None:
     base = {
         "apk_inventory", "apk_manifest", "apk_network_config", "apk_runtime", "artifact_read", "record_observation",
         "add_question", "finish", "load_skill", "record_coverage", "resolve_question", "propose_finding",
-        "update_finding",
+        "update_finding", "propose_exploit",
         # the arsenal execution plane is always offered (M9.1/M9.2/M9.3)
         "arsenal_list", "arsenal_run", "console_exec", "script_write",
     }
@@ -457,7 +457,7 @@ def test_budget_exhaustion_uses_one_closing_call(state) -> None:
     assert len(provider.requests) == 1  # only the closing call reached the provider
     assert {t.name for t in provider.requests[0].tools} == {
         "record_observation", "add_question", "record_coverage", "resolve_question", "propose_finding",
-        "update_finding", "finish"}
+        "update_finding", "propose_exploit", "finish"}
     entries = Ledger(state).entries()
     assert [e["purpose"] for e in entries] == ["closing"]
     assert len(state.questions()) == 1

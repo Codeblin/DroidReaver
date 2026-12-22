@@ -929,6 +929,16 @@ class SessionState:
         for ref in refs:
             if not isinstance(ref, str):
                 return f"evidence reference {ref!r} is not a string"
+            if EXPLOIT_ID_RE.match(ref):
+                # An exploit is valid evidence for a finding (it is the live proof of the claim),
+                # as long as its own live evidence still resolves.
+                ex = self.exploit(ref)
+                if ex is None:
+                    return f"{ref!r} is not an exploit of this session"
+                problem = self.check_live_evidence(ex["evidence"])
+                if problem:
+                    return f"exploit {ref} no longer has resolvable live evidence: {problem}"
+                continue
             inv = self.invocation(ref)
             if inv is not None:
                 if inv["status"] != ToolStatus.OK.value:
