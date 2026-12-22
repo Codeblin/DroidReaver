@@ -30,7 +30,14 @@ from droidreaver.assessment.budget import (
     usd_to_micros,
 )
 from droidreaver.assessment.gateway import ToolGateway, get_spec, list_specs
+from droidreaver.assessment.instructions import (
+    InstructionError,
+    active_notes,
+    load_instructions,
+    store_instructions,
+)
 from droidreaver.assessment.models import (
+    TERMINAL_STATUSES,
     APPROVAL_TTL_MINUTES,
     DEFAULT_DEPTH,
     ApprovalStatus,
@@ -733,6 +740,11 @@ def _agent_tools(state) -> list[str]:
               help="Workers the agent may delegate tasks to in this run; 0 disables delegation")
 @click.option("--parallel", "max_parallel", type=click.IntRange(1, 4), default=1, show_default=True,
               help="Workers that may run at the same time (with --workers); 1 runs them one after another")
+@click.option("--instruction", "-i", "instruction", default=None,
+              help="A free-text instruction for the agent and its workers (e.g. \"ignore intents\")")
+@click.option("--instructions", "-I", "instructions_files", multiple=True,
+              type=click.Path(exists=True, dir_okay=False, path_type=Path),
+              help="A Markdown file of instructions, e.g. rules of engagement (repeatable)")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Start without the confirmation prompt")
 @click.option("--plain", is_flag=True, help="No live view; show a spinner only (the default when not a terminal)")
 @click.option("--mask-provider", is_flag=True,
@@ -740,7 +752,8 @@ def _agent_tools(state) -> list[str]:
                    "transcript). Off by default: the agent reasons over the raw tool output.")
 def session_run(session_id: str | None, max_steps: int, max_workers: int, assume_yes: bool,
                 max_parallel: int, plain: bool = False, quiet: bool = False,
-                mask_provider: bool = False) -> None:
+                mask_provider: bool = False,
+                instruction: str | None = None, instructions_files: tuple[Path, ...] = ()) -> None:
     """Run the supervised analysis agent on a session (read-only tools).
 
     The agent gets the static APK tools, plus read-only device tools when the
@@ -761,6 +774,10 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
     coverage, recent activity) with keys: p pause, s stop, a approvals, w
     workers, f findings (see `session watch --help`). `session watch` shows the
     same view from another terminal. Use --plain for a spinner only.
+
+    Instructions given with -i or -I are kept in the session for the agent and
+    its workers, on this run and later ones. A file given again after a change
+    replaces its earlier version. They never change scope, approvals or budget.
     """
     import signal
 
@@ -772,6 +789,10 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
     from droidreaver.providers import CancelToken, ProviderError
     from droidreaver.providers.factory import build_provider, load_agent_settings
 
+    try:
+        instructions = load_instructions(instruction, instructions_files)
+    except InstructionError as e:
+        raise click.UsageError(str(e)) from None
     store, cfg = _store()
     session_id = _resolve(store, session_id)
     try:
@@ -797,6 +818,12 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                 f"[cyan]droidreaver session budget {session_id} --usd 1.00[/] or [cyan]--tokens 200000[/]"
             )
             sys.exit(2)
+        if instructions and state.session().status in TERMINAL_STATUSES:
+            console.print(f"[red]Session {session_id} is {state.session().status.value}; it cannot be run.[/]")
+            sys.exit(2)
+        given = {i.path for i in instructions if i.path}
+        kept = [e.data for e in active_notes(state) if e.data.get("file") and e.data.get("path") not in given]
+        guidance = [i.label for i in instructions] + [f"{k['file']} (from an earlier run)" for k in kept]
         ready = state.approvals(status=ApprovalStatus.APPROVED.value)
         devices = state.session().scope.permitted_devices
         lab_auto = state.session().scope.lab_auto
@@ -824,6 +851,8 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             ] + ([f"[bold]Skills[/]    {len(operator_skills)} operator skill(s) from outside DroidReaver "
                   "(the index is in the briefing, a skill's text is sent when the agent loads it): "
                   + escape(", ".join(sk.ref for sk in operator_skills))] if operator_skills else []) + [
+                *([f"[bold]Guidance[/]  your instructions, sent in full to the agent and its workers: "
+                   + escape(", ".join(guidance))] if guidance else []),
                 "[bold]Tools[/]     " + ", ".join(_agent_tools(state))
                 + (f" (device tools on {', '.join(devices)}; read-only tools run directly, the app-driving "
                    + ("actions run without asking (lab auto mode, each one logged)" if lab_auto
@@ -844,6 +873,12 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             if not click.confirm("Send this data to the provider and start the run", default=False):
                 console.print("[yellow]Not started.[/]")
                 sys.exit(1)
+
+        try:
+            store_instructions(state, instructions)
+        except InstructionError as e:
+            console.print(f"[red]{escape(str(e))}[/] (including the instructions already in the session)")
+            sys.exit(2)
 
         cancel = CancelToken()
         previous = signal.getsignal(signal.SIGINT)

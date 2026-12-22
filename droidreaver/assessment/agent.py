@@ -62,6 +62,7 @@ from enum import Enum
 from typing import Any
 
 from droidreaver.assessment.budget import LedgerError, Purpose, micros_to_usd
+from droidreaver.assessment.instructions import ALL_AGENTS, OPERATOR_INSTRUCTION, active_notes
 from droidreaver.assessment.depth import AREAS, CoverageStatus, profile_for
 from droidreaver.assessment.adapters.device_tools import latest_probes
 from droidreaver.assessment.gateway import ACTIVE_STATUSES, ToolGateway, get_spec
@@ -669,7 +670,6 @@ def _approval_rules(state: SessionState) -> str:
     return LAB_AUTO_RULES if state.session().scope.lab_auto else APPROVAL_RULES
 
 
-OPERATOR_INSTRUCTION = "operator.instruction"
 OPERATOR_REPLY_ASK = ("Before your tool calls, answer the operator in one or two plain sentences: what you will do "
                       "about this instruction (or why you cannot, within scope). The operator sees that text.")
 REPLY_MAX = 600
@@ -691,12 +691,23 @@ def _operator_instructions(state: SessionState, actor: str) -> list[str]:
 def _operator_notes(state: SessionState, actor: str) -> list[tuple[int, str, str]]:
     """``(event seq, target, text)`` of the operator notes for ``actor``, oldest first."""
     out = []
-    for e in state.events(action=OPERATOR_INSTRUCTION):
-        if e.result in (actor, "all"):
-            text = (e.data or {}).get("text", "").strip()
-            if text:
-                out.append((e.seq or 0, e.result, text))
+    for e in active_notes(state):
+        if e.result in (actor, ALL_AGENTS):
+            name = e.data.get("file")
+            text = e.data["text"].strip()
+            out.append((e.seq or 0, e.result, f"[file: {name}]\n{text}" if name else text))
     return out
+
+
+def _instruction_lines(state: SessionState, actor: str) -> list[str]:
+    """The briefing section with the operator's instructions, in full."""
+    notes = _operator_instructions(state, actor)
+    if not notes:
+        return []
+    lines = ["", "Operator instructions (from the person running this test; follow them within scope):"]
+    for text in notes:
+        lines += ["<operator_instruction>", text, "</operator_instruction>"]
+    return lines
 
 
 # Internal tools that consolidate gathered evidence into durable records; calling one resets the
@@ -1020,10 +1031,7 @@ class SupervisedAgent:
             f"Session {s.id}. Authorized target: package {s.scope.package_name}, APK SHA-256 {s.scope.apk_sha256}.",
             f"Network policy: {s.scope.network.value}." + _scope_hosts_suffix(s.scope),
         ]
-        instructions = _operator_instructions(self.state, "root")
-        if instructions:
-            lines += ["", "Operator instructions (from the person running this test; follow them within scope):"]
-            lines += [f"- {_clip(t, 600)}" for t in instructions]
+        lines += _instruction_lines(self.state, "root")
         lines += [
             "",
             f"Depth: {s.depth.value}. {self.profile.intent} {self.profile.guidance}",
@@ -1894,7 +1902,8 @@ class WorkerAgent(SupervisedAgent):
         )
         self.unavailable_tools = root.unavailable_tools
         # A worker may wait for a pool slot after it was created: a note addressed to it in
-        # that time is still for it. Only notes to "all" from before it existed are skipped.
+        # that time is still for it. Notes to "all" from before it existed are
+        # already in its briefing.
         self._instructions_seen = {seq for seq, target, _x in _operator_notes(state, worker["id"])
                                    if target == "all"}
 
@@ -1935,6 +1944,8 @@ class WorkerAgent(SupervisedAgent):
             f"Your task ({w['id']}), from the root agent:",
             w["objective"],
         ]
+        # Notes for every agent only: one addressed to this worker while it waited is injected on its first turn.
+        lines += _instruction_lines(self.state, ALL_AGENTS)
         current = self.state.coverage()
         if w["areas"]:
             lines += ["", "Coverage areas assigned to you (current status):"]

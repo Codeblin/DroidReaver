@@ -19,6 +19,12 @@ import click
 from rich.markup import escape
 from rich.panel import Panel
 
+from droidreaver.assessment.instructions import (
+    Instruction,
+    InstructionError,
+    load_instructions,
+    store_instructions,
+)
 from droidreaver.session_cli import console, session_init, session_run
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
@@ -121,10 +127,10 @@ def _resolve_devices(devices: tuple[str, ...]) -> tuple[str, ...]:
 @click.option("--exclude", "exclusions", multiple=True,
               help="Explicitly out-of-scope host (repeatable); an exclusion always wins over an in-scope match")
 @click.option("--instruction", "-i", "-instruction", "instruction", default=None,
-              help="A free-text instruction for the agent (e.g. \"ignore intents\")")
-@click.option("--instructions", "-I", "-instructions", "instructions_file",
-              type=click.Path(exists=True, dir_okay=False, path_type=Path),
-              default=None, help="A markdown file of instructions / rules of engagement")
+              help="A free-text instruction for the agent and its workers (e.g. \"ignore intents\")")
+@click.option("--instructions", "-I", "-instructions", "instructions_files",
+              type=click.Path(exists=True, dir_okay=False, path_type=Path), multiple=True,
+              help="A Markdown file of instructions, e.g. rules of engagement (repeatable)")
 @click.option("--basic", "-basic", "depth_flag", flag_value="basic", help="Basic depth")
 @click.option("--extended", "-extended", "depth_flag", flag_value="extended", help="Extended depth")
 @click.option("--deep", "-deep", "depth_flag", flag_value="deep", help="Deep depth")
@@ -166,7 +172,7 @@ def engage(
     lab_hosts: tuple[str, ...],
     exclusions: tuple[str, ...],
     instruction: str | None,
-    instructions_file: Path | None,
+    instructions_files: tuple[Path, ...],
     depth_flag: str | None,
     authorized_by: str | None,
     note: str,
@@ -233,6 +239,7 @@ def engage(
             "no model configured. Run `droidreaver agent setup` first (it saves the provider, model, "
             "budget and authorizer engage uses).")
 
+    instructions = _load_instructions(instruction, instructions_files)
     depth = depth_flag or "extended"
 
     # Resolve the target: an existing file is an APK path; otherwise a package on the device.
@@ -287,14 +294,8 @@ def engage(
         budget_usd = str(budget_usd)
     _provider_ready(budget_usd)
 
-    instruction_text = ""
-    if instructions_file is not None:
-        instruction_text = instructions_file.read_text(encoding="utf-8", errors="replace")[:4000].strip()
-    elif instruction:
-        instruction_text = instruction.strip()
-
     _engage_summary(target, apk_path, package_name, version, authorized_by, devices, lab_auto, depth,
-                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instruction_text,
+                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instructions,
                     also_packages=also_packages, lab_hosts=lab_hosts, exclusions=exclusions, note=note,
                     mask_provider=mask_provider)
     if not assume_yes:
@@ -311,8 +312,7 @@ def engage(
         depth=depth, budget_usd=budget_usd,
         max_tokens=max_tokens, allow_tool_install=allow_tool_install, assume_yes=True, lab_auto=lab_auto, quiet=True,
     )
-    if instruction_text:
-        _store_instruction(sid, instruction_text)
+    _store_instructions(sid, instructions)
     console.print(f"[dim]Session [cyan]{sid}[/]. Watch from another terminal with "
                   f"[cyan]droidreaver session watch {sid}[/].[/]")
 
@@ -465,19 +465,30 @@ def _run_demo(plain: bool) -> None:
     tui.run_demo(world, script=lambda: _script(world, stop), stop_event=stop)
 
 
-def _store_instruction(sid: str, text: str, target_actor: str = "root") -> None:
-    from droidreaver.assessment.agent import OPERATOR_INSTRUCTION
-    from droidreaver.assessment.models import Event
+def _load_instructions(instruction: str | None, files: tuple[Path, ...]) -> list[Instruction]:
+    """Read the instructions before anything is created, so a bad file stops the command early."""
+    try:
+        return load_instructions(instruction, files)
+    except InstructionError as e:
+        raise click.UsageError(str(e)) from None
+
+
+def _store_instructions(sid: str, items: list[Instruction]) -> None:
     from droidreaver.session_cli import _store
 
     store, _cfg = _store()
     with store.open(sid) as state:
-        state.add_event(Event(session_id=sid, actor="operator", action=OPERATOR_INSTRUCTION,
-                              result=target_actor, data={"text": text}))
+        store_instructions(state, items)
+
+
+def _instruction_rows(items: list[Instruction]) -> list[str]:
+    return [f"[bold]Instruction[/]    "
+            + escape(i.label if i.name else (i.text if len(i.text) < 100 else i.text[:97] + "…"))
+            for i in items]
 
 
 def _engage_summary(target, apk_path, package_name, version, authorized_by, devices, lab_auto, depth,
-                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instruction_text,
+                    budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instructions,
                     *, also_packages=(), lab_hosts=(), exclusions=(), note="", mask_provider=False) -> None:
     agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
     provider = agent_cfg.get("provider", "?")
@@ -506,8 +517,7 @@ def _engage_summary(target, apk_path, package_name, version, authorized_by, devi
                                              else "none"))
     if exclusions:
         rows.append(f"[bold]Excluded[/]       {escape(', '.join(exclusions))}")
-    if instruction_text:
-        rows.append(f"[bold]Instruction[/]    {escape(instruction_text if len(instruction_text) < 100 else instruction_text[:97] + '…')}")
+    rows += _instruction_rows(instructions)
     rows.append("[bold]Sent[/]           tool results about this app"
                 + (" and the authorized device (properties, app state, log lines, action output)" if devices else "")
                 + ", to the provider, "

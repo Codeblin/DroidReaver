@@ -363,13 +363,15 @@ Analysis of an app you are authorized to test, by a model you configure: static 
 | `-t app.apk` / `-t com.example.app -d SERIAL` | Target an APK file, or an app installed on the device |
 | `-d SERIAL` (repeatable) / `-d auto` | Allow a device, or the only one connected. In-scope device actions then run without asking; `--no-lab` queues each for approval. Without `-d` the run is static |
 | `--lab-host HOST`, `--exclude HOST`, `--also-package ID` | Widen or limit the scope (repeatable); no network by default |
-| `-i "text"`, `-I rules.md` | Instructions for the agent |
+| `-i "text"`, `-I rules.md` | Instructions for the agent and its workers (`-I` is repeatable) |
 | `--basic`, `--extended` (default), `--deep` | Depth |
 | `-b 0.50` or `--max-tokens N`, `--max-steps`, `-w`, `-p` | Budget, steps, workers and how many run at once |
 | `-o report.pdf` / `-o report.md` | Password-locked PDF (default) or plain Markdown |
 | `--plain -y --no-redact-report` | Unattended run: no live view, no questions |
 
 The agent links observations into findings (hypothesis, confirmed, inconclusive, rejected, duplicate). It may confirm a finding only when the cited evidence demonstrates it. It may suggest a severity, shown as an unverified suggestion, but never sets the final severity or a CVSS vector: take its suggestion over with `--use-suggested-severity`, replace it with `--severity`, or remove it with `--clear-suggestion`. Every finding stays unreviewed and the report stays a draft until a tester reviews it with `session review`. Each review is a new revision in the finding's history with your reason; if the agent revises a reviewed finding later, it is unreviewed again. CVSS vectors are syntax-checked and shown as written; DroidReaver does not compute scores.
+
+Instruction files: give the agent rules of engagement, credentials to use or leads to check with `-I rules.md` (repeatable, also with `-i "text"`) on `engage` or `session run`. The whole file reaches the agent and its workers, up to 20,000 characters in total, and is sent to the provider with every model call, so keep it short. It cannot widen the scope, approve actions or raise the budget. To redirect a paused session, edit the file and run `droidreaver session run <ID> -I rules.md` again.
 
 Your own skills: put skill files (`*.toml`, same format as `droidreaver/assessment/skills/`, file name = `id`) in a folder and list it in the config with `[skills]` / `dirs = ["~/droidreaver-skills"]`. They are checked like the built-in ones, may only name registered tools and cannot reuse a built-in skill's id; an invalid file stops `session run` before anything is sent. The agent sees them marked as operator-provided, and their text is sent to the provider when loaded. A skill is reference material only: it cannot add tools, permissions or budget.
 

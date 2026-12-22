@@ -121,6 +121,8 @@ Over a run the agent can read a large share of the app's decompiled code, one ex
 
 The APK file itself, the full decompiled source tree and the raw files on disk are never uploaded as a whole.
 
+Instructions you give with `-i` or `-I` are sent in full to the provider with every model call, stored in the session's event log and kept in the transcripts. `--mask-provider` masks them like any other message, so a credential in an instruction file may not reach the agent with masking on. They cannot widen the scope, approve an action or raise the budget: the runtime enforces those.
+
 Files you attach with `session attach` and your PoC records and results (`session poc ...`) are never sent: the briefing leaves attachments out, `artifact.read` cannot read them and the gateway refuses them as tool input. They stay in the session folder, which you should handle like any other engagement evidence.
 
 ### Provider-egress masking and its limits
