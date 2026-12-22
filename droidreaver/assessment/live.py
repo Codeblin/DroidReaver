@@ -44,7 +44,7 @@ SNAPSHOT_TAIL = 600
 _FEED_ACTIONS = frozenset({
     "agent.reasoning",
     "agent.started", "agent.stopped", "agent.error", "agent.recovered", "agent.tool_refused",
-    "agent.consolidation_nudge", "agent.consolidation_cadence", "devices.probed",
+    "agent.consolidation_nudge", "agent.consolidation_cadence", "agent.waiting", "devices.probed",
     "tool.invoked", "tool.denied",
     "observation.recorded", "finding.proposed", "finding.revised", "finding.reviewed",
     "coverage.recorded", "question.opened", "question.resolved", "skill.loaded",
@@ -110,7 +110,9 @@ def _feed_line(e) -> str:
     if a == "agent.started":
         return "agent run started"
     if a == "agent.stopped":
-        return f"agent run stopped: {e.result}"
+        return f"agent run stopped: {e.result}" + _why(e.result)
+    if a == "agent.waiting":
+        return f"waiting for the operator to decide {len(d.get('approvals') or [])} request(s)"
     if a == "session.status":
         return f"session {d.get('from', '?')} -> {e.result}"
     if a == "skill.loaded":
@@ -118,6 +120,37 @@ def _feed_line(e) -> str:
     if a == "question.opened":
         return f"question: {_cap(d.get('text') or e.correlation_id)}"
     return f"{a}: {e.result}"
+
+
+# Why a run stopped, in plain words (agent.StopReason values).
+STOP_TEXT = {
+    "finished": "the agent finished its work",
+    "max-steps": "it used all its steps",
+    "budget": "the budget is used up",
+    "cancelled": "it was cancelled",
+    "no-progress": "the agent got no new results for several turns in a row",
+    "provider-error": "the model provider returned an error",
+    "session-inactive": "the session was paused or stopped",
+    "awaiting-approval": "requested actions still need your approval or have not run yet",
+}
+
+
+def stop_text(reason: str | None) -> str:
+    return STOP_TEXT.get(reason or "", reason or "")
+
+
+def _why(reason: str) -> str:
+    return f" ({STOP_TEXT[reason]})" if reason in STOP_TEXT and reason != "finished" else ""
+
+
+def approved_text(snap: dict[str, Any]) -> str:
+    """One line for approved actions that have not run, or an empty string."""
+    ready = snap.get("approved_not_run") or []
+    if not ready:
+        return ""
+    when = "runs at the agent's next step" if snap.get("active") else "runs when you resume the session"
+    return (f"{len(ready)} approved, not run yet ({when}): " + ", ".join(a["tool"] for a in ready[:4])
+            + (", …" if len(ready) > 4 else ""))
 
 
 AGENT_TIMELINE = 40  # timeline entries kept per agent for the conversation pane
@@ -315,7 +348,9 @@ def snapshot(
         findings = state.findings()
         observations = state.observations()
         coverage = state.coverage()
-        pending = state.approvals(status=ApprovalStatus.PENDING.value)
+        approvals = state.approvals()
+        pending = [a for a in approvals if a["status"] == ApprovalStatus.PENDING.value]
+        approved = [a for a in approvals if a["status"] == ApprovalStatus.APPROVED.value]
         invocations = state.invocations() if workers else []
 
     run: dict[str, Any] | None = None
@@ -356,10 +391,12 @@ def snapshot(
     # call blocks until it finishes). Surface the most recent one so the live view can show the
     # concrete action in flight - e.g. a 120s Frida run - instead of a blank "thinking" pause.
     in_flight = None
+    waiting = False  # an agent has nothing left to do until the operator decides
     if active:
         last_by_actor: dict[str, Any] = {}
         for e in run_events:
             last_by_actor[e.actor] = e
+        waiting = bool(pending) and any(e.action == "agent.waiting" for e in last_by_actor.values())
         best_seq = -1
         for e in last_by_actor.values():
             if e.action == "agent.tool_start" and (e.seq or 0) > best_seq:
@@ -394,6 +431,8 @@ def snapshot(
                      "recorded": sum(1 for a in expected if a in coverage),
                      "by_status": _count(coverage[a]["status"] for a in expected if a in coverage),
                      "unrecorded": [a for a in expected if a not in coverage]},
+        "waiting": waiting,
+        "approved_not_run": [{"id": a["id"], "tool": a.get("tool", "?")} for a in approved],
         "pending_approvals": [{"id": a["id"], "tool": a.get("tool", "?"), "device": a.get("device") or "",
                                "preview": _cap(a.get("preview"), 300)} for a in pending],
         "recent": [{"ts": e.ts, "actor": e.actor, "text": _feed_line(e)} for e in feed[-recent:]],
@@ -456,7 +495,7 @@ def render(snap: dict[str, Any], *, pane: Any = None, footer: Any = None):
         steps = f"{run['root_calls']}" + (f"/{run['max_steps']}" if run["max_steps"] else "")
         line3.append(f"   Steps: {steps}   Model calls: {run['model_calls']}")
         if run["reason"]:
-            line3.append(f"   Stopped: {run['reason']}", style="yellow")
+            line3.append(f"   Stopped: {run['reason']}" + _why(run["reason"]), style="yellow")
 
     f, c = snap["findings"], snap["coverage"]
     counts = Text()
@@ -484,6 +523,9 @@ def render(snap: dict[str, Any], *, pane: Any = None, footer: Any = None):
                           + ", ".join(f"{a['id']} {a['tool']}" for a in snap["pending_approvals"][:4])
                           + (", …" if len(snap["pending_approvals"]) > 4 else "")
                           + ")  review with: droidreaver session approvals", style="magenta"))
+
+    if snap.get("approved_not_run"):
+        parts.append(Text(approved_text(snap), style="magenta"))
 
     if snap["workers"]:
         wt = Table(show_edge=False, header_style="bold cyan", pad_edge=False, expand=True)

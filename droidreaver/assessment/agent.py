@@ -39,11 +39,12 @@ evidence. The agent never sets severity or CVSS; every finding stays unreviewed
 until the operator reviews it. ``resolve_question`` closes open questions.
 
 M6 slice 3 adds approvals (decision D12). Calling a consequential tool only
-queues a request; the agent carries on. A run that would finish while requests
-wait for the operator (or approved ones wait to run) pauses instead. When the
-session is resumed, the system, not the model, runs each approved action once
-before the first model call, and the briefing lists the results with their
-invocation IDs, plus what is pending, denied or expired.
+queues a request; the agent carries on. The system, not the model, runs each
+approved action once: between the steps of the root or a worker, or before the
+first model call when the session is resumed. Agents are told the results (with
+their invocation IDs) and what was denied or expired. A run with nothing else to
+do while requests are open waits for the operator in a live view, and pauses
+otherwise; it does not count as no progress.
 
 A stopped run pauses the session so the operator can raise the budget and
 resume, or end it with ``session stop``.
@@ -286,8 +287,8 @@ def _gateway_tool_def(tool: str, lab_auto: bool = False) -> ToolDef:
                         "tool call. Use it only when the objective needs it.]")
     elif spec.risk is not Risk.READ_ONLY:
         description += (" [Consequential: calling it does not run it. The call is queued for operator approval; "
-                        "if approved, the system runs it once when the session is resumed and the result appears "
-                        "in your briefing.]")
+                        "if approved, the system runs it once between your steps, or when the session is resumed, "
+                        "and gives you the result.]")
     return ToolDef(
         name=_wire_name(tool),
         description=description,
@@ -702,9 +703,9 @@ Consequential tools (offered in this run):
 - A tool marked consequential changes device or target state. Calling it only queues a request for the
   operator; it never runs during your turn and its pending result is not evidence. Ask only for what the
   objective needs, with exact parameters, and do not repeat a request.
-- The operator approves or denies each request. Approved actions are run once by the system when the session
-  is resumed; their invocation IDs in the briefing are evidence like any other tool call. A denied request is
-  final: do not ask for it again; record what could not be checked."""
+- The operator approves or denies each request. The system runs an approved action once, between your steps or
+  when the session is resumed, and tells you the result; its invocation ID is evidence like any other tool
+  call. A denied request is final: do not ask for it again; record what could not be checked."""
 
 
 LAB_AUTO_RULES = """
@@ -881,6 +882,22 @@ class CallLog:
         self._lock = threading.Lock()
         self._calls: dict[str, tuple[int, str]] = {}
         self._slots: dict[str, threading.Lock] = {}
+        self._running: list[str] = []  # approvals an agent of this run is executing right now
+
+    @contextmanager
+    def running(self, approval_ids: list[str]) -> Iterator[None]:
+        with self._lock:
+            self._running += approval_ids
+        try:
+            yield
+        finally:
+            with self._lock:
+                for a in approval_ids:
+                    self._running.remove(a)
+
+    def in_flight(self) -> bool:
+        with self._lock:
+            return bool(self._running)
 
     def get(self, key: str) -> tuple[int, str]:
         with self._lock:
@@ -932,8 +949,8 @@ class SupervisedAgent:
         self.actor = actor
         # Interactive runs (engage): instead of pausing the moment the agent finishes with actions
         # still awaiting approval, wait for the operator to decide them in the live view, run the
-        # approved ones, and continue. Non-interactive runs (`engage --plain`) keep the pause-and-resume
-        # model. Workers never wait (they default False).
+        # approved ones, and continue. The same applies when it runs out of other work. Non-interactive
+        # runs (`engage --plain`) keep the pause-and-resume model.
         self.wait_for_approvals = wait_for_approvals
         self.state = state
         self.model = model
@@ -958,6 +975,7 @@ class SupervisedAgent:
         # gets the stored result instead of a second invocation.
         self._calls = calls if calls is not None else CallLog()
         self._own_calls: set[str] = set()
+        self._decisions_seen: set[str] = set()  # approval outcomes this agent already knows about
         self._workers_run = 0
         self._finish_nudges = 0  # consolidation refusals of finish so far (D-synthesis)
         self._delegation_nudges = 0  # refusals of finish steering an undelegated run to its workers (M5 soft gate)
@@ -1519,20 +1537,19 @@ class SupervisedAgent:
         }
         if result.error_category:
             payload["error_category"] = result.error_category.value
-        if tool == "arsenal.install" and result.ok:
-            retryable = self._clear_failed_dependents((result.data or {}).get("tool"))
-            if retryable:
-                payload["retryable"] = retryable
         return payload, result.ok
 
-    def _clear_failed_dependents(self, installed: str | None) -> str | None:
+    def _clear_failed_dependents(self, installed: str | None, before: str | None = None) -> str | None:
         """After ``installed`` lands mid-run, let earlier calls that failed for lack of it run again.
 
         The dedup log (``CallLog``) otherwise refuses an identical call forever, so a ``code.native``
         or ``code.il2cpp`` call that failed only because its prerequisite was missing would never be
         retried once that prerequisite is installed. Drop the log entry (and the own-call mark) for
         every *failed* invocation whose tool now has its newly-installed prerequisite, so the agent
-        can re-issue it. Returns a one-line nudge naming the tools, or None.
+        can re-issue it. Returns a one-line note naming the tools, or None.
+
+        Every agent calls this when it learns of the install. ``before`` (when the install ended)
+        keeps a later one from reopening a call that was already retried and failed for another reason.
         """
         if not installed:
             return None
@@ -1543,12 +1560,22 @@ class SupervisedAgent:
             stored = self.state.invocation(inv)
             if stored is None or stored.get("status") == ToolStatus.OK.value:
                 continue
+            if before and stored["started_at"] > before:
+                continue
             spec = get_spec(stored.get("tool") or "")
             if spec is None or installed not in spec.requires:
                 continue
             self._calls.drop(key)
-            self._own_calls.discard(key)
             cleared[spec.name] = cleared.get(spec.name, 0) + 1
+        # This agent's own marks: another agent may have reopened the call, or retried it already.
+        for key in list(self._own_calls):
+            _count, inv = self._calls.get(key)
+            stored = self.state.invocation(inv) if inv else None
+            spec = get_spec((stored or {}).get("tool") or "")
+            retried = bool(before and stored and stored["started_at"] > before
+                           and spec and installed in spec.requires)
+            if not inv or retried:
+                self._own_calls.discard(key)
         if not cleared:
             return None
         total = sum(cleared.values())
@@ -1601,7 +1628,7 @@ class SupervisedAgent:
             if probed:
                 self._event("devices.probed", "ok", devices=probed)
         # D12: the system runs approved actions before the model's first call, once each.
-        executed = self.gateway.run_approved(actor="system")
+        executed = self.gateway.run_approved(actor="system", stop=self._halted)
         if executed or self.state.approvals():
             self._event(
                 "approvals.resumed", "ok",
@@ -1612,6 +1639,7 @@ class SupervisedAgent:
 
     def _run_locked(self) -> RunResult:
         self._start()
+        self._decisions_seen = {a["id"] for a in self._decided()}  # the briefing lists these
         messages: list[Message] = [Message(Role.SYSTEM, self._system_prompt()), Message(Role.USER, self._briefing())]
         if self.delegation and self.parallel > 1:
             self._pool = ThreadPoolExecutor(max_workers=self.parallel, thread_name_prefix="droidreaver-worker")
@@ -1699,6 +1727,9 @@ class SupervisedAgent:
                 return StopReason.CANCELLED, self.cancel.reason
             if self._result.steps >= self.limits.max_steps:
                 return StopReason.MAX_STEPS, ""
+            self._run_approved()
+            if self._inject_decisions(messages):
+                idle = 0
             self._inject_instructions(messages)
             self._compact(messages)
             try:
@@ -1722,7 +1753,11 @@ class SupervisedAgent:
             if not response.tool_calls:
                 idle += 1
                 if idle >= self.limits.max_idle_turns:
-                    return StopReason.NO_PROGRESS, ""
+                    keep_going, stop = self._stalled()
+                    if not keep_going:
+                        return stop, self._inactive or self.cancel.reason
+                    idle = 0
+                    continue
                 messages.append(Message(Role.USER, "Continue by calling a tool. When the work is done, call finish."))
                 continue
 
@@ -1748,12 +1783,13 @@ class SupervisedAgent:
                 progress = progress or made
                 messages.append(self._tool_message(call, payload))
             if finished:
-                keep_going, stop = self._await_approvals(messages)
+                # A worker hands back to the root, which waits for the whole run.
+                keep_going, stop = self._await_approvals() if self.actor == ACTOR else (False, None)
                 if keep_going:
                     idle = 0
                     continue
                 if stop is not None:
-                    return stop
+                    return stop, self._inactive or self.cancel.reason
                 return StopReason.FINISHED, ""
             # D-synthesis: steer a model that keeps gathering without consolidating. The nudge is a
             # reminder, not a block; reset the streak so it fires again only after another full run of
@@ -1764,7 +1800,10 @@ class SupervisedAgent:
                 self._gather_streak = 0
             idle = 0 if progress else idle + 1
             if idle >= self.limits.max_idle_turns:
-                return StopReason.NO_PROGRESS, ""
+                keep_going, stop = self._stalled()
+                if not keep_going:
+                    return stop, self._inactive or self.cancel.reason
+                idle = 0
 
     def _offerable(self, tool: str, scope: Any) -> bool:
         """Whether to offer ``tool`` to the model. Available tools are offered. A tool whose only
@@ -1784,22 +1823,95 @@ class SupervisedAgent:
         missing = [r for r in spec.requires if not self.gateway._prereq_check(r)]
         return bool(missing) and all(installable_problem(r, scope) is None for r in missing)
 
-    def _await_approvals(self, messages: list[Message]) -> tuple[bool, StopReason | None]:
-        """Interactive runs (engage): when the agent finishes but actions still await the operator,
-        wait for them to be decided in the live view instead of pausing. Run the approved ones, feed
-        their results back, and let the agent continue. Returns (continue_loop, stop_reason):
-        - (True, None): an approved action ran; continue so the agent can use it.
-        - (False, None): nothing is waiting (truly finished) — or the operator paused/stopped.
+    # -- approvals during the run ------------------------------------------------
+
+    def _halted(self) -> bool:
+        return self.cancel.cancelled or self.state.session().status not in ACTIVE_STATUSES
+
+    def _run_approved(self) -> bool:
+        """Run the actions the operator has approved since the last step. True when any ran.
+
+        The root and its workers all call this between steps. An approval is consumed in one
+        transaction, so each action still runs exactly once, whichever agent gets to it first.
+        Every agent then learns the result through ``_inject_decisions``.
+        """
+        ready = [a["id"] for a in self.state.approvals(status=ApprovalStatus.APPROVED.value)]
+        if not ready:
+            return False
+        from droidreaver.assessment.store import _arg_preview
+
+        def started(rec: dict[str, Any]) -> None:
+            self._event("agent.tool_start", "ok", tool=rec["tool"], args=_arg_preview(rec["params"]),
+                        approval=rec["id"])
+
+        with self._calls.running(ready):
+            executed = self.gateway.run_approved(actor="system", on_start=started, stop=self._halted)
+        if executed:
+            self._event(
+                "approvals.resumed", "ok",
+                executed=[{"approval": a["id"], "invocation": r.invocation_id, "status": r.status.value}
+                          for a, r in executed],
+                pending=[a["id"] for a in self.state.approvals(status=ApprovalStatus.PENDING.value)],
+            )
+        return bool(executed)
+
+    def _decided(self) -> list[dict[str, Any]]:
+        """Requests with a final outcome: run (with a result), denied or expired."""
+        return [a for a in self.state.approvals()
+                if a["status"] in (ApprovalStatus.DENIED.value, ApprovalStatus.EXPIRED.value)
+                or (a["status"] == ApprovalStatus.CONSUMED.value and a["result"])]
+
+    def _new_decisions(self) -> list[dict[str, Any]]:
+        # A lab-auto call is requested and run by the same invocation: its caller already has the result.
+        return [a for a in self._decided() if a["id"] not in self._decisions_seen
+                and not (a["consumed"] and a["consumed"]["invocation_id"] == a["request_invocation"])]
+
+    def _inject_decisions(self, messages: list[Message]) -> bool:
+        """Tell this agent about requests that ran, were denied or expired since its last step."""
+        decisions = self._new_decisions()
+        for a in decisions:
+            self._decisions_seen.add(a["id"])
+            if a["status"] == ApprovalStatus.CONSUMED.value:
+                r = a["result"]
+                text = (f"The operator approved '{a['tool']}' ({a['id']}: {_clip(a['preview'], 200)}) and the system "
+                        f"ran it: {r['invocation_id']} [{r['status']}] {_clip(r['summary'], 600)}")
+                if r["artifacts"]:
+                    text += f" Artifacts: {', '.join(r['artifacts'])}."
+                if a["tool"] == "arsenal.install" and r["status"] == ToolStatus.OK.value:
+                    installed = str(a["params"].get("tool") or "")
+                    stored = self.state.invocation(r["invocation_id"]) or {}
+                    self._clear_failed_dependents(installed, before=stored.get("finished_at"))
+                    text += (f" Calls that failed only because {installed} was missing can be made again now, "
+                             "with the same parameters.")
+                text += " Continue with this result."
+            else:
+                why = f": {_clip(a['reason'], 200)}" if a["reason"] else ""
+                text = (f"Request {a['id']} ('{a['tool']}': {_clip(a['preview'], 200)}) was {a['status']}{why}. "
+                        "It will not run. Continue with other work, or record what could not be checked.")
+            messages.append(Message(Role.USER, text))
+        if decisions:
+            self._event("approvals.received", "ok", approvals=[a["id"] for a in decisions])
+        return bool(decisions)
+
+    def _unread_notes(self) -> bool:
+        return any(seq not in self._instructions_seen for seq, _t, _x in _operator_notes(self.state, self.actor))
+
+    def _await_approvals(self) -> tuple[bool, StopReason | None]:
+        """Interactive runs (engage): wait for the operator to decide the open requests in the live view,
+        and run what is approved. Returns (continue_loop, stop_reason):
+        - (True, None): an approved action ran, or the operator wrote to this agent; continue.
+        - (False, None): nothing is waiting any more, the steps are used up, or the operator paused/stopped.
         - (False, StopReason): the run was cancelled while waiting.
         Non-interactive runs return (False, None) immediately, keeping the pause-and-resume model.
         """
         if not self.wait_for_approvals:
             return False, None
+        announced = False
         while True:
-            waiting = [a for a in self.state.approvals()
+            waiting = [a["id"] for a in self.state.approvals()
                        if a["status"] in (ApprovalStatus.PENDING.value, ApprovalStatus.APPROVED.value)]
             if not waiting:
-                return False, None  # nothing left to approve: the agent is genuinely done
+                return False, None  # nothing left to approve
             if self.cancel.cancelled:
                 return False, (StopReason.SESSION_INACTIVE if self._inactive
                                else StopReason.CANCELLED)
@@ -1807,23 +1919,35 @@ class SupervisedAgent:
                 return False, None  # out of steps; _close pauses awaiting approval as before
             if self.state.session().status is not SessionStatus.RUNNING:
                 return False, None  # operator paused/stopped from the live view: let _close pause
-            executed = self.gateway.run_approved(actor="system")
-            if executed:
-                for a, r in executed:
-                    messages.append(Message(
-                        Role.USER,
-                        f"The operator approved '{a['tool']}' ({a['id']}) and it has now run: "
-                        f"{_clip(r.summary, 300)}. Use the result and continue; call finish when done.",
-                    ))
-                self._event(
-                    "approvals.resumed", "ok",
-                    executed=[{"approval": a["id"], "invocation": r.invocation_id, "status": r.status.value}
-                              for a, r in executed],
-                    pending=[a["id"] for a in self.state.approvals(status=ApprovalStatus.PENDING.value)],
-                )
-                return True, None  # continue the loop so the agent acts on the newly-installed tool
+            if self._run_approved() or self._unread_notes():
+                return True, None
+            if not announced:
+                self._event("agent.waiting", "ok", approvals=waiting)
+                announced = True
             # Still pending, nothing approved yet: wait for the operator's decision in the live view.
             time.sleep(APPROVAL_POLL_S)
+
+    def _stalled(self) -> tuple[bool, StopReason]:
+        """The idle limit is reached. Returns (continue_loop, stop_reason).
+
+        It is only a dead end when nothing outside the model can change the picture: an approved
+        action must run first, one another agent is running must end, and in an interactive run the
+        operator gets to decide what is pending.
+        """
+        while True:
+            if self._run_approved() or self._new_decisions() or self._unread_notes():
+                return True, StopReason.NO_PROGRESS
+            if self._halted() or not self._calls.in_flight():
+                break
+            time.sleep(APPROVAL_POLL_S)
+        keep_going, stop = self._await_approvals()
+        if keep_going or stop is not None:
+            return keep_going, stop or StopReason.NO_PROGRESS
+        if self.cancel.cancelled or self._result.steps >= self.limits.max_steps:
+            return True, StopReason.NO_PROGRESS  # the loop stops with the exact reason
+        if self.state.session().status not in ACTIVE_STATUSES:
+            return False, StopReason.SESSION_INACTIVE
+        return bool(self._new_decisions()), StopReason.NO_PROGRESS
 
     # -- delegation (root only) --------------------------------------------------
 
@@ -1969,8 +2093,9 @@ class SupervisedAgent:
         current = self.state.session().status
         waiting = [a["id"] for a in self.state.approvals()
                    if a["status"] in (ApprovalStatus.PENDING.value, ApprovalStatus.APPROVED.value)]
-        if reason is StopReason.FINISHED and waiting:
+        if reason in (StopReason.FINISHED, StopReason.NO_PROGRESS) and waiting:
             # D12: never complete while actions wait for the operator; resume runs the approved ones.
+            # Out of ideas with requests open is the same situation, not a dead end.
             reason = StopReason.AWAITING_APPROVAL
             detail = f"{len(waiting)} action(s) wait for operator approval or for the next resume: {', '.join(waiting)}"
         if reason is StopReason.FINISHED and current is SessionStatus.RUNNING:
@@ -2038,6 +2163,7 @@ class WorkerAgent(SupervisedAgent):
             skills=root.skills,
             actor=worker["id"],
             calls=root._calls,
+            wait_for_approvals=root.wait_for_approvals,
         )
         self.unavailable_tools = root.unavailable_tools
         # A worker may wait for a pool slot after it was created: a note addressed to it in
@@ -2139,6 +2265,7 @@ class WorkerAgent(SupervisedAgent):
         """Run the task and return a structured result for the root."""
         wid = self.worker["id"]
         self.state.start_worker(wid, actor=ACTOR)
+        self._decisions_seen = {a["id"] for a in self._decided()}  # the briefing lists these
         messages: list[Message] = [Message(Role.SYSTEM, self._system_prompt()), Message(Role.USER, self._briefing())]
         try:
             reason, detail = self._loop(messages)

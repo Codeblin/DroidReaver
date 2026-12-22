@@ -92,7 +92,7 @@ class RealSource:
         from droidreaver.assessment.models import OPERATOR_ACTOR
 
         a = self.state.decide_approval(approval_id, actor=OPERATOR_ACTOR, approve=True, reason="")
-        return f"approved {approval_id} until {a['expires_at']}"
+        return f"approved {approval_id}: it runs at the agent's next step, or on resume"
 
     def deny(self, approval_id: str) -> str:
         from droidreaver.assessment.models import OPERATOR_ACTOR
@@ -341,6 +341,11 @@ def _target_renderable(snap: dict[str, Any]):
     pend = snap.get("pending_approvals") or []
     if pend:
         status.append(f"      {len(pend)} approval(s) waiting", style=f"bold {YELLOW}")
+    from droidreaver.assessment.live import approved_text
+
+    ready = approved_text(snap)
+    if ready:
+        status.append(f"      {ready}", style=YELLOW)
     return Group(name, sub, dev, status)
 
 
@@ -348,7 +353,7 @@ def _approval_banner_renderable(snap: dict[str, Any]):
     """A loud, full-width banner shown only while actions wait for the operator's decision.
 
     The old small 'N approval(s) waiting' line was easy to miss, which stalled runs. This states
-    plainly that the agent is paused on the operator, names the action, and gives the exact keys.
+    plainly whether the agent is paused on the operator, names the action, and gives the exact keys.
     """
     from rich.text import Text
 
@@ -356,7 +361,13 @@ def _approval_banner_renderable(snap: dict[str, Any]):
     top = pend[0]
     line = Text()
     line.append(" ⏸ ACTION NEEDS YOUR APPROVAL ", style="bold #06120f on #f5a623")
-    line.append(f"  {len(pend)} waiting — the agent is paused until you decide.", style=f"bold {YELLOW}")
+    if snap.get("active") is False:
+        note = "the run has ended; approved actions run when you resume it"
+    elif snap.get("waiting"):
+        note = "the agent is paused until you decide"
+    else:
+        note = "the agent keeps working meanwhile"
+    line.append(f"  {len(pend)} waiting — {note}.", style=f"bold {YELLOW}")
     line.append("\n")
     detail = top.get("preview") or top.get("tool") or "?"
     line.append(f"   Next: {detail}", style=TEXT)
@@ -908,6 +919,8 @@ if HAVE_TEXTUAL:
                     if args:
                         t.append(f": {args}", style=GREEN)
                     t.append(f"   {idle}s", style=YELLOW)
+                elif snap.get("waiting"):
+                    t.append("  waiting for your approval", style=f"bold {YELLOW}")
                 else:
                     t.append("  working", style=f"bold {GREEN}")
                     t.append(dots, style=GREEN)
@@ -923,7 +936,12 @@ if HAVE_TEXTUAL:
                 msg, colour = f"  run ended with an error: {type(self._worker_exc).__name__}", RED
             else:
                 status = (snap.get("session") or {}).get("status", "") or "ended"
-                msg, colour = f"  run {status} - review below, then press Ctrl+Q to close", GREEN
+                from droidreaver.assessment.live import stop_text
+
+                reason = (snap.get("run") or {}).get("reason")
+                why = f": {stop_text(reason)}" if reason and reason != "finished" else ""
+                msg = f"  run {status}{why} - review below, then press Ctrl+Q to close"
+                colour = YELLOW if why else GREEN
             line.update(Text(msg, style=f"bold {colour}"))
             line.display = True
 

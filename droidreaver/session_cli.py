@@ -429,7 +429,7 @@ def session_watch(session_id: str | None, interval: float, once: bool) -> None:
     (y approves, n denies, each asks first), w shows workers (task, areas,
     recent tools, summary), f lists findings. Controls use the same records as
     `session pause/stop/approve/deny`: the agent sees a pause or stop before its
-    next step, and an approved action runs once when the session is resumed.
+    next step, and an approved action runs once at that point too (or on resume).
     """
     import time
 
@@ -955,7 +955,10 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             signal.signal(signal.SIGINT, previous)
 
     color = "green" if result.reason.value == "finished" else "yellow"
-    console.print(f"[{color}]Run ended: {result.reason.value}[/] after {result.steps} step(s); "
+    from droidreaver.assessment.live import stop_text
+
+    why = f" ({stop_text(result.reason.value)})" if result.reason.value != "finished" else ""
+    console.print(f"[{color}]Run ended: {result.reason.value}[/]{why} after {result.steps} step(s); "
                   f"session is [bold]{result.status.value}[/].")
     if result.detail:
         console.print(f"[dim]{result.detail}[/]")
@@ -1250,8 +1253,8 @@ def session_approvals(session_id: str | None, show_all: bool, as_json: bool) -> 
 
     Each request shows the exact operation, tool version, device and parameter
     hash it is bound to. Approve or deny it with `session approve` or `session
-    deny`. Approved actions run once, by the system, when the session is resumed
-    with `session run`; an approval expires after the validity window.
+    deny`. Approved actions run once, by the system, at the running agent's next
+    step or when the session is resumed with `session run`; an approval expires after the validity window.
     """
     store, _ = _store()
     session_id = _resolve(store, session_id)
@@ -1283,8 +1286,8 @@ def session_approve(approval_id: str, reason: str, session_id: str | None, assum
     """Approve one consequential action (ap-...) to run once.
 
     The approval covers exactly the shown tool version, parameters and device,
-    is single use, and expires after the validity window. It runs when you
-    resume the session with `session run`, not now.
+    is single use, and expires after the validity window. It runs at
+    the agent's next step, or when you resume the session with `session run`.
     """
     store, _ = _store()
     session_id = _resolve(store, session_id)
@@ -1307,7 +1310,7 @@ def session_approve(approval_id: str, reason: str, session_id: str | None, assum
         except StoreError as e:
             console.print(f"[red]{escape(str(e))}[/]")
             sys.exit(1)
-    console.print(f"[green]Approved {approval_id}[/] until {a['expires_at']}. It runs once when you resume: "
+    console.print(f"[green]Approved {approval_id}[/] until {a['expires_at']}. It runs once at the agent's next step, or when you resume: "
                   f"[cyan]droidreaver session run {session_id}[/]")
 
 

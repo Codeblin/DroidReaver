@@ -286,21 +286,33 @@ class ToolGateway:
         """
         return self._invoke(tool, dict(params or {}), actor=actor, invocation_id=new_id("i"), approval=None)
 
-    def run_approved(self, *, actor: str = "system") -> list[tuple[dict[str, Any], ToolResult]]:
+    def run_approved(
+        self,
+        *,
+        actor: str = "system",
+        on_start: Callable[[dict[str, Any]], None] | None = None,
+        stop: Callable[[], bool] | None = None,
+    ) -> list[tuple[dict[str, Any], ToolResult]]:
         """Run every approved, unexpired, unused request once (D12). Returns (approval, result) pairs.
 
         Each approval is consumed in its own transaction before its handler starts, so
         an interruption or crash can lose an approved action but never repeats one.
         The binding (tool version, risk, parameter hash, device) and the scope are
-        checked again; a mismatch is recorded as a denied invocation.
+        checked again; a mismatch is recorded as a denied invocation. ``stop`` is asked before
+        each one, so a pause or stop leaves the rest approved instead of using them up;
+        ``on_start`` is called with each approval as it starts.
         """
         out = []
         for rec in self.state.approvals(status=ApprovalStatus.APPROVED.value):
+            if stop is not None and stop():
+                break
             invocation_id = new_id("i")
             try:
                 rec = self.state.consume_approval(rec["id"], actor=actor, invocation_id=invocation_id)
             except StoreError:  # expired, revoked or taken by another runner meanwhile
                 continue
+            if on_start is not None:
+                on_start(rec)
             result = self._invoke(rec["tool"], dict(rec["params"]), actor=actor,
                                   invocation_id=invocation_id, approval=rec)
             self.state.add_event(Event(
@@ -544,12 +556,12 @@ class ToolGateway:
                         f"the operator denied this exact call ({rec['id']}): {rec.get('reason') or 'no reason'}. "
                         "Do not ask again; record what could not be checked.", spec.version)
         if rec["status"] == ApprovalStatus.APPROVED.value:
-            summary = (f"{spec.name} is already approved as {rec['id']}; the system runs it once when the "
-                       "session is resumed. It has not run yet.")
+            summary = (f"{spec.name} is already approved as {rec['id']}; the system runs it once, between "
+                       "your steps or when the session is resumed. It has not run yet.")
         elif rec["created"]:
             summary = (f"{spec.name} is {spec.risk.value}: queued for operator approval as {rec['id']}. It has not "
-                       "run. If the operator approves, the system runs it once when the session is resumed and "
-                       "the result appears in your briefing. Continue with other work.")
+                       "run. If the operator approves, the system runs it once, between your steps or when "
+                       "the session is resumed, and gives you the result. Continue with other work.")
         else:
             summary = (f"{spec.name} with these parameters is already waiting for operator approval as "
                        f"{rec['id']}. It has not run. Continue with other work.")
