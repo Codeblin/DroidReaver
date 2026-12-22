@@ -1086,7 +1086,7 @@ sst reversed the operator-only choice on 2026-12-22. Ghidra is now in the agent-
 
 **Not tested:** a live engage run with REA, the brain and a real Ghidra.
 
-## 45. Runs no longer stall on approvals (on `fix/approval-stall`, not merged)
+## 45. Runs no longer stall on approvals (#76)
 
 **What went wrong.** Runs ended with `no-progress` although nothing was waiting for the operator (live run 2026-12-22, deep, GLM-4.6: 18 steps, 4 approved actions never run, 2 workers incomplete). An approved action ran only at session start or when the agent called `finish`. With the JADX install approved but not run, the code tools had nothing to work with and the idle limit ended the run. The report has no error texts, so JADX as the cause in that run is inferred; the mechanism is reproduced with the mock provider.
 
