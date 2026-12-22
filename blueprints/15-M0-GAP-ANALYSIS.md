@@ -1059,7 +1059,7 @@ Item 4 (native decompilation, RE and patching) begins with the reverse-engineeri
 
 **Not tested:** a live run spends money and needs Node + `rea-agents` + a brain CLI + Ghidra — exercised in CI only with a fake brain/REA (canned evidence bundle), like the `code.native` fake-binary tests. The real run (one `.so`, Ghidra, brain on GLM/Z.ai) is a Windows manual test; the `claude -p` and REA-MCP command templates are centralized in `native_investigate.py` to verify against the installed versions. Full suite on Linux: 1943 passed, 32 skipped, 78.9 % coverage.
 
-## 44. Managed Ghidra install (on `feat/ghidra-managed-install`, not merged)
+## 44. Managed Ghidra install (#74)
 
 `droidreaver install ghidra` now installs Ghidra from its GitHub release, so `native.investigate` works without hand-downloading it or setting `GHIDRA_INSTALL_DIR`.
 
@@ -1074,13 +1074,15 @@ Item 4 (native decompilation, RE and patching) begins with the reverse-engineeri
 
 **Not tested:** a real download and a real Ghidra run. The release host was not reachable from the development container, so the install is tested against a fixture zip with the release's layout.
 
-### Follow-up: the agent may request Ghidra (on `feat/agent-ghidra-install`, not merged)
+### Follow-up: the agent may request Ghidra (#75)
 
 sst reversed the operator-only choice on 2026-12-22. Ghidra is now in the agent-installable subset: with `--allow-tool-install` the agent can request it, every request waits for the operator, and lab auto never approves it. `agent_installable` was removed.
 
+`--rea-agent` and `scope.allow_rea_agent` (§43) were removed the same day, also at sst's request: the agent decides when a lead needs `native.investigate` and asks. The per-call approval, with its cost and data warning, is the only gate. Lab auto still never approves it.
+
 - `native.investigate` now lists Ghidra as a prerequisite, so a missing Ghidra is reported before the operator is asked to approve an investigation. After an approved install, calls refused for lack of that tool can run again in the same run.
 - On Windows, executables are looked up as `.exe`/`.bat`/`.cmd` before an extensionless file, because npm installs a shell script beside `rea.cmd`. The brain's prompt goes to stdin, because `cmd.exe` would truncate a multi-line argument and interpret model-written text in it.
-- REA declines ELF files (so every Android `.so`) with Ghidra on native Windows (`docs/providers/windows-ghidra-p0.md` in `morluto/rea`, 7.1.0). `native.investigate` therefore stops there before the brain starts. Live runs need WSL2, Linux or macOS.
+- REA declines ELF files (so every Android `.so`) with Ghidra on native Windows (`docs/providers/windows-ghidra-p0.md` in `morluto/rea`, 7.1.0). `native.investigate` is therefore not offered there, and a direct call is refused before approval (new `ToolSpec.unsupported`). Live runs need WSL2, Linux or macOS.
 
 **Not tested:** a live engage run with REA, the brain and a real Ghidra.
 

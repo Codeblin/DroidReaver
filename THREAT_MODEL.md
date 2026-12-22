@@ -46,7 +46,7 @@ DroidReaver uses network access for:
 - Package manager calls such as `apt`, `brew`, or `npm`
 - Model provider calls made by `droidreaver session model-check` and `droidreaver session run` (see [Model Provider Data](#model-provider-data))
 - Authorized target-backend HTTP requests made by the agent's `net.http` tool during `session run` / `engage`, only to hosts that are in scope (see [Agent Network Egress](#agent-network-egress))
-- Calls made by an external reverse-engineering agent, only when a run opts in with `--rea-agent` and the operator approves each one (see [External Reverse-Engineering Agent](#external-reverse-engineering-agent))
+- Calls made by an external reverse-engineering agent, only when the operator approves each one (see [External Reverse-Engineering Agent](#external-reverse-engineering-agent))
 
 `GITHUB_TOKEN`, when set, is sent only as an Authorization header to the GitHub API/download requests made by DroidReaver's GitHub helpers. It is not written to the lockfile or config by DroidReaver.
 
@@ -71,9 +71,9 @@ Only name hosts you are authorized to send traffic to under your engagement term
 
 ### External Reverse-Engineering Agent
 
-The `native.investigate` tool (item 4) performs deep native reverse engineering by launching an **external coding agent** (the "brain", Claude Code by default) that drives **REA** (Reverse Engineer Anything) with **Ghidra** as the engine, over one native library (`.so`) extracted from the in-scope APK. It is off unless the run opts in with `engage --rea-agent` / `session init --rea-agent`, and it is a consequential, approval-gated tool that is **never** lab-auto-approved: every call is queued for the operator, who sees a cost + data-egress disclaimer before approving.
+The `native.investigate` tool (item 4) performs deep native reverse engineering by launching an **external coding agent** (the "brain", Claude Code by default) that drives **REA** (Reverse Engineer Anything) with **Ghidra** as the engine, over one native library (`.so`) extracted from the in-scope APK. The agent decides when a lead needs it; there is no separate switch. It is a consequential, approval-gated tool that is **never** lab-auto-approved: every call is queued for the operator, who sees a cost + data-egress disclaimer before approving.
 
-This path crosses two of DroidReaver's usual boundaries, on purpose and only with that opt-in and approval:
+This path crosses two of DroidReaver's usual boundaries, on purpose and only with that approval:
 
 - **Spend is outside DroidReaver's budget ledger.** The brain is a separate agent with its own model and key; `AccountedModel` does not see its token usage, so the session budget cannot meter or cap it. The disclaimer states this; treat its cost as unbounded by DroidReaver.
 - **Egress is outside DroidReaver's redaction.** To analyse the library, the brain sends decompiled native code, strings and binary excerpts to **its own** model provider. This traffic does not go through `AccountedModel` or `--mask-provider` masking, so none of the provider-egress masking above applies to it. Scope it under your engagement terms exactly as you would any disclosure of target internals to a third party.
