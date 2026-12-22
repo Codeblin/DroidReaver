@@ -52,7 +52,9 @@ from droidreaver.assessment.models import (
     Confidence,
     Depth,
     Event,
+    ExploitState,
     FindingState,
+    LIVE_EVIDENCE_TOOLS,
     PocOutcome,
     Review,
     Scope,
@@ -73,7 +75,7 @@ SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
 ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
 DB_NAME = "state.db"
 ARTIFACTS_DIR = "artifacts"
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 OBSERVATION_ID_RE = re.compile(r"^o-\d{8}T\d{6}-[0-9a-f]{6}$")
 FINDING_ID_RE = re.compile(r"^f-\d{8}T\d{6}-[0-9a-f]{6}$")
 QUESTION_ID_RE = re.compile(r"^q-\d{8}T\d{6}-[0-9a-f]{6}$")
@@ -81,6 +83,7 @@ MAX_FINDING_OBSERVATIONS = 20
 INVOCATION_ID_RE = re.compile(r"^i-\d{8}T\d{6}-[0-9a-f]{6}$")
 POC_ID_RE = re.compile(r"^p-\d{8}T\d{6}-[0-9a-f]{6}$")
 POC_RESULT_ID_RE = re.compile(r"^r-\d{8}T\d{6}-[0-9a-f]{6}$")
+EXPLOIT_ID_RE = re.compile(r"^e-\d{8}T\d{6}-[0-9a-f]{6}$")
 APPROVAL_ID_RE = re.compile(r"^ap-\d{8}T\d{6}-[0-9a-f]{6}$")
 MAX_APPROVAL_REASON = 1000
 MAX_APPROVAL_PREVIEW = 2000
@@ -88,6 +91,10 @@ MAX_ATTACHMENT_BYTES = 256 * 1024 * 1024
 MAX_POC_TEXT = 4000
 MAX_POC_TITLE = 200
 MAX_POC_FILES = 20
+MAX_EXPLOIT_TEXT = 4000
+MAX_EXPLOIT_TITLE = 200
+MAX_EXPLOIT_FINDINGS = 20
+MAX_EXPLOIT_PARENTS = 20
 MAX_EVIDENCE_REFS = 20
 # How long a connection waits for another writer before "database is locked".
 BUSY_TIMEOUT_S = 30
@@ -319,6 +326,27 @@ CREATE TRIGGER IF NOT EXISTS poc_results_no_update BEFORE UPDATE ON poc_results
 BEGIN SELECT RAISE(ABORT, 'PoC results are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS poc_results_no_delete BEFORE DELETE ON poc_results
 BEGIN SELECT RAISE(ABORT, 'PoC results are append-only'); END;
+-- Exploits (exploit taxonomy): the agent's own live-proven record. Links one or more
+-- findings, optionally chains earlier exploits (parent_ids), and every one cites live
+-- evidence. Immutable like PoCs: a corrected exploit is a new record that supersedes it.
+CREATE TABLE IF NOT EXISTS exploits (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    title TEXT NOT NULL,
+    technique TEXT NOT NULL,
+    claim TEXT NOT NULL,
+    state TEXT NOT NULL,
+    finding_ids_json TEXT NOT NULL,
+    parent_ids_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    supersedes TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS exploits_no_update BEFORE UPDATE ON exploits
+BEGIN SELECT RAISE(ABORT, 'exploit records are immutable; record a new exploit that supersedes it'); END;
+CREATE TRIGGER IF NOT EXISTS exploits_no_delete BEFORE DELETE ON exploits
+BEGIN SELECT RAISE(ABORT, 'exploit records are immutable; record a new exploit that supersedes it'); END;
 CREATE TABLE IF NOT EXISTS approvals (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
@@ -901,6 +929,16 @@ class SessionState:
         for ref in refs:
             if not isinstance(ref, str):
                 return f"evidence reference {ref!r} is not a string"
+            if EXPLOIT_ID_RE.match(ref):
+                # An exploit is valid evidence for a finding (it is the live proof of the claim),
+                # as long as its own live evidence still resolves.
+                ex = self.exploit(ref)
+                if ex is None:
+                    return f"{ref!r} is not an exploit of this session"
+                problem = self.check_live_evidence(ex["evidence"])
+                if problem:
+                    return f"exploit {ref} no longer has resolvable live evidence: {problem}"
+                continue
             inv = self.invocation(ref)
             if inv is not None:
                 if inv["status"] != ToolStatus.OK.value:
@@ -1633,6 +1671,134 @@ class SessionState:
             if problem:
                 return f"result {res['id']}: {problem}"
         return None
+
+    # -- exploits (exploit taxonomy: the agent's live-proven record) ----------------
+    # An exploit links one or more findings and, optionally, earlier exploits (a chain).
+    # It is agent-authored and must cite live evidence, which is what separates it from the
+    # operator-only PoC record above. Records are immutable; a correction supersedes.
+
+    def check_live_evidence(self, refs: list[str]) -> str | None:
+        """Why ``refs`` are not live evidence of a demonstration, or None.
+
+        Stricter than ``check_evidence``: after the usual resolution, every ref must point
+        (directly, or through an artifact's origin) at a *successful* invocation of a live
+        tool - a consequential device action, dynamic instrumentation or network call
+        (``LIVE_EVIDENCE_TOOLS``). Static adapters, read-only device reads and Frida
+        preparation demonstrate nothing, so they cannot back an exploit.
+        """
+        problem = self.check_evidence(refs)
+        if problem:
+            return problem
+        for ref in refs:
+            inv = self.invocation(ref)
+            if inv is None:
+                art = self.artifact(ref)
+                inv = self.invocation(art.origin) if art else None
+            if inv is None or inv["tool"] not in LIVE_EVIDENCE_TOOLS:
+                tool = inv["tool"] if inv else "?"
+                return (f"{ref} is not live evidence: an exploit must cite a live demonstration "
+                        f"(a successful {', '.join(sorted(LIVE_EVIDENCE_TOOLS))}), not {tool}")
+        return None
+
+    def add_exploit(
+        self,
+        *,
+        session_id: str,
+        actor: str,
+        title: str,
+        technique: str,
+        claim: str,
+        finding_ids: list[str],
+        evidence: list[str],
+        state: ExploitState | str = ExploitState.PROVEN,
+        parent_ids: list[str] | None = None,
+        supersedes: str | None = None,
+    ) -> str:
+        """Record a live-proven exploit linking one or more findings.
+
+        Unlike the operator PoC, an exploit is agent-authored. It must link at least one
+        finding (``f-...``) and cite live evidence (``check_live_evidence``); ``parent_ids``
+        may chain earlier exploits of this session into a higher-impact one. Records are
+        immutable: a correction is a new record that supersedes the old one.
+        """
+        title = self._poc_text("title", title, required=True, limit=MAX_EXPLOIT_TITLE)
+        technique = self._poc_text("technique", technique, required=True, limit=MAX_EXPLOIT_TITLE)
+        claim = self._poc_text("claim", claim, required=True, limit=MAX_EXPLOIT_TEXT)
+        state = state if isinstance(state, ExploitState) else ExploitState(state)
+        finding_ids = list(dict.fromkeys(finding_ids or []))
+        if not finding_ids:
+            raise StoreError("an exploit must link at least one finding (f-...)")
+        if len(finding_ids) > MAX_EXPLOIT_FINDINGS:
+            raise StoreError(f"at most {MAX_EXPLOIT_FINDINGS} findings per exploit")
+        parent_ids = list(dict.fromkeys(parent_ids or []))
+        if len(parent_ids) > MAX_EXPLOIT_PARENTS:
+            raise StoreError(f"at most {MAX_EXPLOIT_PARENTS} parent exploits")
+        problem = self.check_live_evidence(evidence)
+        if problem:
+            raise StoreError(f"evidence: {problem}")
+        eid = new_id("e")
+        now = utc_now()
+        with self._tx() as c:
+            for fid in finding_ids:
+                if not FINDING_ID_RE.match(fid) or self.finding(fid) is None:
+                    raise StoreError(f"no such finding: {str(fid)[:100]}")
+            for pid in parent_ids:
+                if pid == eid or not EXPLOIT_ID_RE.match(pid) or self._exploit_row(pid) is None:
+                    raise StoreError(f"no such parent exploit: {str(pid)[:100]}")
+            if supersedes:
+                if not EXPLOIT_ID_RE.match(supersedes) or self._exploit_row(supersedes) is None:
+                    raise StoreError(f"no such exploit: {str(supersedes)[:100]}")
+                if self._exploit_superseded_by(supersedes):
+                    raise StoreError(f"{supersedes} is already superseded")
+            c.execute(
+                "INSERT INTO exploits (id, session_id, actor, title, technique, claim, state,"
+                " finding_ids_json, parent_ids_json, evidence_json, supersedes, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (eid, session_id, actor, title, technique, claim, state.value,
+                 json.dumps(finding_ids), json.dumps(parent_ids), json.dumps(list(evidence)),
+                 supersedes or None, now),
+            )
+            self._append_event(
+                c,
+                Event(session_id=session_id, actor=actor, action="exploit.recorded", result=state.value,
+                      correlation_id=eid,
+                      data={"findings": finding_ids, "parents": parent_ids, "technique": technique[:200],
+                            "evidence": list(evidence), "supersedes": supersedes or None}),
+            )
+        return eid
+
+    def _exploit_row(self, exploit_id: str) -> sqlite3.Row | None:
+        return self._conn.execute("SELECT * FROM exploits WHERE id = ?", (exploit_id,)).fetchone()
+
+    def _exploit_superseded_by(self, exploit_id: str) -> str | None:
+        later = self._conn.execute("SELECT id FROM exploits WHERE supersedes = ? ORDER BY created_at, rowid",
+                                   (exploit_id,)).fetchone()
+        return later["id"] if later else None
+
+    def _exploit_from_row(self, r: sqlite3.Row) -> dict[str, Any]:
+        out = dict(r)
+        out["finding_ids"] = json.loads(out.pop("finding_ids_json"))
+        out["parent_ids"] = json.loads(out.pop("parent_ids_json"))
+        out["evidence"] = json.loads(out.pop("evidence_json"))
+        out["superseded_by"] = self._exploit_superseded_by(out["id"])
+        return out
+
+    def exploit(self, exploit_id: str) -> dict[str, Any] | None:
+        if not EXPLOIT_ID_RE.match(exploit_id or ""):
+            return None
+        row = self._exploit_row(exploit_id)
+        return self._exploit_from_row(row) if row else None
+
+    def exploits(self, *, finding_id: str | None = None) -> list[dict[str, Any]]:
+        rows = [self._exploit_from_row(r)
+                for r in self._conn.execute("SELECT * FROM exploits ORDER BY created_at, rowid")]
+        if finding_id:
+            rows = [e for e in rows if finding_id in e["finding_ids"]]
+        return rows
+
+    def exploit_evidence_problem(self, exploit: dict[str, Any]) -> str | None:
+        """Re-check a stored exploit (for reports): does its live evidence still resolve?"""
+        return self.check_live_evidence(exploit["evidence"])
 
     # -- approvals (M6 slice 3, decision D12) --------------------------------------
 

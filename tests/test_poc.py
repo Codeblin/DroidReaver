@@ -327,7 +327,7 @@ def test_v8_databases_upgrade_to_v9(state) -> None:
     for _ in range(2):
         with SessionState(state.dir) as reopened:
             version = reopened._conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
-            assert version == str(SCHEMA_VERSION) == "11"
+            assert version == str(SCHEMA_VERSION) == "12"
             assert reopened.pocs() == [] and reopened.attachments() == []
             assert reopened.finding(fid)["state"] == "confirmed"
 

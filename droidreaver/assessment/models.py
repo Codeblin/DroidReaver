@@ -188,6 +188,42 @@ class PocOutcome(str, Enum):
     INCONCLUSIVE = "inconclusive"
 
 
+class ExploitState(str, Enum):
+    """Outcome of demonstrating a finding against the running target (exploit taxonomy).
+
+    An exploit is the agent's own, live-proven record: a finding (or a chain of
+    findings/exploits) tested against whatever method it requires. It exists only when
+    something was actually run against the live target, so every state cites live
+    evidence (see ``LIVE_EVIDENCE_TOOLS``). This is distinct from the operator PoC
+    record (``PocOutcome``), which is a person's manual write-up and stays untouched.
+
+    ``proven`` demonstrated the claim; ``attempted`` ran live without demonstrating it
+    (kept so the agent and the finish gate can see it was tried); ``inconclusive`` ran
+    live but neither proves nor refutes.
+    """
+
+    PROVEN = "proven"
+    ATTEMPTED = "attempted"
+    INCONCLUSIVE = "inconclusive"
+
+
+# Tools whose successful invocation is a *live* demonstration against the running target,
+# and so the only evidence that can back an exploit (exploit taxonomy; proof is live-only).
+# These are the consequential, operator-approved device actions, dynamic instrumentation and
+# network egress - not read-only device reads, and not Frida *preparation* (console.ready /
+# console.setup_frida), which readies the device without demonstrating anything. A consistency
+# test pins this set to registered consequential tools so it cannot drift.
+LIVE_EVIDENCE_TOOLS = frozenset({
+    "device.start_activity",
+    "device.send_broadcast",
+    "device.query_provider",
+    "device.run_as",
+    "device.backup",
+    "arsenal.run_dynamic",
+    "net.http",
+})
+
+
 # Files the operator attaches to a session (screenshots, scripts, captures). They
 # are the operator's evidence for PoC records, never tool input or agent evidence.
 ATTACHMENT_KIND = "attachment"
