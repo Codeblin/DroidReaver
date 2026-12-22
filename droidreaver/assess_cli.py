@@ -150,6 +150,10 @@ def _resolve_devices(devices: tuple[str, ...]) -> tuple[str, ...]:
 @click.option("--allow-tool-install", "allow_tool_install", is_flag=True, default=False,
               help="Let the agent install registry-vetted analysis/decoder tools (approve each live in "
                    "the dashboard; never device-mutating tooling). Off by default.")
+@click.option("--rea-agent", "allow_rea_agent", is_flag=True, default=False,
+              help="Enable external-agent native RE (native.investigate): a brain (default Claude Code) "
+                   "drives REA + Ghidra over a .so. Approve each run in the dashboard; it spends OUTSIDE "
+                   "the budget ledger and sends decompiled code to the brain's provider. Off by default.")
 @click.option("--output", "-o", "output", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Report file: .pdf (password-locked) or .md (Markdown, unlocked). "
                    "Default: <package>-<session>-report.pdf")
@@ -186,6 +190,7 @@ def engage(
     max_steps: int,
     no_lab: bool,
     allow_tool_install: bool,
+    allow_rea_agent: bool,
     output: Path | None,
     redact_report: bool | None,
     browser: str | None,
@@ -313,7 +318,8 @@ def engage(
         session_init, apk=apk_path, package_name=package_name, authorized_by=authorized_by, note=note,
         also_packages=also_packages, devices=devices, lab_hosts=lab_hosts, no_network=no_network,
         exclusions=exclusions, depth=depth, budget_usd=budget_usd,
-        max_tokens=max_tokens, allow_tool_install=allow_tool_install, assume_yes=True, lab_auto=lab_auto, quiet=True,
+        max_tokens=max_tokens, allow_tool_install=allow_tool_install, allow_rea_agent=allow_rea_agent,
+        assume_yes=True, lab_auto=lab_auto, quiet=True,
     )
     _store_instructions(sid, instructions)
     console.print(f"[dim]Session [cyan]{sid}[/]. Watch from another terminal with "

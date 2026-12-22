@@ -1038,3 +1038,23 @@ A **read-only** tool with a host param still hard-denies an out-of-scope host ev
 **Not tested:** a live provider run, a real backend, Windows. Full suite on Linux: 1874 passed, 30 skipped, 78.8 % coverage.
 
 **Open for later:** combining a strict allow-list *and* discretionary proposals in one run (today `--lab-host` makes it strict); a first-party-domain scope *rule* so obviously-first-party hosts need no per-host tap (deferred — per-host approval is safer and the operator is already in the dashboard).
+
+## 43. Item 4 slice 1 — external-agent native RE (on `feat/native-rea-investigate`, not merged)
+
+Item 4 (native decompilation, RE and patching) begins with the reverse-engineering half. Spike finding that shaped it: REA (`morluto/rea`, npm `rea-agents`) has **no model of its own** — it is a deterministic RE CLI plus an MCP server, and its "agents" are external MCP clients that supply the model and key. So "use REA with full capabilities" (sst's choice, decision cards 2026-12-22: option B, brain = Claude Code on GLM via Z.ai) means DroidReaver launches an external coding agent that drives REA's tools, with Ghidra as the engine, and we ingest the result.
+
+| Area | What landed |
+|---|---|
+| `native.investigate(apk, lib, objective)`: extracts one `.so` to a scratch copy, writes an MCP config, runs the brain headless (`claude -p … --mcp-config`) under `proc.py`, stores the transcript + any `evidence.json` as `native-investigation` / `native-evidence` artifacts | `adapters/native_investigate.py` |
+| Consequential, **never lab-auto** (always queued); approval preview spells out the cost + data-egress disclaimer; refused unless the session opts in | `native_investigate.py` (`_preview`, handler guard), `gateway.py` (adapter load) |
+| `scope.allow_rea_agent` + `engage --rea-agent` / `session init --rea-agent`; offered to the agent only when set; scope panel row | `models.py`, `session_cli.py`, `assess_cli.py`, `agent.py` (`REA_TOOLS`) |
+| `rea-agents` + `claude-code` registered under a new `native_re` category, **excluded** from the agent-installable subset; Ghidra stays manual — the agent never installs its brain or RE backend | `registry.py`, `arsenal_install.py` (category not in `INSTALLABLE_CATEGORIES`) |
+| Brain key/base-URL/model from env only (`DROIDREAVER_REA_AGENT_API_KEY` / `_BASE_URL` / `_MODEL`; defaults GLM-4.6 via Z.ai) | `native_investigate.py` |
+| `native-investigation` skill: when to reach for it (after `code.native` is not enough), how to treat its untrusted output, proof stays live-only | `skills/native-investigation.toml` |
+| THREAT_MODEL: new "External Reverse-Engineering Agent" section — out-of-ledger spend, out-of-redaction code egress, both opt-in and per-call approved | `THREAT_MODEL.md` |
+
+**Design boundaries kept:** read-only against the target (scratch copy, nothing written back, nothing executed from the app); untrusted output cited as evidence, never auto-promoted; no new Python deps.
+
+**Not in this slice:** REA has no patch capability, so patch → repackage → re-sign → install (M10/M10b) stays a separate, future, operator-gated path on our own apktool/smali/apksigner tooling.
+
+**Not tested:** a live run spends money and needs Node + `rea-agents` + a brain CLI + Ghidra — exercised in CI only with a fake brain/REA (canned evidence bundle), like the `code.native` fake-binary tests. The real run (one `.so`, Ghidra, brain on GLM/Z.ai) is a Windows manual test; the `claude -p` and REA-MCP command templates are centralized in `native_investigate.py` to verify against the installed versions. Full suite on Linux: 1943 passed, 32 skipped, 78.9 % coverage.

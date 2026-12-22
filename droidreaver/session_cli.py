@@ -113,6 +113,11 @@ def _scope_panel(scope: Scope, apk: Path, depth: Depth) -> Panel:
         + ("[yellow]enabled[/]: the agent may install registry-vetted analysis/decoder tools "
            "(each install waits for your approval; never device-mutating tooling)"
            if scope.allow_tool_install else "[dim]disabled[/]"),
+        f"[bold]Native RE[/]      "
+        + ("[yellow]external agent enabled[/]: the agent may run native.investigate (a brain drives "
+           "REA + Ghidra over a .so). Each run waits for your approval and spends OUTSIDE the budget "
+           "ledger, sending decompiled code to the brain's provider"
+           if getattr(scope, "allow_rea_agent", False) else "[dim]disabled[/]"),
     ]
     if scope.lab_auto:
         rows.append("[bold]Approvals[/]      [yellow]lab auto mode[/]: device actions on the devices above (start "
@@ -156,6 +161,10 @@ def session_group(ctx: click.Context) -> None:
 @click.option("--allow-tool-install", "allow_tool_install", is_flag=True, default=False,
               help="Let the agent install registry-vetted analysis/decoder tools (operator-approved "
                    "per install; never device-mutating tooling). Off by default.")
+@click.option("--rea-agent", "allow_rea_agent", is_flag=True, default=False,
+              help="Enable external-agent native RE (native.investigate): a brain (default Claude "
+                   "Code) drives REA + Ghidra over a .so. Each run is operator-approved; it spends "
+                   "OUTSIDE the budget ledger and sends decompiled code to the brain's provider. Off by default.")
 @click.option("--lab-auto/--no-lab-auto", "lab_auto", default=None,
               help="Lab auto mode: pre-approve the device actions on the permitted devices. "
                    "Default: on when a --device is in scope. --no-lab-auto queues every device action for approval.")
@@ -174,6 +183,7 @@ def session_init(
     max_tokens: int | None,
     assume_yes: bool,
     allow_tool_install: bool = False,
+    allow_rea_agent: bool = False,
     lab_auto: bool | None = None,
     also_packages: tuple[str, ...] = (),
     quiet: bool = False,
@@ -218,6 +228,7 @@ def session_init(
         exclusions=tuple(exclusions),
         lab_auto=lab_auto,
         allow_tool_install=allow_tool_install,
+        allow_rea_agent=allow_rea_agent,
     )
     if not quiet:
         console.print(_scope_panel(draft, apk, depth_v))
