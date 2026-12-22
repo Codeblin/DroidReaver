@@ -132,7 +132,8 @@ def _find_binary_in_dir(directory: Path, name: str) -> Path | None:
         return None
     candidates = [name]
     if detect_platform() == "windows":
-        candidates.extend([f"{name}.exe", f"{name}.bat", f"{name}.cmd"])
+        # npm puts an extensionless shell script next to its .cmd; Windows can only run the latter.
+        candidates = [f"{name}.exe", f"{name}.bat", f"{name}.cmd", name]
     for c in candidates:
         p = directory / c
         if _is_file(p):

@@ -1074,6 +1074,16 @@ Item 4 (native decompilation, RE and patching) begins with the reverse-engineeri
 
 **Not tested:** a real download and a real Ghidra run. The release host was not reachable from the development container, so the install is tested against a fixture zip with the release's layout.
 
+### Follow-up: the agent may request Ghidra (on `feat/agent-ghidra-install`, not merged)
+
+sst reversed the operator-only choice on 2026-12-22. Ghidra is now in the agent-installable subset: with `--allow-tool-install` the agent can request it, every request waits for the operator, and lab auto never approves it. `agent_installable` was removed.
+
+- `native.investigate` now lists Ghidra as a prerequisite, so a missing Ghidra is reported before the operator is asked to approve an investigation. After an approved install, calls refused for lack of that tool can run again in the same run.
+- On Windows, executables are looked up as `.exe`/`.bat`/`.cmd` before an extensionless file, because npm installs a shell script beside `rea.cmd`. The brain's prompt goes to stdin, because `cmd.exe` would truncate a multi-line argument and interpret model-written text in it.
+- REA declines ELF files (so every Android `.so`) with Ghidra on native Windows (`docs/providers/windows-ghidra-p0.md` in `morluto/rea`, 7.1.0). `native.investigate` therefore stops there before the brain starts. Live runs need WSL2, Linux or macOS.
+
+**Not tested:** a live engage run with REA, the brain and a real Ghidra.
+
 ## 45. Runs no longer stall on approvals (on `fix/approval-stall`, not merged)
 
 **What went wrong.** Runs ended with `no-progress` although nothing was waiting for the operator (live run 2026-12-22, deep, GLM-4.6: 18 steps, 4 approved actions never run, 2 workers incomplete). An approved action ran only at session start or when the agent called `finish`. With the JADX install approved but not run, the code tools had nothing to work with and the idle limit ended the run. The report has no error texts, so JADX as the cause in that run is inferred; the mechanism is reproduced with the mock provider.
@@ -1081,7 +1091,7 @@ Item 4 (native decompilation, RE and patching) begins with the reverse-engineeri
 | Area | What changed |
 |---|---|
 | Approved actions run between steps, by whichever agent (root or worker) gets there first, still exactly once. Every agent is told the result, a denial or an expiry before its next model call | `agent.py` (`_run_approved`, `_inject_decisions`), `gateway.py` (`run_approved`) |
-| After an approved `arsenal.install`, calls that failed because that tool was missing can be made again. Before, this only worked for a direct install result, which never happens because installs are always queued | `agent.py` (`_clear_failed_dependents`) |
+| After an approved `arsenal.install`, calls that failed because that tool was missing can be made again. This holds for every agent of the run; §44 did it only for the root's wait after `finish` | `agent.py` (`_clear_failed_dependents`) |
 | The idle limit is a dead end only when no request is open. In `engage` the agent waits for the operator (sst's choice, decision card 2026-12-22); without a live view the run stops as `awaiting-approval`. A denial, a message, a pause or Ctrl+C ends the wait. Three idle turns with nothing open still stop the run | `agent.py` (`_stalled`, `_await_approvals`) |
 | A pause or stop leaves the remaining approvals unused instead of consuming them | `gateway.py` (`stop`) |
 | Fixed: cancelling while the agent waited for an approval after `finish` crashed the run | `agent.py` (`_loop`) |
