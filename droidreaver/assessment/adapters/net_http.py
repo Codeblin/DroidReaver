@@ -4,8 +4,10 @@ The agent's only network-egress tool. It exists for bug-bounty backend testing: 
 discovered secret (an open Firebase DB, a listable bucket, a live API key) and probing the app's
 API (IDOR, auth) within the authorized program scope. It is deliberately narrow and safe:
 
-- The ``host`` is checked against the session's program scope (B5); an out-of-scope host is refused
-  at the gateway before this handler runs, and NetworkPolicy.NONE allows no host at all.
+- The ``host`` is checked against the session's program scope (B5). Under the strict LAB_ONLY policy
+  an out-of-scope host is refused at the gateway before this handler runs; under DISCRETIONARY a host
+  the agent discovered is routed through per-call operator approval and recorded into the scope once
+  approved; NetworkPolicy.NONE allows no host at all (the tool is not even offered).
 - It is CONSEQUENTIAL, so every call is approval-gated (or runs under the operator's lab policy).
 - Redirects are never followed (a 3xx could jump off-scope); the Location is reported instead.
 - The response body is capped and stored as an artifact; a generic User-Agent is sent and no
@@ -77,6 +79,7 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
     if not path.startswith("/"):
         raise ToolFailure("path must start with '/'", ErrorCategory.INVALID_PARAMS)
     body = str(params.get("body", ""))
+    reason = str(params.get("reason", ""))
 
     url = f"{scheme}://{host}{path}"
     r = _do_request(method, url, body)
@@ -89,7 +92,10 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
 
     data = {k: r[k] for k in ("status", "reason", "content_type", "location", "bytes", "truncated")}
     data["url"] = url
-    meta = json.dumps({"request": {"method": method, "url": url}, "response": data}, indent=2).encode("utf-8")
+    request_meta = {"method": method, "url": url}
+    if reason:
+        request_meta["reason"] = reason
+    meta = json.dumps({"request": request_meta, "response": data}, indent=2).encode("utf-8")
     files = [
         OutputFile("http-response.json", meta, kind="http-meta"),
         OutputFile("http-body.bin", r["body"], kind="http-response"),
@@ -114,9 +120,13 @@ SPEC = register(
             "method": ParamSpec("str", required=False, default="GET", description="GET, HEAD or POST"),
             "scheme": ParamSpec("str", required=False, default="https", description="https (default) or http"),
             "body": ParamSpec("text", required=False, default="", description="Request body for POST"),
+            "reason": ParamSpec("str", required=False, default="",
+                                description="Why you want to test this host, shown to the operator on the "
+                                            "approval prompt. Always give one for a host you discovered yourself."),
         },
         preview=lambda p: f"{str(p.get('method', 'GET')).upper()} "
-                          f"{str(p.get('scheme', 'https')).lower()}://{p['host']}{p.get('path', '/')}",
+                          f"{str(p.get('scheme', 'https')).lower()}://{p['host']}{p.get('path', '/')}"
+                          + (f"  — {p['reason']}" if str(p.get('reason', '')).strip() else ""),
         timeout_s=TIMEOUT_S + 5.0,
     )
 )

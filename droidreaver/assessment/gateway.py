@@ -32,12 +32,14 @@ from droidreaver.assessment.models import (
     ArtifactRef,
     ErrorCategory,
     Event,
+    NetworkPolicy,
     OPERATOR_ACTOR,
     Risk,
     Session,
     SessionStatus,
     ToolResult,
     ToolStatus,
+    _normalize_host,
     new_id,
     params_hash,
     utc_now,
@@ -372,6 +374,7 @@ class ToolGateway:
                 return deny(ErrorCategory.POLICY_DENIED, f"approval {approval['id']} no longer matches: {problem}", v)
 
         artifacts: dict[str, ArtifactRef] = {}
+        proposed_hosts: list[str] = []  # out-of-scope hosts the operator authorized for this approved call
         for pname, p in spec.params.items():
             if pname not in params:
                 continue
@@ -411,12 +414,24 @@ class ToolGateway:
                     v,
                 )
             elif p.type == "host" and not session.scope.permits_host(value):
-                return deny(
-                    ErrorCategory.OUT_OF_SCOPE,
-                    f"{pname}: host {value!r} is not in the authorized program scope "
-                    "(add it as an in-scope host, or the network policy forbids it)",
-                    v,
+                # Discretionary egress (item 3): an unlisted host on a consequential tool is not
+                # refused outright - it is routed through per-call operator approval below, and an
+                # approved run records it into the scope. A read-only tool (which cannot be approval
+                # gated) and the strict LAB_ONLY / NONE policies still refuse an out-of-scope host.
+                discretionary = (
+                    session.scope.network is NetworkPolicy.DISCRETIONARY
+                    and spec.risk is not Risk.READ_ONLY
+                    and bool(_normalize_host(value))
                 )
+                if not discretionary:
+                    return deny(
+                        ErrorCategory.OUT_OF_SCOPE,
+                        f"{pname}: host {value!r} is not in the authorized program scope "
+                        "(add it as an in-scope host, or the network policy forbids it)",
+                        v,
+                    )
+                if approval is not None:
+                    proposed_hosts.append(value)
             elif p.type == "tool":
                 from droidreaver.assessment.adapters.arsenal_install import installable_problem
 
@@ -442,6 +457,14 @@ class ToolGateway:
             if refused:
                 return deny(ErrorCategory.POLICY_DENIED, refused, v)
             lab_run.append(approval["id"])
+
+        # The operator approved this consequential call, which named a host not yet in scope
+        # (discretionary egress): record it before the handler runs, so the authorization is in
+        # the audit trail and the scope even if the request itself then fails.
+        for host in proposed_hosts:
+            self.state.authorize_host(
+                host, approval_id=(approval or {}).get("id", ""), invocation_id=invocation_id
+            )
 
         ctx = ToolContext(
             state=self.state,
@@ -592,6 +615,11 @@ def _validate_params(spec: ToolSpec, params: dict[str, Any]) -> str | None:
         # bool is a subclass of int; don't accept True for an int parameter.
         if (p.type == "int" and isinstance(value, bool)) or not isinstance(value, expected):
             return f"{pname}: expected {p.type}, got {type(value).__name__}"
+        # An optional parameter left at its declared default is always acceptable, including an
+        # empty-string default (e.g. net.http's body/reason). Without this, normalized() fills the
+        # default in and the non-empty check below would then reject the stored approval on re-run.
+        if not p.required and value == p.default:
+            continue
         if p.type == "text":
             if not value or len(value) > TEXT_PARAM_MAX:
                 return f"{pname}: must be a non-empty string of at most {TEXT_PARAM_MAX} characters"

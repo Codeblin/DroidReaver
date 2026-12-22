@@ -122,8 +122,10 @@ def _resolve_devices(devices: tuple[str, ...]) -> tuple[str, ...]:
               help="Authorized device/emulator serial (repeatable), or 'auto' for the one connected device. "
                    "Without it the run is static and no device is touched")
 @click.option("--lab-host", "lab_hosts", multiple=True,
-              help="In-scope backend host for active/network work (repeatable); e.g. api.example.com or "
-                   "*.example.com. Default: no network")
+              help="Pre-authorized backend host (repeatable); e.g. api.example.com or *.example.com. Makes the "
+                   "policy a strict allow-list. Default: the agent proposes hosts it discovers for per-call approval")
+@click.option("--no-network", "no_network", is_flag=True, default=False,
+              help="No network egress at all: the agent cannot test any backend host (overrides the default)")
 @click.option("--exclude", "exclusions", multiple=True,
               help="Explicitly out-of-scope host (repeatable); an exclusion always wins over an in-scope match")
 @click.option("--instruction", "-i", "-instruction", "instruction", default=None,
@@ -170,6 +172,7 @@ def engage(
     also_packages: tuple[str, ...],
     devices: tuple[str, ...],
     lab_hosts: tuple[str, ...],
+    no_network: bool,
     exclusions: tuple[str, ...],
     instruction: str | None,
     instructions_files: tuple[Path, ...],
@@ -296,8 +299,8 @@ def engage(
 
     _engage_summary(target, apk_path, package_name, version, authorized_by, devices, lab_auto, depth,
                     budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instructions,
-                    also_packages=also_packages, lab_hosts=lab_hosts, exclusions=exclusions, note=note,
-                    mask_provider=mask_provider)
+                    also_packages=also_packages, lab_hosts=lab_hosts, no_network=no_network,
+                    exclusions=exclusions, note=note, mask_provider=mask_provider)
     if not assume_yes:
         if not sys.stdin.isatty():
             console.print("[red]An engagement must be confirmed. Re-run interactively or pass -y.[/]")
@@ -308,8 +311,8 @@ def engage(
 
     sid = ctx.invoke(
         session_init, apk=apk_path, package_name=package_name, authorized_by=authorized_by, note=note,
-        also_packages=also_packages, devices=devices, lab_hosts=lab_hosts, exclusions=exclusions,
-        depth=depth, budget_usd=budget_usd,
+        also_packages=also_packages, devices=devices, lab_hosts=lab_hosts, no_network=no_network,
+        exclusions=exclusions, depth=depth, budget_usd=budget_usd,
         max_tokens=max_tokens, allow_tool_install=allow_tool_install, assume_yes=True, lab_auto=lab_auto, quiet=True,
     )
     _store_instructions(sid, instructions)
@@ -489,7 +492,8 @@ def _instruction_rows(items: list[Instruction]) -> list[str]:
 
 def _engage_summary(target, apk_path, package_name, version, authorized_by, devices, lab_auto, depth,
                     budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instructions,
-                    *, also_packages=(), lab_hosts=(), exclusions=(), note="", mask_provider=False) -> None:
+                    *, also_packages=(), lab_hosts=(), no_network=False, exclusions=(), note="",
+                    mask_provider=False) -> None:
     agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
     provider = agent_cfg.get("provider", "?")
     model = agent_cfg.get("model", "?")
@@ -513,8 +517,13 @@ def _engage_summary(target, apk_path, package_name, version, authorized_by, devi
         rows.append("[bold]Device[/]         none (static analysis only)")
     if also_packages:
         rows.append(f"[bold]Also in scope[/]  {escape(', '.join(also_packages))}")
-    rows.append("[bold]Network[/]        " + (f"in-scope hosts only: {escape(', '.join(lab_hosts))}" if lab_hosts
-                                             else "none"))
+    if no_network:
+        network_row = "no egress (the agent cannot test any backend host)"
+    elif lab_hosts:
+        network_row = f"strict allow-list: {escape(', '.join(lab_hosts))} (each request waits for your approval)"
+    else:
+        network_row = "discretionary: the agent proposes hosts it discovers; each request waits for your approval"
+    rows.append("[bold]Network[/]        " + network_row)
     if exclusions:
         rows.append(f"[bold]Excluded[/]       {escape(', '.join(exclusions))}")
     rows += _instruction_rows(instructions)

@@ -141,6 +141,40 @@ def test_engage_scope_flags_reach_the_scope_and_the_summary(env, tmp_path: Path)
     assert scope.permitted_devices == () and scope.lab_auto is False
 
 
+def test_engage_defaults_to_discretionary_egress(env) -> None:
+    from droidreaver.assessment.models import NetworkPolicy
+    store, apk, script = env
+    _finish_script(script)
+    r = _engage(apk, "--extended")
+    assert r.exit_code == 0, r.output
+    assert "discretionary" in r.output  # the start summary says so
+    [sid] = store.list_ids()
+    with store.open(sid) as st:
+        scope = st.session().scope
+    assert scope.network is NetworkPolicy.DISCRETIONARY and scope.lab_hosts == ()
+
+
+def test_engage_no_network_disables_egress(env) -> None:
+    from droidreaver.assessment.agent import default_tools
+    from droidreaver.assessment.models import NetworkPolicy
+    store, apk, script = env
+    _finish_script(script)
+    r = _engage(apk, "--extended", "--no-network")
+    assert r.exit_code == 0, r.output
+    [sid] = store.list_ids()
+    with store.open(sid) as st:
+        scope = st.session().scope
+    assert scope.network is NetworkPolicy.NONE
+    assert "net.http" not in default_tools(scope)
+
+
+def test_engage_no_network_conflicts_with_lab_host(env) -> None:
+    store, apk, script = env
+    r = _engage(apk, "--no-network", "--lab-host", "api.example.com")
+    assert r.exit_code != 0
+    assert "cannot be combined" in r.output
+
+
 def test_engage_package_overrides_the_manifest_and_says_so(env, tmp_path: Path) -> None:
     store, apk, script = env
     _finish_script(script)

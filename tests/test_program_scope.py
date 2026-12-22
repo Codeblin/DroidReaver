@@ -93,3 +93,25 @@ def test_in_scope_host_is_allowed(state) -> None:
 def test_out_of_scope_host_is_denied_at_the_gateway(state) -> None:
     r = ToolGateway(state, prereq_check=lambda n: True).invoke(TOOL, {"host": "evil.com"}, actor="root")
     assert r.status is ToolStatus.DENIED and r.error_category is ErrorCategory.OUT_OF_SCOPE
+
+
+# -- authorize_host: recording an operator-authorized discovered host --------------------
+
+def test_authorize_host_adds_normalizes_and_is_idempotent(state) -> None:
+    assert state.authorize_host("https://New.Example.net:443/path") is True  # normalized, added
+    scope = state.session().scope
+    assert "new.example.net" in scope.lab_hosts and scope.permits_host("new.example.net")
+    assert state.authorize_host("new.example.net") is False  # already in scope
+    assert state.authorize_host("api.example.com") is False  # pre-authorized lab host
+
+
+def test_authorize_host_refused_under_network_none(tmp_path: Path) -> None:
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(fixture_apk())
+    scope = Scope(apk_sha256=sha256_file(apk), package_name=PKG, authorized_by="me", confirmed_at="t",
+                  network=NetworkPolicy.NONE)
+    store = SessionStore(tmp_path / "s2")
+    s = store.create(apk, scope, depth=Depth.EXTENDED, droidreaver_version="t")
+    with store.open(s.id) as st:
+        assert st.authorize_host("api.example.com") is False
+        assert st.session().scope.lab_hosts == ()

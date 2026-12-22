@@ -34,6 +34,7 @@ import re
 import shutil
 import sqlite3
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -55,6 +56,8 @@ from droidreaver.assessment.models import (
     ExploitState,
     FindingState,
     LIVE_EVIDENCE_TOOLS,
+    NetworkPolicy,
+    _normalize_host,
     PocOutcome,
     Review,
     Scope,
@@ -590,6 +593,40 @@ class SessionState:
             droidreaver_version=row["droidreaver_version"],
             config_snapshot=json.loads(row["config_json"]),
         )
+
+    def authorize_host(
+        self, host: str, *, actor: str = OPERATOR_ACTOR, approval_id: str = "", invocation_id: str = ""
+    ) -> bool:
+        """Record a backend host the operator authorized in-run (discretionary egress, item 3).
+
+        Appends the host to ``scope.lab_hosts`` so the report's authorized-host list and later
+        ``permits_host`` checks reflect it. A no-op (returns False) when the host is already in
+        scope or the policy is NONE. Logged as ``scope.host_authorized`` with the approval that
+        carried the operator's decision, so the audit trail shows who authorized what and when.
+        """
+        host = _normalize_host(host)
+        with self._tx() as c:
+            row = c.execute("SELECT id, scope_json FROM sessions").fetchone()
+            scope = Scope.from_dict(json.loads(row["scope_json"]))
+            if not host or scope.network is NetworkPolicy.NONE or scope.permits_host(host):
+                return False
+            updated = replace(scope, lab_hosts=scope.lab_hosts + (host,))
+            c.execute(
+                "UPDATE sessions SET scope_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(updated.to_dict(), sort_keys=True, default=str), utc_now(), row["id"]),
+            )
+            self._append_event(
+                c,
+                Event(
+                    session_id=row["id"],
+                    actor=actor,
+                    action="scope.host_authorized",
+                    result=host,
+                    correlation_id=approval_id,
+                    data={"host": host, "approval": approval_id, "invocation": invocation_id},
+                ),
+            )
+        return True
 
     def set_status(
         self, new: SessionStatus, *, actor: str = "operator", reason: str = ""

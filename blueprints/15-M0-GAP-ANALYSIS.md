@@ -1018,3 +1018,23 @@ The direction after the dynamic-arsenal work, set by sst and superseding the old
 - **Fixed on the way:** `-o x.md` was ignored when a browser was installed (a PDF went to the current folder); other extensions are now refused. The start panel said secrets were redacted before sending, which has not been the default since §38; it now says what is sent. `THREAT_MODEL.md` said the PDF password is never stored; it is, since #61.
 - **Different from `assess`:** 3 workers, 2 at a time, by default; the default report is the locked PDF.
 - **Not tested:** a live provider run, a real device, Windows.
+
+## 42. Item 3 — agent discovers and tests backend hosts (sst 2026-12-22)
+
+Item 3 (doc 12, HTTP dynamic testing) is reframed on sst's direction: **host selection is the agent's job, not the operator's.** Before this, egress needed the operator to pass `--lab-host api.example.com` up front, and `net.http` was not even offered unless a lab host was set. Now the agent discovers candidate hosts (from `apk.manifest`, `apk.network_config` domain-configs/cleartext/pinned domains, and URLs in decompiled code via `code.search`), decides which to test and how, and proposes them; the operator authorizes each **in-run**. The authorization boundary stays (doc 08): the agent never silently hits a host it found.
+
+**Decision (sst, decision card 2026-12-22): per-call approval.** A third network policy, `NetworkPolicy.DISCRETIONARY`, is the `engage` default:
+
+- `none` — no egress; `net.http` is not offered (now set only by `--no-network`).
+- `lab-only` — strict allow-list; only the `--lab-host` hosts, each still per-call approved; an unlisted host is refused at the gateway (unchanged).
+- `discretionary` (default) — the agent may call `net.http` against any host it discovered. An out-of-scope host on a **consequential** tool is no longer hard-denied: the gateway routes it through the normal per-call approval queue (the operator sees host + request + the agent's `reason` and approves/denies in the dashboard, y/n). On approval the call runs **and** the host is recorded into the scope (`store.authorize_host`, event `scope.host_authorized`, appended to `scope.lab_hosts`), so the report's authorized-host list stays accurate and later probes to the same host don't re-justify "new host". Every egress still prompts (`net.http` is consequential and not lab-auto), so approval is never blanket — matching doc 07's "egress to a new host always prompts" floor.
+
+A **read-only** tool with a host param still hard-denies an out-of-scope host even under `discretionary` (it cannot be approval-gated), and `none` always denies. `net.http` gained an optional `reason` param shown on the approval prompt.
+
+**Also fixed (needed for the feature):** the gateway's param validator rejected any present empty string, so an optional str/text param left at its empty default (e.g. `net.http`'s `body`/`reason`) failed re-validation when a queued approval was consumed — meaning an approved `net.http` call could never actually run. The validator now accepts an optional parameter left at its declared default.
+
+**Code:** `models.py` (`NetworkPolicy.DISCRETIONARY`), `gateway.py` (host branch + record-on-approve + validator fix), `store.py` (`authorize_host`), `adapters/net_http.py` (`reason`), `agent.py` (briefing/static-rule guidance), `session_cli.py` + `assess_cli.py` (`--no-network`, default `discretionary`). Tests: `test_net_http.py` (discovered host queues not denies, approval runs + records, read-only still denies, offering for each policy), `test_program_scope.py` (`authorize_host` add/normalize/idempotent/none), `test_assess_cli.py` (default discretionary, `--no-network`, conflict with `--lab-host`).
+
+**Not tested:** a live provider run, a real backend, Windows. Full suite on Linux: 1874 passed, 30 skipped, 78.8 % coverage.
+
+**Open for later:** combining a strict allow-list *and* discretionary proposals in one run (today `--lab-host` makes it strict); a first-party-domain scope *rule* so obviously-first-party hosts need no per-host tap (deferred — per-host approval is safer and the operator is already in the dashboard).
