@@ -11,7 +11,8 @@ Three gates, enforced before the operator is ever asked (see ``installable_probl
 1. The session must opt in (``scope.allow_tool_install``). This is a separate allowance from
    target-backend egress: install egress is governed by this flag alone, so installs are refused
    when it is off even if a lab host is in scope.
-2. The name must be a real registry tool, and not a ``manual``/GUI install.
+2. The name must be a real registry tool, and not a ``manual``/GUI install or one the registry
+   marks operator-only (``agent_installable=False``, e.g. Ghidra).
 3. The tool must be in the curated, non-device-mutating subset (analysis and decoder tooling);
    device drivers and dynamic-instrumentation tooling are excluded.
 
@@ -85,6 +86,8 @@ def installable_problem(name: str, scope: Any) -> str | None:
         return f"{name!r} is not a DroidReaver registry tool"
     if tool.install_method == "manual":
         return f"{name} is a manual/GUI install and cannot be installed automatically"
+    if not tool.agent_installable:
+        return f"{name} is installed by the operator only: ask them to run `droidreaver install {name}`"
     if tool.category not in INSTALLABLE_CATEGORIES:
         return (
             f"{name} ({tool.category}) is outside the installable subset: only analysis and "

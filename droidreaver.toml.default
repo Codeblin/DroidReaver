@@ -15,7 +15,7 @@ auto_push_frida_server = false
 # frida = "17.11.0"
 
 [ignored]
-tools = ["ghidra", "wireshark", "burp-suite", "httptoolkit"]
+tools = ["wireshark", "burp-suite", "httptoolkit"]
 
 # --- AI assessment (optional; manual workflows never need this) ---------------
 # The API key is read from the environment, never from this file:

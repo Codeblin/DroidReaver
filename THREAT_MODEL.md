@@ -13,7 +13,7 @@ Sources are declared in `droidreaver/registry.py`.
 | Direct archives | Android platform-tools | URL selected by platform | TLS transport, incomplete-download rejection, optional registry or lockfile SHA-256 verification |
 | Git clones or source zips | `medusa` | Default branch today | TLS transport, no commit pin by default yet |
 | System package managers | `apt`, `brew` tools | Managed by OS/package manager | Delegated to the package manager |
-| Manual tools | Burp Suite, Ghidra, Wireshark | User-managed | Outside DroidReaver automation |
+| Manual tools | Burp Suite, Wireshark | User-managed | Outside DroidReaver automation |
 
 ## Integrity Guarantees
 
@@ -78,7 +78,7 @@ This path crosses two of DroidReaver's usual boundaries, on purpose and only wit
 - **Spend is outside DroidReaver's budget ledger.** The brain is a separate agent with its own model and key; `AccountedModel` does not see its token usage, so the session budget cannot meter or cap it. The disclaimer states this; treat its cost as unbounded by DroidReaver.
 - **Egress is outside DroidReaver's redaction.** To analyse the library, the brain sends decompiled native code, strings and binary excerpts to **its own** model provider. This traffic does not go through `AccountedModel` or `--mask-provider` masking, so none of the provider-egress masking above applies to it. Scope it under your engagement terms exactly as you would any disclosure of target internals to a third party.
 
-Controls that still hold: the library is extracted to a scratch copy and only read — nothing is executed from the app, and nothing is written back to the app or the device (REA has no patching capability; patch/repackage/re-sign is a separate, future, operator-gated path). The brain's key is read from the environment only (`DROIDREAVER_REA_AGENT_API_KEY`), never from config, events or transcripts, and its base URL and model come from `DROIDREAVER_REA_AGENT_BASE_URL` / `DROIDREAVER_REA_AGENT_MODEL` (defaulting to GLM-4.6 via Z.ai's Anthropic-compatible endpoint). REA, the brain CLI and Ghidra must be present; the agent never installs them. The brain's output is stored as a `native-investigation` artifact and treated as untrusted data — cited as evidence, never auto-promoted to a confirmed finding.
+Controls that still hold: the library is extracted to a scratch copy and only read — nothing is executed from the app, and nothing is written back to the app or the device (REA has no patching capability; patch/repackage/re-sign is a separate, future, operator-gated path). The brain's key is read from the environment only (`DROIDREAVER_REA_AGENT_API_KEY`), never from config, events or transcripts, and its base URL and model come from `DROIDREAVER_REA_AGENT_BASE_URL` / `DROIDREAVER_REA_AGENT_MODEL` (defaulting to GLM-4.6 via Z.ai's Anthropic-compatible endpoint). REA, the brain CLI and Ghidra must be present; the agent never installs them. Ghidra is a managed GitHub-release download (`droidreaver install ghidra`), checked against the SHA-256 in its release notes and marked operator-install-only in the registry. The brain's output is stored as a `native-investigation` artifact and treated as untrusted data — cited as evidence, never auto-promoted to a confirmed finding.
 
 ## Privileges
 

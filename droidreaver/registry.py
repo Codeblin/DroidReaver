@@ -31,6 +31,13 @@ class Tool:
     # match (e.g. Il2CppDumper's "-win-" build). Takes precedence over github_asset_pattern on a
     # matching OS; other OSes fall back to github_asset_pattern, then auto-selection.
     github_asset_pattern_by_os: dict[str, str] = field(default_factory=dict)
+    # Release tag when it is not "v{version}" or "{version}" (e.g. "Ghidra_{version}_build").
+    github_tag_pattern: str | None = None
+    # False for tools that must never be executed to ask for a version (a GUI would open);
+    # the version then comes from DroidReaver's install record.
+    probe_version: bool = True
+    # False keeps a tool operator-install-only even when its category is agent-installable.
+    agent_installable: bool = True
     cli_aliases: tuple[str, ...] = ()  # extra invocations (e.g. frida-ps → frida-tools)
     run_module: str | None = None  # python -m module when no binary on PATH
     # Direct download archive URL for install_method="direct". {platform} expands
@@ -312,10 +319,20 @@ _register(
         name="ghidra",
         display_name="Ghidra",
         category="static_analysis",
-        install_method="manual",
-        manual_url="https://github.com/NationalSecurityAgency/ghidra/releases",
+        install_method="github_release",
+        github_repo="NationalSecurityAgency/ghidra",
+        github_tag_pattern="Ghidra_{version}_build",
+        # One Java build for every OS; the suffix is the build date.
+        github_asset_pattern="ghidra_{version}_PUBLIC_",
+        binary_name="ghidraRun",
+        cli_aliases=("analyzeHeadless",),
+        probe_version=False,
+        agent_installable=False,
         description="NSA software reverse engineering suite",
-        notes="Download from NSA GitHub releases. Manual install only.",
+        notes="Large download (several hundred MB). Needs a 64-bit JDK, which DroidReaver checks "
+              "for but does not install. native.investigate finds this install by itself; set "
+              "GHIDRA_INSTALL_DIR only to use another copy. Operator-installed; never installed "
+              "by the agent.",
     )
 )
 _register(
@@ -356,7 +373,7 @@ _register(
         manual_url="https://github.com/morluto/rea",
         description="External reverse-engineering backend (CLI + MCP server); drives Ghidra/IDA/Hopper",
         notes="Node.js + `npm i -g rea-agents` (or run via `npx rea-agents`). Needs a disassembler "
-              "engine present; DroidReaver uses Ghidra (set GHIDRA_INSTALL_DIR). The agent never "
+              "engine present; DroidReaver uses Ghidra (droidreaver install ghidra). The agent never "
               "installs it; the operator provides it. Driven only through the approval-gated "
               "`native.investigate` tool.",
     )

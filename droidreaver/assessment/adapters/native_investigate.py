@@ -67,8 +67,10 @@ MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
 # resolved, validated values only. ---
 #
 # The brain spawns REA itself from this MCP config (so we never run `rea mcp` as our own server):
-def _mcp_config(rea_argv: list[str]) -> dict:
-    return {"mcpServers": {"rea": {"command": rea_argv[0], "args": [*rea_argv[1:], "mcp"]}}}
+# (``env`` holds only the Ghidra and JDK folders, never a key: the file is written to disk)
+def _mcp_config(rea_argv: list[str], env: dict[str, str]) -> dict:
+    return {"mcpServers": {"rea": {"command": rea_argv[0], "args": [*rea_argv[1:], "mcp"],
+                                   "env": env}}}
 
 
 def _brain_argv(brain_argv: list[str], prompt: str, mcp_path: Path) -> list[str]:
@@ -128,6 +130,30 @@ def _brain_env(base: dict[str, str]) -> dict[str, str]:
     env["ANTHROPIC_AUTH_TOKEN"] = key
     env["ANTHROPIC_API_KEY"] = key
     env["ANTHROPIC_MODEL"] = model
+    return env
+
+
+def _engine_env() -> dict[str, str]:
+    """Where Ghidra and its JDK are. Fails before the brain starts, so before any spend."""
+    from droidreaver.config import default_config_path, load_config
+    from droidreaver.ghidra import (
+        ENV_INSTALL_DIR, find_jdk, java_requirement, missing_jdk_message, resolve_install_dir,
+    )
+
+    cfg = load_config(default_config_path())
+    ghidra_dir = resolve_install_dir(cfg, os.environ)
+    if ghidra_dir is None:
+        raise ToolFailure(
+            "Ghidra is not installed: REA needs it as its engine. The operator can run "
+            "`droidreaver install ghidra`, or set GHIDRA_INSTALL_DIR to an existing copy.",
+            ErrorCategory.UNAVAILABLE)
+    env = {ENV_INSTALL_DIR: str(ghidra_dir)}
+    requirement = java_requirement(ghidra_dir)
+    if requirement is not None:
+        jdk = find_jdk(requirement, cfg, os.environ)
+        if jdk is None:
+            raise ToolFailure(missing_jdk_message(requirement), ErrorCategory.UNAVAILABLE)
+        env["JAVA_HOME"] = str(jdk)
     return env
 
 
@@ -193,21 +219,17 @@ def _handler(ctx: ToolContext, params: dict) -> ToolOutcome:
         raise ToolFailure(f"objective is too long ({len(objective)} > {OBJECTIVE_MAX})",
                           ErrorCategory.INVALID_PARAMS)
 
-    if not os.environ.get("GHIDRA_INSTALL_DIR", "").strip():
-        raise ToolFailure(
-            "GHIDRA_INSTALL_DIR is not set: REA needs Ghidra as its engine (install Ghidra and set "
-            "GHIDRA_INSTALL_DIR). The agent never installs it.", ErrorCategory.UNAVAILABLE)
-
+    engine_env = _engine_env()
     brain_name = _brain_name(os.environ)
     rea_argv, _ = _resolve("rea-agents")
     brain_argv, _ = _resolve(brain_name)
-    env = _brain_env(dict(os.environ))
+    env = {**_brain_env(dict(os.environ)), **engine_env}
 
     with tempfile.TemporaryDirectory(prefix="dr-native-rea-") as tmp:
         tmp_path = Path(tmp)
         lib_path = _extract_lib(ctx.state.artifact_path(ref), lib, tmp_path)
         mcp_path = tmp_path / "rea-mcp.json"
-        mcp_path.write_text(json.dumps(_mcp_config(rea_argv)), encoding="utf-8")
+        mcp_path.write_text(json.dumps(_mcp_config(rea_argv, engine_env)), encoding="utf-8")
         argv = _brain_argv(brain_argv, _prompt(lib_path.name, objective), mcp_path)
         proc = run_argv(argv, timeout_s=TIMEOUT_S, cwd=tmp_path, env=env)
 

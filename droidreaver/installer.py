@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import stat
 import sys
@@ -235,6 +236,9 @@ def get_tool_version(tool: Tool, config: dict | None = None) -> str | None:
         if git_ver:
             return git_ver
 
+    if not tool.probe_version:
+        return _recorded_version(install_dir(config) / tool.name) if config else None
+
     if tool.version_cmd or tool.binary_name:
         if not _tool_has_install_artifacts(tool, config):
             return None
@@ -265,6 +269,16 @@ def installation_satisfied(
     return bool(installed or has_artifacts), installed
 
 
+def _release_version(tool: Tool, release: dict) -> str:
+    """Version of a release, unwrapping tags such as ``Ghidra_12.2_build``."""
+    if tool.github_tag_pattern:
+        prefix, suffix = tool.github_tag_pattern.split("{version}")
+        tag = str(release.get("tag_name") or "")
+        if tag.startswith(prefix) and tag.endswith(suffix):
+            return tag[len(prefix):len(tag) - len(suffix)]
+    return extract_release_version(release)
+
+
 def get_latest_version(tool: Tool, *, fetch: bool = True) -> str | None:
     """Fetch latest available version."""
     if not fetch:
@@ -281,7 +295,7 @@ def get_latest_version(tool: Tool, *, fetch: bool = True) -> str | None:
     elif tool.github_repo:
         try:
             release = get_latest_github_release(tool.github_repo)
-            latest = extract_release_version(release)
+            latest = _release_version(tool, release)
         except requests.RequestException:
             latest = None
     elif tool.install_method == "npm" and tool.npm_package:
@@ -585,6 +599,16 @@ def _install_metadata_path(tool_dir: Path) -> Path:
     return tool_dir / ".droidreaver-install.json"
 
 
+def _recorded_version(tool_dir: Path) -> str | None:
+    """Version written by the last managed install, or None."""
+    try:
+        data = json.loads(_install_metadata_path(tool_dir).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    version = data.get("version") if isinstance(data, dict) else None
+    return str(version) if version else None
+
+
 def _write_install_metadata(
     tool_dir: Path,
     *,
@@ -756,10 +780,24 @@ def _parse_checksum_text(text: str, artifact_name: str) -> str | None:
     return None
 
 
+def _checksum_from_notes(release: dict, artifact_name: str) -> str | None:
+    """SHA-256 published in the release notes instead of a checksum file (as Ghidra does).
+
+    Used only when it is unambiguous: one uploaded file and one labelled hash.
+    """
+    assets = release.get("assets", [])
+    if len(assets) != 1 or assets[0].get("name") != artifact_name:
+        return None
+    hashes = set(re.findall(
+        r"SHA-?256\W{1,10}([0-9a-f]{64})\b", str(release.get("body") or ""), re.IGNORECASE
+    ))
+    return hashes.pop() if len(hashes) == 1 else None
+
+
 def _fetch_release_checksum(release: dict, artifact_name: str) -> str | None:
     checksum_asset = _find_checksum_asset(release, artifact_name)
     if not checksum_asset:
-        return None
+        return _checksum_from_notes(release, artifact_name)
     url = checksum_asset.get("browser_download_url")
     if not url:
         return None
@@ -789,6 +827,12 @@ def _extract_archive(archive: Path, dest: Path) -> None:
             for member in zf.infolist():
                 safe_path(member.filename)
             zf.extractall(dest)
+            if os.name == "posix":
+                # zipfile drops permissions; bundled launchers and helpers need their execute bit.
+                for member in zf.infolist():
+                    if not member.is_dir() and (member.external_attr >> 16) & 0o111:
+                        target = safe_path(member.filename)
+                        target.chmod(target.stat().st_mode | 0o111)
     elif name.endswith((".tar.gz", ".tgz")):
         with tarfile.open(archive, "r:gz") as tf:
             for member in tf.getmembers():
@@ -862,7 +906,12 @@ def _install_github_release(
         raise InstallError(f"No GitHub repo defined for {tool.name}")
 
     if version:
-        url = f"https://api.github.com/repos/{tool.github_repo}/releases/tags/v{version.lstrip('v')}"
+        tag = (
+            tool.github_tag_pattern.replace("{version}", version.lstrip("v"))
+            if tool.github_tag_pattern
+            else f"v{version.lstrip('v')}"
+        )
+        url = f"https://api.github.com/repos/{tool.github_repo}/releases/tags/{tag}"
         try:
             release = requests.get(url, headers=github_headers(), timeout=30).json()
             if "message" in release:
@@ -881,7 +930,7 @@ def _install_github_release(
                 f"Could not fetch latest release for {tool.display_name} "
                 f"(github.com/{tool.github_repo}): {_request_error_message(e)}"
             ) from e
-        ver = extract_release_version(release)
+        ver = _release_version(tool, release)
 
     pattern = tool.github_asset_pattern_by_os.get(detect_platform(), tool.github_asset_pattern)
     asset = _find_asset(release, pattern, ver)
@@ -925,7 +974,13 @@ def _find_executable_in_tree(root: Path, name: str) -> Path | None:
     """Find an executable named `name` (with or without .exe) under root.
 
     Prefers an exact stem match so we don't grab e.g. AdbWinApi.dll for 'adb'.
+    Archives for every OS ship a shell script next to its .bat; Windows needs the latter.
     """
+    if detect_platform() == "windows":
+        for suffix in (".exe", ".bat", ".cmd"):
+            found = next((p for p in root.rglob(f"{name}{suffix}") if p.is_file()), None)
+            if found:
+                return found
     candidates = [
         p
         for p in (*root.rglob(name), *root.rglob(f"{name}.exe"))
@@ -1024,6 +1079,23 @@ def _install_system(tool: Tool, cfg: dict, progress: Progress | None = None) -> 
     )
 
 
+def _check_ghidra_install(cfg: dict) -> None:
+    """Confirm the unpacked Ghidra is usable and say so when the JDK it needs is missing."""
+    from droidreaver.ghidra import (
+        find_jdk, java_requirement, managed_install_dir, missing_jdk_message,
+    )
+
+    ghidra_dir = managed_install_dir(cfg)
+    if ghidra_dir is None:
+        raise InstallError("Ghidra was downloaded but the archive layout was not recognised.")
+    console.print(f"  Ghidra folder: {ghidra_dir}", soft_wrap=True)
+    requirement = java_requirement(ghidra_dir)
+    if requirement is None:
+        console.print("[yellow]Note:[/] could not read which JDK this Ghidra needs.")
+    elif find_jdk(requirement, cfg, os.environ) is None:
+        console.print(f"[yellow]Not ready yet:[/] {missing_jdk_message(requirement)}", soft_wrap=True)
+
+
 def install_tool(
     tool_name: str,
     cfg: dict,
@@ -1069,6 +1141,8 @@ def install_tool(
             progress,
             expected_sha256=expected_sha256,
         )
+        if tool.name == "ghidra":
+            _check_ghidra_install(cfg)
         return
 
     if tool.install_method == "direct":
