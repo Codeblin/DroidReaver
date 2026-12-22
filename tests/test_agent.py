@@ -432,7 +432,8 @@ def test_step_limit_pauses_the_session(state) -> None:
     result = agent.run()
     assert result.reason is StopReason.MAX_STEPS and result.steps == 3
     assert state.session().status is SessionStatus.PAUSED
-    assert len(state.questions()) == 3
+    # Three from the steps, two from the recording-only closing calls (which are not steps).
+    assert len(state.questions()) == 5
 
 
 def test_no_progress_stops_the_run(state) -> None:

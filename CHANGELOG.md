@@ -6,6 +6,7 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 
 ### Fixed
 
+- Workers go deeper. One worker may now take 20, 40 or 60 steps in a basic, extended or deep run; it was always 12. Near the limit it is told to bring its lead to a conclusion, and when its steps or budget run out it gets up to two recording-only calls to save its findings and list the leads it did not finish. While it has steps left it cannot finish with follow-ups or partly examined areas of its own, up to three reminders. The main agent gets the same warning and closing calls at its step limit.
 - Runs no longer stop with `no-progress` while approved or undecided actions are open. An approved action now runs at the agent's next step instead of only when the agent finishes or the session is resumed, workers included. After an install, calls that failed for lack of that tool can be made again. When only your decision can move the run forward, `engage` waits for it; without a live view the run pauses as `awaiting-approval`. The dashboard shows approved actions that have not run and says in words why a run stopped. Cancelling while the agent waits for an approval no longer crashes the run.
 
 ### Added

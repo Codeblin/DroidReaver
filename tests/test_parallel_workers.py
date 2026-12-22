@@ -313,7 +313,7 @@ def test_ledger_holds_under_concurrent_reservations_from_many_connections(state,
     for w in workers:
         spent = sum(e["charged_tokens"] for e in entries if e["actor"] == w["id"])
         alloc = state.worker(w["id"])["alloc_tokens"]
-        assert spent <= alloc and alloc - spent < 1000  # each used its own allocation, no more
+        assert spent <= alloc and alloc - spent < 2000  # its own allocation, less one call kept to close
     # The root could only use what no worker had earmarked.
     root_spent = sum(e["charged_tokens"] for e in entries if e["actor"] == "root")
     earmarked = sum(state.worker(w["id"])["alloc_tokens"] for w in workers)

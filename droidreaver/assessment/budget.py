@@ -220,7 +220,7 @@ class Ledger:
             spent_cost += held_cost
             spent_tokens += held_tokens
             keep = 0 if purpose is Purpose.CLOSING else limits.closing_reserve_pct
-            exhausted = self._allocation_problem(c, actor, cost, tokens)
+            exhausted = self._allocation_problem(c, actor, cost, tokens, purpose)
             if exhausted is None and limits.max_cost_micros is not None:
                 available = limits.max_cost_micros * (100 - keep) // 100
                 if spent_cost + (cost or 0) > available:
@@ -268,8 +268,12 @@ class Ledger:
             raise BudgetExhausted(exhausted)
         return res
 
-    def _allocation_problem(self, c, actor: str, cost: int | None, tokens: int) -> str | None:
-        """Why a worker may not reserve this much, or None. Non-workers have no allocation."""
+    def _allocation_problem(self, c, actor: str, cost: int | None, tokens: int, purpose: Purpose) -> str | None:
+        """Why a worker may not reserve this much, or None. Non-workers have no allocation.
+
+        After its first call a worker keeps enough of its allocation for one more call of the same size,
+        so it can still record its results when the money for investigating runs out.
+        """
         w = c.execute("SELECT status, alloc_cost_micros, alloc_tokens FROM workers WHERE id = ?",
                       (actor,)).fetchone()
         if w is None:
@@ -277,11 +281,14 @@ class Ledger:
         if WorkerStatus(w["status"]) is not WorkerStatus.RUNNING:
             return f"worker {actor} is {w['status']}; no new model calls"
         spent_cost, spent_tokens = self._committed(c, actor)
-        if w["alloc_cost_micros"] is not None and spent_cost + (cost or 0) > w["alloc_cost_micros"]:
+        keep = 1 if purpose is Purpose.WORK and spent_tokens else 0
+        if w["alloc_cost_micros"] is not None and spent_cost + (cost or 0) * (1 + keep) > w["alloc_cost_micros"]:
             return (f"worker allocation (cost): {micros_to_usd(spent_cost)} committed + "
-                    f"{micros_to_usd(cost)} requested > {micros_to_usd(w['alloc_cost_micros'])}")
-        if w["alloc_tokens"] is not None and spent_tokens + tokens > w["alloc_tokens"]:
-            return f"worker allocation (tokens): {spent_tokens} committed + {tokens} requested > {w['alloc_tokens']}"
+                    f"{micros_to_usd(cost)} requested{' + the same kept to close' if keep else ''} > "
+                    f"{micros_to_usd(w['alloc_cost_micros'])}")
+        if w["alloc_tokens"] is not None and spent_tokens + tokens * (1 + keep) > w["alloc_tokens"]:
+            return (f"worker allocation (tokens): {spent_tokens} committed + {tokens} requested"
+                    f"{' + the same kept to close' if keep else ''} > {w['alloc_tokens']}")
         return None
 
     # -- delegated workers -----------------------------------------------------
