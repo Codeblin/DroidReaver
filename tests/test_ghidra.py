@@ -211,6 +211,7 @@ def test_doctor_reports_each_state(cfg, upstream, tmp_path, monkeypatch) -> None
 @pytest.fixture
 def agent_cfg(cfg, monkeypatch):
     monkeypatch.setattr("droidreaver.config.load_config", lambda path=None: cfg)
+    monkeypatch.setattr(NI, "detect_platform", lambda: "linux")
     return cfg
 
 
@@ -232,3 +233,94 @@ def test_investigate_stops_early_without_ghidra_or_jdk(agent_cfg, upstream) -> N
     installer.install_tool("ghidra", agent_cfg)
     with pytest.raises(ToolFailure, match="JDK 25"):
         NI._engine_env()
+
+
+def test_prerequisite_is_met_by_either_kind_of_install(agent_cfg, upstream, tmp_path, monkeypatch) -> None:
+    from droidreaver.assessment.gateway import _default_prereq_check
+
+    assert not _default_prereq_check("ghidra")
+    monkeypatch.setenv("GHIDRA_INSTALL_DIR", str(tmp_path))
+    assert _default_prereq_check("ghidra")
+    monkeypatch.delenv("GHIDRA_INSTALL_DIR")
+    installer.install_tool("ghidra", agent_cfg)
+    assert _default_prereq_check("ghidra")
+    assert "JDK 25" in ghidra.missing_jdk(agent_cfg)
+
+
+def test_windows_prefers_the_cmd_shim_npm_installs(tmp_path, monkeypatch) -> None:
+    from droidreaver import runtime
+
+    for name in ("rea", "rea.cmd"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+    monkeypatch.setattr(runtime, "detect_platform", lambda: "windows")
+    assert runtime._find_binary_in_dir(tmp_path, "rea").name == "rea.cmd"
+
+
+def test_agent_requests_ghidra_then_investigates_in_one_run(
+    agent_cfg, upstream, tmp_path, monkeypatch,
+) -> None:
+    """The engage flow: investigate (Ghidra missing), request it, approve, investigate again."""
+    from droidreaver.assessment import agent as agent_mod
+    from droidreaver.assessment.adapters import arsenal
+    from droidreaver.assessment.budget import Ledger
+    from droidreaver.assessment.gateway import ToolGateway, _default_prereq_check
+    from droidreaver.assessment.llm import AccountedModel
+    from droidreaver.assessment.models import ApprovalStatus, Depth, Scope
+    from droidreaver.assessment.proc import ProcResult
+    from droidreaver.assessment.store import OPERATOR_ACTOR, SessionStore, sha256_file
+    from droidreaver.providers import ToolCall
+    from droidreaver.providers.mock import MockProvider, Reply
+
+    monkeypatch.setenv("JAVA_HOME", str(_jdk(tmp_path / "jdk", "25.0.1")))
+    monkeypatch.setenv(NI.ENV_API_KEY, "fake-" + "key")
+    monkeypatch.setattr(arsenal, "_resolve", lambda name: ([name], {}))
+    brain_env: list[dict] = []
+
+    def brain(argv, *, env, **kw):
+        brain_env.append(env)
+        return ProcResult(returncode=0, stdout="found it", stderr="", timed_out=False, duration_s=0.1)
+
+    monkeypatch.setattr(NI, "run_argv", brain)
+    apk = tmp_path / "app.apk"
+    with zipfile.ZipFile(apk, "w") as zf:
+        zf.writestr("AndroidManifest.xml", b"\x03\x00\x08\x00")
+        zf.writestr("lib/arm64-v8a/libfoo.so", b"\x7fELF" + b"\x00" * 64)
+    scope = Scope(sha256_file(apk), "com.example.app", "lab", confirmed_at="t",
+                  allow_tool_install=True, allow_rea_agent=True)
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create(apk, scope, depth=Depth.BASIC, droidreaver_version="t")
+
+    with store.open(session.id) as st:
+        Ledger(st).set_limits(max_cost_micros=None, max_tokens=2_000_000)
+        investigate = {"apk": st.artifacts(kind="apk")[0].id, "lib": "lib/arm64-v8a/libfoo.so",
+                       "objective": "how is the secret checked"}
+
+        def turn(name, **args):
+            return Reply(tool_calls=(ToolCall(f"c-{name}", name, args),))
+
+        asked: list[str] = []
+
+        def operator_approves(_seconds):
+            for a in st.approvals(status=ApprovalStatus.PENDING.value):
+                asked.append(a["tool"])
+                st.decide_approval(a["id"], actor=OPERATOR_ACTOR, approve=True)
+
+        monkeypatch.setattr(agent_mod.time, "sleep", operator_approves)
+        provider = MockProvider([
+            turn("native_investigate", **investigate),
+            turn("arsenal_install", tool="ghidra"),
+            turn("finish", summary="waiting"),
+            turn("native_investigate", **investigate),  # the identical call must be allowed again
+            *[turn("finish", summary="done") for _ in range(8)],
+        ])
+        gateway = ToolGateway(st, prereq_check=lambda n: n != "ghidra" or _default_prereq_check(n))
+        agent = agent_mod.SupervisedAgent(
+            st, AccountedModel(st, provider, pricing=None, max_retries=0), gateway=gateway,
+            wait_for_approvals=True)
+        assert "native.investigate" in agent._tools  # offered although Ghidra is missing
+        agent.run()
+
+        assert asked == ["arsenal.install", "native.investigate"]
+        statuses = [r["status"] for r in st.invocations() if r["tool"] == "native.investigate"]
+        assert statuses[0] == "error" and statuses[-1] == "ok"
+    assert brain_env[0]["GHIDRA_INSTALL_DIR"] == str(ghidra.managed_install_dir(agent_cfg))

@@ -108,6 +108,7 @@ def _standard_jdk_homes(env: Mapping[str, str]) -> Iterator[Path]:
     else:
         roots = [Path("/usr/lib/jvm")]
         inner = Path()
+    roots.append(Path.home() / ".jdks")  # where JetBrains IDEs and Gradle setups keep theirs
     for root in roots:
         try:
             children = sorted(root.iterdir())
@@ -134,6 +135,15 @@ def find_jdk(
             return home
     found = [(_jdk_major(home) or 0, home) for home in _standard_jdk_homes(env) if accepted(home)]
     return min(found)[1] if found else None
+
+
+def missing_jdk(config: dict[str, Any]) -> str | None:
+    """What to do when the Ghidra in use has no suitable JDK, or None when it has one."""
+    ghidra_dir = resolve_install_dir(config, os.environ)
+    requirement = java_requirement(ghidra_dir) if ghidra_dir else None
+    if requirement is None or find_jdk(requirement, config, os.environ):
+        return None
+    return missing_jdk_message(requirement)
 
 
 def missing_jdk_message(requirement: JavaRequirement) -> str:

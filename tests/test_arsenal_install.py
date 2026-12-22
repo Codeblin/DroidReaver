@@ -52,12 +52,6 @@ def test_manual_install_tool_is_refused() -> None:
     assert problem and "manual" in problem
 
 
-def test_operator_only_tool_is_refused() -> None:
-    # Ghidra installs automatically for the operator, but the agent may not request it.
-    problem = AI.installable_problem("ghidra", _Sc())
-    assert problem and "operator only" in problem
-
-
 def test_device_mutating_tools_are_refused() -> None:
     for name in ("frida", "objection", "adb", "scrcpy"):
         problem = AI.installable_problem(name, _Sc())
@@ -66,7 +60,8 @@ def test_device_mutating_tools_are_refused() -> None:
 
 def test_analysis_and_decoder_tools_are_installable() -> None:
     # The decoders and analysis tooling the agent actually needs.
-    for name in ("radare2", "hermes-dec", "reflutter", "il2cppdumper", "jadx", "apktool", "nuclei"):
+    for name in ("radare2", "hermes-dec", "reflutter", "il2cppdumper", "jadx", "apktool", "nuclei",
+                 "ghidra"):
         assert AI.installable_problem(name, _Sc()) is None, name
 
 
@@ -97,6 +92,8 @@ def test_await_approvals_runs_approved_and_continues() -> None:
         invocation_id = "inv-1"
         status = type("S", (), {"value": "ok"})()
         summary = "Installed radare2"
+        ok = True
+        data = {"tool": "radare2"}
 
     class _State:
         def approvals(self, status=None):
@@ -109,7 +106,7 @@ def test_await_approvals_runs_approved_and_continues() -> None:
 
     class _Gateway:
         def run_approved(self, actor):
-            return [({"id": "ap-1", "tool": "radare2"}, _Result())]
+            return [({"id": "ap-1", "tool": "arsenal.install"}, _Result())]
 
     class _Cancel:
         cancelled = False
@@ -124,11 +121,15 @@ def test_await_approvals_runs_approved_and_continues() -> None:
         limits = type("L", (), {"max_steps": 40})()
         def _event(self, *a, **k):
             pass
+        def _clear_failed_dependents(self, installed):
+            return f"{installed}: earlier calls can run again"
 
     messages: list = []
     keep_going, stop = SupervisedAgent._await_approvals(_Agent(), messages)
     assert keep_going is True and stop is None
-    assert messages and "radare2" in messages[-1].content
+    assert "Installed radare2" in messages[0].content
+    # Calls refused earlier for lack of the tool are unblocked by an approved install too.
+    assert messages[-1].content == "radare2: earlier calls can run again"
 
 
 def test_await_approvals_stops_when_cancelled() -> None:
@@ -238,6 +239,21 @@ def test_gateway_queues_allowed_install_for_approval(_state_factory) -> None:
     r = ToolGateway(st, prereq_check=lambda n: True).invoke(
         "arsenal.install", {"tool": "radare2"}, actor="root")
     assert r.status is ToolStatus.PENDING
+
+
+def test_ghidra_install_waits_for_the_operator_even_in_lab_auto(tmp_path: Path) -> None:
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(fixture_apk())
+    scope = Scope(apk_sha256=sha256_file(apk), package_name=PKG, authorized_by="me", confirmed_at="t",
+                  permitted_devices=("emulator-5554",),
+                  allow_tool_install=True, lab_auto=True)
+    store = SessionStore(tmp_path / "sessions")
+    s = store.create(apk, scope, depth=Depth.EXTENDED, droidreaver_version="t")
+    with store.open(s.id) as st:
+        st.set_status(SessionStatus.RUNNING, actor="system")
+        r = ToolGateway(st, prereq_check=lambda n: True).invoke(
+            "arsenal.install", {"tool": "ghidra"}, actor="root")
+        assert r.status is ToolStatus.PENDING
 
 
 # -- handler (with a fake installer) -------------------------------------------------------

@@ -54,6 +54,8 @@ def _fake_brain(write_evidence: bool = True):
         # The extracted lib and the MCP config are in the scratch dir the brain runs in.
         assert (Path(cwd) / "libfoo.so").is_file()
         assert (Path(cwd) / "rea-mcp.json").is_file()
+        # The prompt is on stdin: in argv, cmd.exe would truncate and interpret it on Windows.
+        assert OBJECTIVE in kw["stdin_data"] and not any(OBJECTIVE in a for a in argv)
         # Provider wiring reached the subprocess env (GLM via Z.ai by default).
         assert env["ANTHROPIC_AUTH_TOKEN"] == FAKE_KEY
         assert env["ANTHROPIC_MODEL"] == "glm-4.6"
@@ -90,6 +92,7 @@ def make_state(tmp_path: Path):
 def _fakes(monkeypatch):
     monkeypatch.setattr(arsenal, "_resolve",
                         lambda name: ((["rea"] if name == "rea-agents" else ["claude"]), {}))
+    monkeypatch.setattr(NI, "detect_platform", lambda: "linux")
     monkeypatch.setenv("GHIDRA_INSTALL_DIR", "/opt/ghidra")
     monkeypatch.setenv(NI.ENV_API_KEY, FAKE_KEY)
     monkeypatch.delenv(NI.ENV_MODEL, raising=False)
@@ -147,6 +150,23 @@ def test_approved_run_investigates_and_stores_untrusted_output(make_state, monke
     kinds = {a.kind for a in st.artifacts()}
     assert {"native-investigation", "native-evidence", "native-meta"} <= kinds
     assert "UNTRUSTED" in res.summary and "live" in res.summary
+
+
+def test_missing_ghidra_is_reported_before_asking_for_approval(make_state) -> None:
+    st = make_state()
+    r = ToolGateway(st, prereq_check=lambda n: n != "ghidra").invoke(
+        "native.investigate", {"apk": _apk_id(st), "lib": LIB, "objective": OBJECTIVE}, actor="root")
+    assert r.status is ToolStatus.ERROR and "ghidra" in r.summary
+    assert not st.approvals()
+
+
+def test_windows_is_refused_before_the_brain_starts(make_state, monkeypatch) -> None:
+    # REA declines ELF targets with Ghidra on Windows, so a run there could only waste money.
+    monkeypatch.setattr(NI, "detect_platform", lambda: "windows")
+    monkeypatch.setattr(NI, "run_argv", lambda *a, **k: pytest.fail("the brain was started"))
+    st = make_state()
+    with pytest.raises(ToolFailure, match="WSL2"):
+        NI._handler(_ctx(st, {}), {"apk": _apk_id(st), "lib": LIB, "objective": OBJECTIVE})
 
 
 # -- handler guards ------------------------------------------------------------------------
