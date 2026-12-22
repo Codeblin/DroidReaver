@@ -178,6 +178,8 @@ EMPTY_HANDED_MIN_EVIDENCE = 3
 # Expected coverage areas at or above which an undelegated run is nudged to use its workers (M5 soft gate).
 # Below this a single- or few-area target can still finish solo without a nudge (e.g. basic depth = 4 areas).
 DELEGATION_NUDGE_MIN_AREAS = 5
+# Suggested severities worth pushing to a live exploit before finishing (the prove-it gate).
+HIGH_VALUE_SEVERITIES = frozenset({"medium", "high", "critical"})
 # Size allowance for a worker's task briefing when estimating what its calls cost.
 WORKER_BRIEFING_CHARS = 4000
 # How often the root checks the session status while it waits for parallel workers.
@@ -940,6 +942,7 @@ class SupervisedAgent:
         self._workers_run = 0
         self._finish_nudges = 0  # consolidation refusals of finish so far (D-synthesis)
         self._delegation_nudges = 0  # refusals of finish steering an undelegated run to its workers (M5 soft gate)
+        self._prove_nudges = 0  # refusals of finish steering an unproven high-value finding to a live exploit
         self._gather_streak = 0  # read-only tool calls since the last consolidation action (D-synthesis)
         self._pool: ThreadPoolExecutor | None = None
         self._inactive = ""  # set when the root cancels the run because the session left the running state
@@ -1051,6 +1054,54 @@ class SupervisedAgent:
             "review, or leads you have not driven to a PoC - into non-overlapping tasks and hand them to workers "
             "with delegate (issue parallel calls in one turn). If the app is genuinely too small or single-"
             "purpose to split usefully, say exactly why in your finish summary and call finish again."
+        )
+
+    def _tried_finding_ids(self) -> set[str]:
+        """Findings that already have an exploit record of any state (the agent drove them live)."""
+        tried: set[str] = set()
+        for ex in self.state.exploits():
+            tried.update(ex.get("finding_ids", ()))
+        return tried
+
+    def _unproven_high_value_findings(self) -> list[tuple[str, str]]:
+        """(id, title) of medium+ findings still a hypothesis that no exploit has tried to prove."""
+        tried = self._tried_finding_ids()
+        out: list[tuple[str, str]] = []
+        for f in self.state.findings():
+            if f.get("state") != FindingState.HYPOTHESIS.value:
+                continue
+            if (f.get("suggested_severity") or "") not in HIGH_VALUE_SEVERITIES:
+                continue
+            if f["id"] in tried:
+                continue
+            out.append((f["id"], f.get("title") or ""))
+        return out
+
+    def _prove_block(self) -> str | None:
+        """Why ``finish`` is refused to push an unproven high-value finding to a live exploit, or None.
+
+        When a live validation method is available and a medium-or-higher finding is still a
+        hypothesis that the agent never tried to demonstrate live, steer it to prove the finding with
+        ``propose_exploit`` before finishing - this is where "proof is live only" gets teeth. Bounded
+        by its own counter (capped by ``max_finish_nudges``), so it nudges a bounded number of times
+        and never traps the run. Stays silent when no device/method is available, when the only
+        unproven findings are low/info, or when each high-value finding already has an exploit record
+        (even an attempted one) - a lead the agent already drove live is never nagged.
+        """
+        if self.limits.max_finish_nudges <= 0 or self._prove_nudges >= self.limits.max_finish_nudges:
+            return None
+        methods = self._available_methods()
+        if not self.device_tools or not methods:
+            return None
+        pending = self._unproven_high_value_findings()
+        if not pending:
+            return None
+        titles = ", ".join(_clip(t or fid, 120) for fid, t in pending[:5])
+        return (
+            "You are finishing with higher-severity finding(s) still unproven while live validation methods "
+            f"are available ({', '.join(sorted(methods))}): {titles}. Demonstrate each with the method it needs "
+            "and record it with propose_exploit (then confirm the finding by citing the exploit e-...), or say in "
+            "your finish summary why it cannot be proven here. Then call finish."
         )
 
     def _system_prompt(self) -> str:
@@ -1299,6 +1350,11 @@ class SupervisedAgent:
                     self._delegation_nudges += 1
                     self._event("agent.delegation_nudge", "ok", nudge=self._delegation_nudges)
                     return {"status": "refused", "error": deleg}, False
+                prove = self._prove_block()
+                if prove:
+                    self._prove_nudges += 1
+                    self._event("agent.prove_nudge", "ok", nudge=self._prove_nudges)
+                    return {"status": "refused", "error": prove}, False
             self._result.summary = _clip(args.get("summary"), SUMMARY_MAX)
             return {"status": "finishing"}, True
 
