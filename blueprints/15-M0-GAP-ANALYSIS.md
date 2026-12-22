@@ -41,7 +41,7 @@ In the target architecture this entire codebase is the **Existing DroidReaver Co
 ## 3. Migration hazards and conflicts
 
 1. **"Profile" naming collision.** `droidreaver profile` / `up --profile` already means tool bundles (`minimal`, `dynamic`, `static`, `traffic`, `scanners`, `full`). Basic/Extended/Deep must be called **depth** (`--depth`) everywhere, never "profile".
-2. **Dynamic command registration.** `cli._register_tool_runners` turns registry tool names and aliases into CLI commands. New commands (`pentest`, `session`, `findings`, `report`, ...) must be added to `runtime.RESERVED_COMMANDS` and must not collide with tool aliases.
+2. **Dynamic command registration.** `cli._register_tool_runners` turns registry tool names and aliases into CLI commands. New commands (`engage`, `session`, `findings`, `report`, ...) must be added to `runtime.RESERVED_COMMANDS` and must not collide with tool aliases.
 3. **Tools are not importable libraries.** Tools such as Androguard are installed into separate venvs / the install dir, not the main interpreter. In-process manifest parsing needs either a new core dependency or a call out to apktool (requires Java).
 4. **Unrestricted execution in the console.** `console.py` exposes `do_adb`, `do_adbshell` and `do_run`. These stay manual-only and must never be part of the agent interface.
 5. **State-changing device operations.** `relax_selinux`, `try_adb_root`, `push_frida_server`, `restart_frida_server`, the console proxy setter, `force_stop_app` / `launch_app` and bypass injection change device state. They must be classified as consequential and require approval before any agent use.
@@ -1003,9 +1003,18 @@ The direction after the dynamic-arsenal work, set by sst and superseding the old
 
 ## 40. Instruction files (sst 2026-12-22)
 
-`engage`, `assess`, `pentest` and `session run` take `-I FILE.md` (repeatable) and `-i "text"`. Code: `droidreaver/assessment/instructions.py`.
+`engage` and `session run` take `-I FILE.md` (repeatable) and `-i "text"`. Code: `droidreaver/assessment/instructions.py`.
 
 - **What was wrong:** `engage -I` kept 4,000 characters, the root's briefing then cut each note to 600, workers never saw it, and `-i` was dropped when `-I` was given. All of it happened silently.
 - **Now:** the full text is in the briefing of the root and of every worker, as `operator.instruction` events addressed to `all`. The limit is 20,000 characters in total and going over it is an error, because the text is resent with every model call.
 - **On resume:** instructions stay in force. A file from the same path replaces its earlier version; both stay in the event log with a SHA-256.
 - **Limits:** text only (no images or linked files); instructions grant nothing, since scope, approvals and budget are enforced by the runtime. Tested with the mock provider only, not in a live run or on Windows.
+
+## 41. `engage` is the only run command (sst 2026-12-21)
+
+`assess` and `pentest` are removed; `engage` does what its flags, scope and instructions say. `session ...` and `agent setup` stay. Earlier sections keep the old names as history; `MIGRATING.md` maps the flags.
+
+- **Taken over by `engage`:** `--package`, `--also-package`, `--lab-host`, `--exclude`, `--note`, repeatable `--device`, `-d auto` (from `pentest`, now explicit: a connected device is never used unless asked for, because a device turns on lab auto mode), Markdown output with `-o x.md`, and `--redact-report` / `--no-redact-report` for unattended runs.
+- **Fixed on the way:** `-o x.md` was ignored when a browser was installed (a PDF went to the current folder); other extensions are now refused. The start panel said secrets were redacted before sending, which has not been the default since §38; it now says what is sent. `THREAT_MODEL.md` said the PDF password is never stored; it is, since #61.
+- **Different from `assess`:** 3 workers, 2 at a time, by default; the default report is the locked PDF.
+- **Not tested:** a live provider run, a real device, Windows.

@@ -95,14 +95,10 @@ def test_the_limit_counts_what_the_session_already_holds(state, tmp_path: Path) 
 
 def _args(command: str, apk: Path) -> list[str]:
     common = ["--authorized-by", "lab", "--max-tokens", "500000", "--workers", "0", "-y"]
-    if command == "engage":
-        return ["engage", "-t", str(apk), "--extended", *common]
-    if command == "pentest":
-        return ["pentest", str(apk), "--no-device", *common]
-    return ["assess", str(apk), "--package", "com.example.app", "--depth", "extended", *common]
+    return [command, "-t", str(apk), "--extended", *common]
 
 
-@pytest.mark.parametrize("command", ["engage", "assess", "pentest"])
+@pytest.mark.parametrize("command", ["engage"])
 def test_run_commands_take_several_files_and_text(env, tmp_path: Path, monkeypatch, command: str) -> None:  # noqa: F811
     from droidreaver.assessment.agent import _operator_instructions
 
@@ -117,7 +113,7 @@ def test_run_commands_take_several_files_and_text(env, tmp_path: Path, monkeypat
         assert _operator_instructions(st, "root") == ["[file: a.md]\nAAA", "[file: b.md]\nBBB", "CCC"]
 
 
-@pytest.mark.parametrize("command", ["engage", "assess", "pentest"])
+@pytest.mark.parametrize("command", ["engage"])
 def test_a_bad_file_stops_the_command_before_a_session_exists(env, tmp_path: Path, command: str) -> None:  # noqa: F811
     sessions, apk, _script = env
     r = _cli(*_args(command, apk), "-I", str(_file(tmp_path, text="x" * (MAX_INSTRUCTION_CHARS + 1))))
