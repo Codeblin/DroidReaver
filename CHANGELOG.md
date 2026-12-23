@@ -6,6 +6,7 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 
 ### Fixed
 
+- A worker that started just after an approved tool install could be handed the old "not installed" failure and be refused the retry, and then stop with `no-progress`. A call that failed before a tool it needs was installed can now be made again by any agent, and an agent always gets the newest result of a shared call.
 - Runs no longer stop with `no-progress` while approved or undecided actions are open. An approved action now runs at the agent's next step instead of only when the agent finishes or the session is resumed, workers included. After an install, calls that failed for lack of that tool can be made again. When only your decision can move the run forward, `engage` waits for it; without a live view the run pauses as `awaiting-approval`. The dashboard shows approved actions that have not run and says in words why a run stopped. Cancelling while the agent waits for an approval no longer crashes the run.
 
 ### Added
