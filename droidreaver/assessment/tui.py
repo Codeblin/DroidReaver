@@ -162,9 +162,23 @@ _PILL = {
 }
 
 
+_STOP_PILL = {
+    "max-steps": "Step limit",
+    "no-progress": "No progress",
+    "budget": "Budget",
+    "cancelled": "Stopped",
+    "session-inactive": "Stopped",
+    "provider-error": "Model error",
+    "awaiting-approval": "Waiting",
+}
+
+
 def _status_pill(ag: dict[str, Any]) -> tuple[str, str]:
     if ag.get("awaiting"):
         return "Waiting", YELLOW
+    # An agent that ended is only "Done" when it finished by itself; otherwise say what stopped it.
+    if ag.get("status") in ("done", "incomplete") and ag.get("stop_reason") in _STOP_PILL:
+        return _STOP_PILL[ag["stop_reason"]], YELLOW
     return _PILL.get(ag.get("status", "") or "", ("Idle", MUTED))
 
 
@@ -182,16 +196,32 @@ def _num(x: Any) -> Optional[float]:
         return None
 
 
-def _bar(frac: float, *, width: int = 16, colour: str = GREEN):
-    """A meter drawn as coloured blocks (spaces), font-independent (no glyphs)."""
-    from rich.text import Text
+class _bar:
+    """A meter drawn as coloured blocks (spaces), font-independent (no glyphs).
 
-    frac = max(0.0, min(1.0, frac))
-    filled = int(round(frac * width))
-    t = Text()
-    t.append(" " * filled, style=f"on {colour}")
-    t.append(" " * (width - filled), style=f"on {TRACK}")
-    return t
+    It scales to the room it gets: a fixed width was cut off in the narrow sidebar, so
+    a meter at 75 % looked full.
+    """
+
+    def __init__(self, frac: float, *, width: int = 16, colour: str = GREEN) -> None:
+        self.frac, self.width, self.colour = max(0.0, min(1.0, frac)), width, colour
+
+    def __rich_console__(self, _console: Any, options: Any):
+        from rich.text import Text
+
+        width = min(self.width, options.max_width)
+        filled = int(round(self.frac * width))
+        if self.frac < 1:
+            filled = min(filled, width - 1)  # only a complete meter looks full
+        t = Text(no_wrap=True)
+        t.append(" " * filled, style=f"on {self.colour}")
+        t.append(" " * (width - filled), style=f"on {TRACK}")
+        yield t
+
+    def __rich_measure__(self, _console: Any, options: Any):
+        from rich.measure import Measurement
+
+        return Measurement(min(4, options.max_width), min(self.width, options.max_width))
 
 
 # -- header / metrics / target renderables (fill their Static widgets) -----------------
@@ -261,10 +291,10 @@ def _agent_card_renderable(ag: dict[str, Any], *, selected: bool = False):
     if mx:
         prog = Table.grid(expand=True)
         prog.add_column(ratio=1)
-        prog.add_column(justify="right", width=7, no_wrap=True)
+        prog.add_column(justify="right", width=13, no_wrap=True)
         prog.add_row(_bar(steps / mx if mx else 0, width=14,
                           colour=colour if word in ("Running", "Done") else TRACK),
-                     Text(f"{steps}/{mx}", style=DIM))
+                     Text(f"{steps}/{mx} steps", style=DIM))
         rows.append(prog)
 
     task = _last_task(ag)
@@ -288,7 +318,7 @@ def _last_task(ag: dict[str, Any]) -> str:
             txt = (e.get("text") or "").strip()
             if txt.startswith("operator:"):
                 continue
-            return txt[:60]
+            return " ".join(txt.split())[:60]
     return ""
 
 
@@ -300,12 +330,12 @@ def _metrics_renderable(snap: dict[str, Any]):
     t = Table.grid(expand=True)
     t.add_column(width=9, no_wrap=True)
     t.add_column(ratio=1)
-    t.add_column(justify="right", width=9, no_wrap=True)
+    t.add_column(justify="right", width=13, no_wrap=True)
 
     spent, limit = _num(b.get("spent_usd")) or 0.0, _num(b.get("limit_usd"))
     if limit:
         t.add_row(Text("Budget", style=MUTED), _bar(spent / limit if limit else 0, colour=TEAL),
-                  Text(f"${spent:.2f}", style=TEXT))
+                  Text(f"${spent:.2f}/${limit:.2f}", style=TEXT))
     tok = b.get("spent_tokens")
     if tok:
         t.add_row(Text("Tokens", style=MUTED), Text(""), Text(f"{int(tok):,}", style=MUTED))

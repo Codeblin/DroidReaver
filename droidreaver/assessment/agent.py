@@ -747,10 +747,6 @@ def _approval_rules(state: SessionState) -> str:
 
 OPERATOR_REPLY_ASK = ("Before your tool calls, answer the operator in one or two plain sentences: what you will do "
                       "about this instruction (or why you cannot, within scope). The operator sees that text.")
-REPLY_MAX = 600
-# Per-turn reasoning/narration surfaced to the operator (M9.4). Redacted like outgoing text
-# and capped: the full text is also in the call's transcript.
-REASONING_MAX = 4000
 
 
 def _operator_instructions(state: SessionState, actor: str) -> list[str]:
@@ -1790,7 +1786,7 @@ class SupervisedAgent:
         """Store the agent's answer to an operator instruction, so the live view shows it.
 
         Only the turn right after an instruction is recorded (not every turn's text).
-        It is stored as-is (just capped): the live conversation is never redacted during
+        It is stored complete and as-is: the live conversation is never redacted during
         the engagement, so the operator sees exactly what the agent said. Redaction, when
         asked for, applies only to the final report.
         """
@@ -1799,7 +1795,7 @@ class SupervisedAgent:
         self._reply_due = False
         text = (content or "").strip()
         if text:
-            self._event("operator.reply", "ok", text=_clip(text, REPLY_MAX))
+            self._event("operator.reply", "ok", text=text)
 
     def _record_reasoning(self, response: Any) -> None:
         """Surface the model's thinking and narration for this turn (M9.4).
@@ -1807,7 +1803,7 @@ class SupervisedAgent:
         Records one ``agent.reasoning`` event per turn so the live view and report
         show the investigation in plain language, not just a stream of tool calls.
         ``reasoning`` is the provider's separate thinking channel (when it has one);
-        ``narration`` is the assistant's own words. Both are stored as-is (just capped):
+        ``narration`` is the assistant's own words. Both are stored complete and as-is:
         the live conversation is never redacted during the engagement, so the operator
         sees exactly what is happening. Redaction, when asked for, applies only to the
         final report. The full text is also in the call transcript.
@@ -1818,9 +1814,9 @@ class SupervisedAgent:
             return
         data: dict[str, Any] = {}
         if reasoning:
-            data["reasoning"] = _clip(reasoning, REASONING_MAX)
+            data["reasoning"] = reasoning
         if narration:
-            data["narration"] = _clip(narration, REASONING_MAX)
+            data["narration"] = narration
         self._event("agent.reasoning", "ok", **data)
 
     def _loop(self, messages: list[Message]) -> tuple[StopReason, str]:
