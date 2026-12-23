@@ -465,7 +465,10 @@ def _conversation(controller, snap: dict[str, Any], height: int | None):
             "ask": ("ask", "magenta"), "think": ("···", "yellow")}
     for entry in timeline:
         tag, colour = tags.get(entry["kind"], ("", ""))
-        body.add_row(Text(tag, style=colour), Text(entry["text"]))
+        # This basic view cannot scroll, so a long message would push the newest ones off the pane.
+        # The Textual view shows every message in full.
+        text = entry["text"]
+        body.add_row(Text(tag, style=colour), Text(text if len(text) <= 600 else text[:599] + "…"))
     if not timeline:
         body.add_row("", Text("no activity yet — the agent's messages, tools, findings and asks appear here",
                               style="dim"))

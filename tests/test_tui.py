@@ -423,3 +423,60 @@ def test_conversation_scrollback_is_capped_on_a_long_run(monkeypatch) -> None:
             app.exit()
 
     _run(scenario())
+
+
+def test_long_messages_are_shown_complete_with_their_line_breaks(tmp_path) -> None:
+    from droidreaver.assessment.live import _timeline_line
+    from droidreaver.assessment.models import Event
+
+    thinking = "First line.\n" + "word " * 2000 + "END-OF-THINKING"
+    line = _timeline_line(Event(session_id="s", actor="root", action="agent.reasoning", result="ok",
+                                data={"reasoning": thinking, "narration": "And this is what I say."}))
+    assert thinking in line["text"] and line["text"].endswith("And this is what I say.")
+
+    async def scenario() -> None:
+        w = DemoWorld()
+        app = tui.EngageApp(w, close_when_worker_done=False)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            w.root.say("thinks", line["text"])
+            app._tick()
+            await pilot.pause()
+            msg = list(app.query(tui.ChatMessage))[-1]
+            assert msg.body.endswith("And this is what I say.")
+            assert msg.size.height > 80  # the whole text is laid out, not three lines of it
+            app.exit()
+
+    _run(scenario())
+
+
+def _plain(renderable, width: int = 28) -> str:
+    from rich.console import Console
+
+    return "\n".join("".join(s.text for s in ln) for ln in Console(width=width).render_lines(renderable))
+
+
+def _filled(renderable, colour: str, width: int = 28) -> tuple[int, int]:
+    from rich.console import Console
+
+    segs = [s for ln in Console(width=width).render_lines(renderable) for s in ln if s.style and s.style.bgcolor]
+    return (sum(len(s.text) for s in segs if s.style.bgcolor.name == colour.lower()),
+            sum(len(s.text) for s in segs))
+
+
+def test_meters_and_labels_say_what_really_happened() -> None:
+    # Regression: a $0.43 spend looked like a full budget meter, with no limit in sight.
+    snap = {"budget": {"spent_usd": "0.43", "limit_usd": "5"}, "coverage": {}, "run": {},
+            "findings": {"total": 0}}
+    assert "$0.43/$5.00" in _plain(tui._metrics_renderable(snap))
+    filled, total = _filled(tui._bar(0.8), tui.GREEN, width=6)
+    assert (filled, total) == (5, 6)
+    assert _filled(tui._bar(0.99), tui.GREEN, width=6) == (5, 6)
+    assert _filled(tui._bar(1.0), tui.GREEN, width=6) == (6, 6)
+
+    worker = {"id": "w-1", "label": "Components", "status": "incomplete", "stop_reason": "max-steps",
+              "steps": 12, "max_steps": 12, "timeline": []}
+    card = _plain(tui._agent_card_renderable(worker))
+    assert "Step limit" in card and "12/12 steps" in card
+    assert tui._status_pill({"id": "root", "status": "done", "stop_reason": "budget"})[0] == "Budget"
+    assert tui._status_pill({"id": "root", "status": "done", "stop_reason": "finished"})[0] == "Done"
