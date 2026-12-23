@@ -71,6 +71,17 @@ def _cap(text: Any, n: int = TEXT_CAP) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def _full(text: Any) -> str:
+    """What an agent or the operator said, complete and with its line breaks."""
+    return str(text or "").strip()
+
+
+def _said(d: dict[str, Any]) -> str:
+    """An agent's turn: its thinking, then what it said. Often only one of them is there."""
+    reasoning, narration = _full(d.get("reasoning")), _full(d.get("narration"))
+    return "\n\n".join(t for t in (reasoning, narration if narration != reasoning else "") if t)
+
+
 def _feed_line(e) -> str:
     d = e.data or {}
     a = e.action
@@ -153,7 +164,7 @@ def approved_text(snap: dict[str, Any]) -> str:
             + (", …" if len(ready) > 4 else ""))
 
 
-AGENT_TIMELINE = 40  # timeline entries kept per agent for the conversation pane
+AGENT_TIMELINE = 200  # timeline entries kept per agent for the conversation pane
 OPERATOR_INSTRUCTION = "operator.instruction"  # same action name as agent.OPERATOR_INSTRUCTION
 
 
@@ -169,8 +180,7 @@ def _timeline_line(e) -> dict[str, Any] | None:
     d = e.data or {}
     a = e.action
     if a == "agent.reasoning":
-        text = d.get("reasoning") or d.get("narration") or ""
-        return {"kind": "thinks", "text": f"thinks: {_cap(text, 600)}"}
+        return {"kind": "thinks", "text": f"thinks: {_said(d)}"}
     if a == "tool.invoked":
         tool = d.get("tool", "?")
         args = _cap(d.get("args"), 140)
@@ -192,15 +202,15 @@ def _timeline_line(e) -> dict[str, Any] | None:
             line["detail"] = detail
         return line
     if a == "observation.recorded":
-        return {"kind": "tell", "text": f"notes: {_cap(d.get('title'), 120)}"}
+        return {"kind": "tell", "text": f"notes: {_full(d.get('title'))}"}
     if a == "finding.proposed":
         sev = d.get("suggested_severity")
         return {"kind": "tell",
-                "text": f"finding ({e.result}{', suggests ' + sev if sev else ''}): {_cap(d.get('title'), 120)}"}
+                "text": f"finding ({e.result}{', suggests ' + sev if sev else ''}): {_full(d.get('title'))}"}
     if a == "finding.revised":
         return {"kind": "tell", "text": f"finding {e.correlation_id}: {d.get('from', '?')} -> {e.result}"}
     if a == "question.opened":
-        return {"kind": "tell", "text": f"asks: {_cap(d.get('text') or e.correlation_id, 120)}"}
+        return {"kind": "tell", "text": f"asks: {_full(d.get('text') or e.correlation_id)}"}
     if a == "coverage.recorded":
         return {"kind": "mark", "text": f"coverage {d.get('area', '?')}: {e.result}"}
     if a == "skill.loaded":
@@ -220,11 +230,11 @@ def _timeline_line(e) -> dict[str, Any] | None:
         if d.get("file"):
             return {"kind": "tell", "text": f"operator: instruction file {d['file']} "
                                             f"({len(d.get('text') or ''):,} characters)"}
-        return {"kind": "tell", "text": f"operator: {_cap(d.get('text'), 600)}"}
+        return {"kind": "tell", "text": f"operator: {_full(d.get('text'))}"}
     if a == "operator.instruction_received":
         return {"kind": "mark", "text": "received your message"}
     if a == "operator.reply":
-        return {"kind": "tell", "text": f"replies: {_cap(d.get('text'), 600)}"}
+        return {"kind": "tell", "text": f"replies: {_full(d.get('text'))}"}
     return None
 
 
@@ -262,6 +272,7 @@ def _agents_and_timelines(events, workers, run, awaiting=()):
     agents = [{
         "id": "root", "label": "Orchestrator", "role": "Coordinator", "status": "running" if run and run.get(
             "stopped_at") is None else "done",
+        "stop_reason": (run or {}).get("reason") or "",
         "steps": (run or {}).get("root_calls", 0), "max_steps": (run or {}).get("max_steps"),
         "timeline": timelines.get("root", [])[-AGENT_TIMELINE:],
     }]
@@ -271,7 +282,7 @@ def _agents_and_timelines(events, workers, run, awaiting=()):
             "id": w["id"], "label": _short_agent_name(w.get("objective"), w.get("areas"), i, used),
             "role": _cap(w["objective"], 60) or "Worker",
             "status": w["status"], "steps": w["steps"], "max_steps": w["max_steps"],
-            "awaiting": w["id"] in awaiting,
+            "awaiting": w["id"] in awaiting, "stop_reason": w.get("stop_reason") or "",
             "timeline": timelines.get(w["id"], [])[-AGENT_TIMELINE:],
         })
     return agents
