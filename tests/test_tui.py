@@ -4,8 +4,10 @@ sends to an agent, approves."""
 from __future__ import annotations
 
 import asyncio
+import io
 
 import pytest
+from rich.console import Console
 
 from droidreaver.assessment import tui
 from droidreaver.assessment.demo import DemoWorld, _Agent, _Approval
@@ -480,3 +482,28 @@ def test_meters_and_labels_say_what_really_happened() -> None:
     assert "Step limit" in card and "12/12 steps" in card
     assert tui._status_pill({"id": "root", "status": "done", "stop_reason": "budget"})[0] == "Budget"
     assert tui._status_pill({"id": "root", "status": "done", "stop_reason": "finished"})[0] == "Done"
+
+
+def test_the_web_dashboard_is_named_and_opened_from_the_view(monkeypatch) -> None:
+    from droidreaver.assessment import web
+
+    class Dash:
+        address, url = "http://127.0.0.1:1", "http://127.0.0.1:1/?token=t"
+
+    opened: list[str] = []
+    monkeypatch.setattr(web, "open_browser", lambda url: opened.append(url) or True)
+
+    async def scenario() -> None:
+        app = tui.EngageApp(_world(), close_when_worker_done=False, web=Dash())
+        async with app.run_test(size=(140, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            app.exit()
+        assert tui.EngageApp(_world()).check_action("open_web", ()) is False  # no key without a dashboard
+
+    _run(scenario())
+    assert opened == [Dash.url]
+    out = io.StringIO()
+    Console(file=out, width=140).print(tui._header_renderable(_world().snapshot(), Dash.address))
+    assert Dash.address in out.getvalue()

@@ -466,6 +466,12 @@ class Ledger:
     def entries(self) -> list[dict[str, Any]]:
         return [dict(r) for r in self.state._conn.execute("SELECT * FROM usage_ledger ORDER BY reserved_at")]
 
+    def history(self) -> list[tuple[str, int, int]]:
+        """(time, cost in micro-USD, tokens) of every charged model call, oldest first."""
+        return [(r["settled_at"], r["cost"], r["tokens"]) for r in self.state._conn.execute(
+            "SELECT settled_at, COALESCE(cost_micros, 0) AS cost, COALESCE(charged_tokens, 0) AS tokens"
+            " FROM usage_ledger WHERE status != 'reserved' AND settled_at IS NOT NULL ORDER BY settled_at, rowid")]
+
     def summary(self) -> dict[str, Any]:
         c = self.state._conn
         limits = self.limits()

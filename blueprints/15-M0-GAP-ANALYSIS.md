@@ -1148,3 +1148,21 @@ Tests: `tests/test_worker_handoff.py`. **Not tested:** a live model run and Wind
 **Known limits:** the reason is model-written and not checked. The gate is silent when no live method is available, and it gives way after 3 refusals, so a finding can still end as "not tried", which the dashboard and report then say. Not tested with a live model.
 
 Tests: `tests/test_finding_outcomes.py`. **Not tested:** a live model run and Windows.
+
+## 49. Web dashboard, M9.7 (on `feat/web-dashboard`, not merged)
+
+The browser view of a run, after sst's reference image (`design/web-dashboard-reference.png` in the project files) and blueprint 16 §3.11.
+
+| Area | What changed |
+|---|---|
+| Local server on the standard library: static page, server-sent events, POST actions. One database connection behind a lock, read at most every 0.7 s however many tabs are open; a tab gets the state when it changes and only new conversation entries | `web.py` (`Dashboard`, `SessionFeed`, `build_view`) |
+| Access: loopback only, per-start key in the link, `HttpOnly` cookie, `Host` and `Origin` checks, strict CSP. See `THREAT_MODEL.md` | `web.py` (`_Handler`) |
+| Pages: Dashboard, Agents (each agent's messages, or the full log), Findings, Reports, Device, Settings (read-only), dark and light | `webui/` |
+| Conversation entries are classified by the terminal view's own code, so both views agree | `web.py`, `tui.py` (`_classify`) |
+| `--web/--no-web` and `--web-port` on `engage` and `session run`; `session dashboard`; `Ctrl+O` in the terminal view; `engage --demo` | `session_cli.py`, `assess_cli.py`, `tui.py` |
+
+**Differences from the reference image.** The CPU, memory and disk chart is spend over time instead, because DroidReaver does not measure those. "Execution progress" is coverage of the expected areas, the only progress the records support, and it stays meaningful for a run without a step limit. The model is shown but cannot be switched during a run. The default port is 8765 because Burp and mitmproxy use 8080.
+
+**Known limits:** after a resume, a reloaded page shows the current run's activity only, like the terminal view. A message to an agent that is not running is stored but not read until something runs it again, and the page says so. Client-audience reports, finding reviews and budget changes stay in the terminal.
+
+Tests: `tests/test_web.py`. Also checked in Chromium with the demo and a mock-provider run. **Not tested:** a live model run, a real device, Windows, Firefox and Safari.
