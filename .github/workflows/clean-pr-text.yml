@@ -1,0 +1,36 @@
+name: Clean PR text
+
+# Edits made with the workflow's own token do not start another run, so this cannot loop.
+on:
+  pull_request:
+    types: [opened, edited, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clean-pr-text-${{ github.event.pull_request.number }}
+
+jobs:
+  clean:
+    name: Remove attribution lines
+    # A fork's token is read-only.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # Org policy: only Codeblin-owned Actions are allowed (no actions/checkout).
+      - name: Check out repository
+        run: |
+          git init .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch --depth=1 origin "$GITHUB_SHA"
+          git checkout --force FETCH_HEAD
+
+      - name: Clean the description
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: python3 .github/scripts/clean_pr_text.py
