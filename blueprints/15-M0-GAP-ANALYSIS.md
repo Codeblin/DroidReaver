@@ -1102,3 +1102,19 @@ sst reversed the operator-only choice on 2026-12-22. Ghidra is now in the agent-
 **Known limits:** an approved action runs in the agent that picks it up, so a long one (`native.investigate`) holds that agent until it ends. Workers wait too, so an undecided request can hold the root while it waits for them.
 
 Tests: `tests/test_approval_flow.py`. **Not tested:** a live model run, a real install during a run, and Windows.
+
+## 46. Workers go deep (on `feat/worker-depth`, not merged)
+
+**What went wrong.** In a live extended run (2026-12-22, 71 root steps, $0.90) both workers stopped mid-lead at 12 of 12 steps. The limit was fixed, the workers were not warned, and they got no last turn, so the root repeated their work itself.
+
+| Area | What changed |
+|---|---|
+| Worker step limit by depth: basic 20, extended 40, deep 60. A `delegate` call can still ask for fewer | `depth.py` (`worker_steps`), `session_cli.py` |
+| Any agent with at least 10 steps is told once, 5 steps before the end, to conclude its lead and record what it knows | `agent.py` (`_warn_steps_left`) |
+| At the step or budget limit, root and workers get up to 2 calls with recording tools only. They are not counted as steps at the step limit. A worker also lists its unfinished leads | `agent.py` (`_closing_turn`) |
+| After its first call a worker keeps enough of its allocation for one more call of the same size, so the closing call can be paid for | `budget.py` (`_allocation_problem`) |
+| A worker with more than 5 steps left cannot finish while it names follow-ups or has an assigned area recorded as partial, at most `max_finish_nudges` (3) times | `agent.py` (`_leads_block`) |
+
+**Known limits:** the gate acts on leads the worker names itself; it cannot see one the worker does not mention. More steps cost more, within the same budget allocation. Next: the root continues a stopped worker instead of doing its work (sst chose to enforce this, decision card 2026-12-22), and every medium or higher finding ends proven, tried or blocked.
+
+Tests: `tests/test_worker_depth.py`. **Not tested:** a live model run and Windows.

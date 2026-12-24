@@ -183,6 +183,8 @@ EMPTY_HANDED_MIN_EVIDENCE = 3
 # Below this a single- or few-area target can still finish solo without a nudge (e.g. basic depth = 4 areas).
 DELEGATION_NUDGE_MIN_AREAS = 5
 # Suggested severities worth pushing to a live exploit before finishing (the prove-it gate).
+STEPS_WARNING = 5  # an agent is told to consolidate when this many steps are left
+CLOSING_CALLS = 2  # recording-only calls an agent gets after its budget or steps run out
 HIGH_VALUE_SEVERITIES = frozenset({"medium", "high", "critical"})
 # Size allowance for a worker's task briefing when estimating what its calls cost.
 WORKER_BRIEFING_CHARS = 4000
@@ -633,7 +635,8 @@ DELEGATE_TOOL = ToolDef(
             "skills": {"type": "array", "items": {"type": "string"}, "description": "Skill IDs to suggest"},
             "context": {"type": "array", "items": {"type": "string"},
                         "description": f"Up to {MAX_CONTEXT_REFS} references the worker needs: i-..., a-..., o-..., f-... IDs"},
-            "max_steps": {"type": "integer", "description": "Model calls the worker may make"},
+            "max_steps": {"type": "integer", "description": "Model calls the worker may make. Leave it out for the "
+                                                             "full limit; set it only for a small, single check"},
             "budget_share_pct": {"type": "integer",
                                  "description": "Percent of the remaining work budget for this worker (default 25)"},
         },
@@ -691,7 +694,10 @@ WORKER_SYSTEM_PROMPT = SYSTEM_PROMPT.replace(
 ) + """
 - You work on one task given by the root agent. Stay within its objective and areas. You cannot delegate;
   suggest further work as follow_ups when you call finish.
-- Record coverage only for the areas assigned to you."""
+- Record coverage only for the areas assigned to you. The areas say where to start, not when you are done: go
+  deep on what matters. Follow each promising lead until it is proven, refuted or blocked for a reason you can
+  name, and use your steps for that.
+- Record an observation as soon as the evidence supports it, not at the end."""
 
 
 APPROVAL_RULES = """
@@ -971,6 +977,8 @@ class SupervisedAgent:
         self._workers_run = 0
         self._finish_nudges = 0  # consolidation refusals of finish so far (D-synthesis)
         self._delegation_nudges = 0  # refusals of finish steering an undelegated run to its workers (M5 soft gate)
+        self._lead_nudges = 0  # refusals of finish sending a worker back to the leads it left open
+        self._steps_warned = False
         self._prove_nudges = 0  # refusals of finish steering an unproven high-value finding to a live exploit
         self._gather_streak = 0  # read-only tool calls since the last consolidation action (D-synthesis)
         self._pool: ThreadPoolExecutor | None = None
@@ -1061,6 +1069,10 @@ class SupervisedAgent:
             return None, []
         parts.append("Then call finish.")
         return " ".join(parts), areas
+
+    def _leads_block(self) -> str | None:
+        """Why ``finish`` is refused because leads are left open, or None. Only workers have this gate."""
+        return None
 
     def _delegation_block(self) -> str | None:
         """Why ``finish`` is refused to steer an undelegated multi-area run to its workers, or None.
@@ -1374,6 +1386,11 @@ class SupervisedAgent:
                     self._finish_nudges += 1
                     self._event("agent.consolidation_nudge", "ok", areas=areas, nudge=self._finish_nudges)
                     return {"status": "refused", "error": block}, False
+                leads = self._leads_block()
+                if leads:
+                    self._lead_nudges += 1
+                    self._event("agent.leads_nudge", "ok", nudge=self._lead_nudges)
+                    return {"status": "refused", "error": leads}, False
                 deleg = self._delegation_block()
                 if deleg:
                     self._delegation_nudges += 1
@@ -1656,8 +1673,8 @@ class SupervisedAgent:
             self._pool = ThreadPoolExecutor(max_workers=self.parallel, thread_name_prefix="droidreaver-worker")
         try:
             reason, detail = self._loop(messages)
-            if reason is StopReason.BUDGET:
-                self._closing_turn(messages)
+            if reason in (StopReason.BUDGET, StopReason.MAX_STEPS):
+                self._closing_turn(messages, reason)
         except BaseException as e:
             self._event("agent.error", "error", error=f"{type(e).__name__}: {e}")
             self._shutdown_pool(f"run aborted: {type(e).__name__}")
@@ -1742,6 +1759,7 @@ class SupervisedAgent:
             if self._inject_decisions(messages):
                 idle = 0
             self._inject_instructions(messages)
+            self._warn_steps_left(messages)
             self._compact(messages)
             try:
                 response = self.model.complete(
@@ -2076,29 +2094,55 @@ class SupervisedAgent:
 
     # -- closing ---------------------------------------------------------------
 
-    def _closing_turn(self, messages: list[Message]) -> None:
-        """One call on the closing reserve to record what is left, then stop."""
-        messages.append(
-            Message(
-                Role.USER,
-                "The investigation budget is exhausted. Record any remaining well-supported observations, "
-                "findings, coverage statuses and open questions now, then call finish. No other tools are available.",
-            )
-        )
-        closing_defs = tuple(d for n, d in INTERNAL_TOOLS.items() if n != "load_skill")
-        try:
-            response = self.model.complete(
-                ModelRequest(tuple(messages), min(self.limits.max_output_tokens, 2048), closing_defs),
-                cancel=self.cancel,
-                purpose=Purpose.CLOSING,
-            )
-        except (LedgerError, SessionInactive, ProviderError) as e:
-            self._event("agent.closing_skipped", "skipped", reason=str(e))
+    def _closing_defs(self) -> tuple[ToolDef, ...]:
+        return tuple(d for n, d in INTERNAL_TOOLS.items() if n != "load_skill")
+
+    def _closing_turn(self, messages: list[Message], reason: StopReason) -> None:
+        """Let the agent record what it has before it stops: out of budget or out of steps.
+
+        Up to ``CLOSING_CALLS`` calls, because a finding can only cite an observation that was
+        recorded in an earlier turn. Only recording tools are offered.
+        """
+        why = "budget is exhausted" if reason is StopReason.BUDGET else "step limit is reached"
+        text = (f"The investigation {why}. Record any remaining well-supported observations, findings, coverage "
+                "statuses and open questions now, then call finish. No other tools are available.")
+        for _ in range(CLOSING_CALLS):
+            messages.append(Message(Role.USER, text + self._closing_hint()))
+            self._compact(messages)
+            try:
+                response = self.model.complete(
+                    ModelRequest(tuple(messages), min(self.limits.max_output_tokens, 2048), self._closing_defs()),
+                    cancel=self.cancel,
+                    purpose=Purpose.CLOSING,
+                )
+            except (LedgerError, SessionInactive, ProviderError) as e:
+                self._event("agent.closing_skipped", "skipped", reason=str(e))
+                return
+            if reason is StopReason.BUDGET:
+                self._result.steps += 1
+            messages.append(Message(Role.ASSISTANT, response.content, tool_calls=response.tool_calls))
+            self._record_reasoning(response)
+            for call in response.tool_calls:
+                payload, _made = self._dispatch(call, closing=True)
+                messages.append(self._tool_message(call, payload))
+            if not response.tool_calls or any(c.name == "finish" for c in response.tool_calls):
+                return
+            text = "Link what you just recorded into findings if it supports one, then call finish."
+
+    def _closing_hint(self) -> str:
+        return ""
+
+    def _warn_steps_left(self, messages: list[Message]) -> None:
+        """Say once that the steps are running out, while there is still time to consolidate."""
+        left = self.limits.max_steps - self._result.steps
+        if self._steps_warned or self.limits.max_steps < 2 * STEPS_WARNING or left > STEPS_WARNING:
             return
-        self._result.steps += 1
-        self._record_reasoning(response)
-        for call in response.tool_calls:
-            self._dispatch(call, closing=True)
+        self._steps_warned = True
+        self._event("agent.steps_warning", "ok", left=left)
+        messages.append(Message(Role.USER, (
+            f"You have {left} steps left. Bring the lead you are on to a conclusion, and record what you already "
+            "know now: observations with their evidence, findings, coverage and open questions. Do not start a new "
+            "lead.")))
 
     def _close(self, reason: StopReason, detail: str) -> RunResult:
         current = self.state.session().status
@@ -2198,6 +2242,39 @@ class WorkerAgent(SupervisedAgent):
             "a note). Then call finish."
         ), areas
 
+    def _leads_block(self) -> str | None:
+        """A worker with steps left follows its own leads instead of handing them back.
+
+        Its leads are what it says is still open: the follow-ups in this ``finish`` call and assigned
+        areas it recorded as partial. Bounded like the other gates, so it can never trap a worker.
+        """
+        left = self.limits.max_steps - self._result.steps
+        if (self.limits.max_finish_nudges <= 0 or self._lead_nudges >= self.limits.max_finish_nudges
+                or left <= STEPS_WARNING):
+            return None
+        current = self.state.coverage()
+        partial = [a for a in self.worker["areas"] or () if current.get(a, {}).get("status") == "partial"]
+        leads = [_clip(u, 200) for u in self._result.follow_ups]
+        if not leads and not partial:
+            return None
+        parts = [f"You still have {left} steps, and open leads."]
+        if leads:
+            parts.append("You named these follow-ups: " + "; ".join(leads) + ".")
+        if partial:
+            parts.append("These areas are only partly examined: " + ", ".join(partial) + ".")
+        parts.append(
+            "A recorded area is a starting point, not the end of the work. Take the most promising lead that is "
+            "within your objective and drive it to a conclusion: proven, refuted, or blocked with the exact reason. "
+            "Then call finish, keeping only follow-ups that are outside your objective or that you cannot do."
+        )
+        return " ".join(parts)
+
+    def _closing_defs(self) -> tuple[ToolDef, ...]:
+        return tuple(d for d in self.worker_defs() if d.name != "load_skill")
+
+    def _closing_hint(self) -> str:
+        return " List every lead you did not finish in follow_ups, precisely enough for someone else to continue."
+
     @staticmethod
     def worker_defs() -> tuple[ToolDef, ...]:
         return tuple(d for n, d in INTERNAL_TOOLS.items() if n != "finish") + (WORKER_FINISH_TOOL,)
@@ -2280,6 +2357,8 @@ class WorkerAgent(SupervisedAgent):
         messages: list[Message] = [Message(Role.SYSTEM, self._system_prompt()), Message(Role.USER, self._briefing())]
         try:
             reason, detail = self._loop(messages)
+            if reason in (StopReason.BUDGET, StopReason.MAX_STEPS):
+                self._closing_turn(messages, reason)
         except BaseException as e:
             self._end(StopReason.PROVIDER_ERROR, f"internal error: {type(e).__name__}")
             raise

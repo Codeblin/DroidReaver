@@ -908,6 +908,7 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             model = AccountedModel(state, provider, pricing=settings.pricing, mask_provider=mask_provider)
             agent = SupervisedAgent(state, model, cancel=cancel, skills=skills, limits=AgentLimits(
                 max_steps=max_steps, max_workers=max_workers, max_parallel_workers=max_parallel,
+                worker_max_steps=profile_for(state.session().depth).worker_steps,
                 max_finish_nudges=3, max_gather_streak=12))
             from droidreaver.assessment import tui
 
