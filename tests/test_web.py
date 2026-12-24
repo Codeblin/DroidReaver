@@ -392,7 +392,8 @@ def test_an_unattended_run_serves_nothing_unless_asked(env, tmp_path, monkeypatc
     _finish_script(script)
     r = _engage(apk, tmp_path / "b.md", "--web")
     assert r.exit_code == 0, r.output
-    assert len(opened) == 1 and opened[0] in r.output.replace("\n", "")
+    # The link is printed; the browser stays closed until the operator opens it.
+    assert "Web dashboard: http://127.0.0.1:" in r.output and not opened
 
 
 def test_a_named_port_that_is_taken_is_reported(env, tmp_path) -> None:

@@ -163,7 +163,7 @@ def _resolve_devices(devices: tuple[str, ...]) -> tuple[str, ...]:
               help="Mask secrets and personal data out of everything sent to the model provider (and the stored "
                    "transcript). Off by default: the agent reasons over the raw tool output.")
 @click.option("--web/--no-web", "web", default=None,
-              help="Serve the web dashboard for this run on 127.0.0.1 and open it "
+              help="Serve the web dashboard for this run on 127.0.0.1 and print its link "
                    "(default: on with the live view, off with --plain)")
 @click.option("--web-port", type=click.IntRange(1, 65535), default=None,
               help="Port for the web dashboard (default: 8765, or a free one when it is taken)")
@@ -221,8 +221,9 @@ def engage(
     prompt) unless --no-lab is given. Provider, model, budget and authorizer come
     from `droidreaver agent setup`; engage errors if the model is not set.
 
-    With the live view the run is also shown in the browser, on this machine only,
-    with the same controls and report downloads (--no-web turns it off).
+    With the live view the run can also be followed in the browser, on this machine
+    only, with the same controls and report downloads. Click the link in the view or
+    press Ctrl+O to open it (--no-web turns it off).
 
     A run that stops early (budget, steps, Ctrl+C) still gets a report; resume it
     with `droidreaver session run`.

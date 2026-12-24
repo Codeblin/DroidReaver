@@ -1162,7 +1162,7 @@ The browser view of a run, after sst's reference image (`design/web-dashboard-re
 | `--web/--no-web` and `--web-port` on `engage` and `session run`; `session dashboard`; `Ctrl+O` in the terminal view; `engage --demo` | `session_cli.py`, `assess_cli.py`, `tui.py` |
 | Findings page shows the report's own finding records, so the two cannot differ. It also shows the fields the PDF redesign adds (`agent_impact`, `agent_remediation`, `reproduction`, `excerpts`, `live_runs`) once that is merged; until then, steps to reproduce appear only where a proof of concept was recorded | `web.py` (`details`), `webui/app.js` (`findingBody`) |
 | Reports: download, password with a copy button, list of earlier reports. Email is a draft file (`.eml`, `X-Unsent`) or the system share window; DroidReaver has no mail account and sends nothing | `web.py` (`email_draft`, `stored_report`) |
-| The address in the terminal view is a line of its own; clicking it opens the page | `tui.py` (`WebLink`) |
+| The address in the terminal view is a line of its own; clicking it opens the page. A run does not open the browser by itself (sst's choice); `session dashboard` does, unless `--no-open` | `tui.py` (`WebLink`) |
 
 **Differences from the reference image.** The CPU, memory and disk chart is spend over time instead, because DroidReaver does not measure those. "Execution progress" is coverage of the expected areas, the only progress the records support, and it stays meaningful for a run without a step limit. The model is shown but cannot be switched during a run. The default port is 8765 because Burp and mitmproxy use 8080.
 

@@ -459,11 +459,11 @@ def session_watch(session_id: str | None, interval: float, once: bool) -> None:
 
 
 @contextmanager
-def web_dashboard(source: Any, *, enabled: bool, port: int | None = None, open_it: bool = True) -> Iterator[Any]:
+def web_dashboard(source: Any, *, enabled: bool, port: int | None = None, open_it: bool = False) -> Iterator[Any]:
     """Serve ``source`` (a session folder or a feed) in the browser; yields None when off.
 
     A dashboard on the default port that cannot start never stops a run; a port the
-    operator named must work.
+    operator named must work. A browser opens only with ``open_it``; a run prints the link.
     """
     if not enabled:
         yield None
@@ -823,7 +823,7 @@ def _agent_tools(state) -> list[str]:
               help="Mask secrets and personal data out of everything sent to the model provider (and the stored "
                    "transcript). Off by default: the agent reasons over the raw tool output.")
 @click.option("--web/--no-web", "web", default=None,
-              help="Serve the web dashboard for this run on 127.0.0.1 and open it "
+              help="Serve the web dashboard for this run on 127.0.0.1 and print its link "
                    "(default: on with the live view, off with --plain)")
 @click.option("--web-port", type=click.IntRange(1, 65535), default=None,
               help="Port for the web dashboard (default: 8765, or a free one when it is taken)")
@@ -852,9 +852,9 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
     workers, f findings (see `session watch --help`). `session watch` shows the
     same view from another terminal. Use --plain for a spinner only.
 
-    The same run is also shown in the browser, with the same controls, on a page
-    served on this machine only (--no-web turns it off; `session dashboard`
-    opens it for any session, also after the run).
+    The same run can be followed in the browser, with the same controls, on a page
+    served on this machine only. Click the printed link or press Ctrl+O to open it
+    (--no-web turns it off; `session dashboard` opens any session, also after the run).
 
     Instructions given with -i or -I are kept in the session for the agent and
     its workers, on this run and later ones. A file given again after a change
