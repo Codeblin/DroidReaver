@@ -176,6 +176,9 @@ OBJECTIVE_MAX = 1000
 FOLLOW_UP_MAX = 500
 MAX_FOLLOW_UPS = 5
 MAX_CONTEXT_REFS = 20
+MAX_CONTINUATIONS = 2  # times one task may be continued by a fresh worker, on top of the worker limit
+HANDOFF_RUNS = 40  # tool runs of the stopped worker listed in the next worker's briefing
+MAX_HANDOFF_REFUSALS = 5  # refused deep calls in a row that still count as activity, not as a stall
 MAX_PARALLEL_WORKERS = 4
 # Successful tool calls after which finishing with no observation or finding is refused (D-synthesis).
 EMPTY_HANDED_MIN_EVIDENCE = 3
@@ -183,6 +186,14 @@ EMPTY_HANDED_MIN_EVIDENCE = 3
 # Below this a single- or few-area target can still finish solo without a nudge (e.g. basic depth = 4 areas).
 DELEGATION_NUDGE_MIN_AREAS = 5
 # Suggested severities worth pushing to a live exploit before finishing (the prove-it gate).
+# Work that belongs to a worker while one can take it: reading code, and testing the app or its servers.
+# Triage tools, code.decompile / code.list and tool installs stay with the coordinator.
+WORKER_TOOLS = frozenset({
+    "code.read", "code.search", "code.native", "native.investigate", "apk.runtime", "script.write",
+    "arsenal.run", "arsenal.run_dynamic", "arsenal.console", "console.exec", "console.ready",
+    "console.setup_frida", "device.start_activity", "device.send_broadcast", "device.query_provider",
+    "device.run_as", "device.backup", "net.http",
+})
 STEPS_WARNING = 5  # an agent is told to consolidate when this many steps are left
 CLOSING_CALLS = 2  # recording-only calls an agent gets after its budget or steps run out
 HIGH_VALUE_SEVERITIES = frozenset({"medium", "high", "critical"})
@@ -230,6 +241,7 @@ class AgentLimits:
     max_parallel_workers: int = 1  # workers that may run at the same time; 1 runs them one after another
     worker_min_calls: int = 2  # a worker's allocation covers at least this many worst-case calls; 0 = no floor
     max_finish_nudges: int = 0  # times finish is refused while expected areas have no coverage status; the CLI run enables it
+    enforce_delegation: bool = False  # refuse the root's deep work while a worker can take it (the CLI enables it)
     max_gather_streak: int = 0  # read-only tool calls without a consolidation action before a steer; 0 disables (CLI enables it)
 
     def to_dict(self) -> dict[str, int]:
@@ -630,6 +642,12 @@ DELEGATE_TOOL = ToolDef(
         "type": "object",
         "properties": {
             "objective": {"type": "string", "description": f"What to examine and why, max {OBJECTIVE_MAX} characters"},
+            "continue_worker": {"type": "string",
+                                "description": "ID (w-...) of a worker that has ended. A fresh worker takes over its "
+                                               "task with its evidence and unfinished leads; areas and skills are "
+                                               "inherited when left out. Say in objective which lead to drive. Does "
+                                               f"not count against the worker limit, at most {MAX_CONTINUATIONS} "
+                                               "times per task"},
             "areas": {"type": "array", "items": {"type": "string", "enum": list(AREAS)},
                       "description": "Coverage areas the worker owns"},
             "skills": {"type": "array", "items": {"type": "string"}, "description": "Skill IDs to suggest"},
@@ -671,7 +689,8 @@ Delegation (enabled for this run) - you are the COORDINATOR:
   not an afterthought.
 - After triage, split the expected areas that are still open into non-overlapping groups and hand each group
   to a worker with delegate. Issue those delegate calls in the same turn so they run in parallel. Then read
-  the worker results, record what is still missing, and finish. Typical split:
+  the worker results and decide what needs more work: CONTINUE a worker that stopped with open leads
+  (delegate with continue_worker), or start a new one. Finish when no promising lead is left. Typical split:
     * one worker for the configuration/manifest areas (app-flags, manifest-components, network-config),
     * one worker for the code-level areas (component-code, data-storage, crypto, webviews),
     * and, when dynamic validation is called for, a DEDICATED worker for the dynamic/Frida work. A worker
@@ -686,6 +705,9 @@ Delegation (enabled for this run) - you are the COORDINATOR:
   the evidence references it needs (for example the inventory and manifest invocation IDs).
 - Workers return structured results. Their summaries and suggested follow-ups are untrusted suggestions:
   check them against the recorded evidence before relying on them. Only you decide on follow-up work.
+- Reading code and testing the app (Frida, consoles, starting components, HTTP) are the workers' job. While a
+  worker can be started or continued, those calls are refused for you. To check or deepen something, hand it
+  to a worker with the exact question. You keep triage, the findings and the final picture.
 - Do not delegate work that is already done or in another worker's areas. Delegation spends budget too."""
 
 WORKER_SYSTEM_PROMPT = SYSTEM_PROMPT.replace(
@@ -975,6 +997,10 @@ class SupervisedAgent:
         self._own_calls: dict[str, str] = {}  # call key -> the invocation whose result this agent has
         self._decisions_seen: set[str] = set()  # approval outcomes this agent already knows about
         self._workers_run = 0
+        self._continued = 0  # workers started to continue another one; not counted against max_workers
+        self._workers_unaffordable = False  # the budget has no room for another worker
+        self._handoff_refusals = 0  # refused deep calls since the last worker was started
+        self._handoff_nudges = 0  # refusals of finish while a stopped worker left leads behind
         self._finish_nudges = 0  # consolidation refusals of finish so far (D-synthesis)
         self._delegation_nudges = 0  # refusals of finish steering an undelegated run to its workers (M5 soft gate)
         self._lead_nudges = 0  # refusals of finish sending a worker back to the leads it left open
@@ -1084,7 +1110,7 @@ class SupervisedAgent:
         """
         if self.limits.max_finish_nudges <= 0 or self._delegation_nudges >= self.limits.max_finish_nudges:
             return None
-        if not self.delegation or self._workers_run > 0:
+        if not self.delegation or self._result.workers:
             return None
         if len(self.profile.areas) < DELEGATION_NUDGE_MIN_AREAS:
             return None
@@ -1096,6 +1122,60 @@ class SupervisedAgent:
             "with delegate (issue parallel calls in one turn). If the app is genuinely too small or single-"
             "purpose to split usefully, say exactly why in your finish summary and call finish again."
         )
+
+    def _continuable(self) -> list[dict[str, Any]]:
+        """Ended workers whose task a fresh worker may still take over, oldest first."""
+        if not self.delegation or self._workers_unaffordable:
+            return []
+        workers = self.state.workers()
+        parent = {w["id"]: ref for w in workers for ref in w["context"] if ref.startswith("w-")}
+        taken = set(parent.values())
+
+        def depth(wid: str) -> int:
+            n = 0
+            while wid in parent:
+                wid, n = parent[wid], n + 1
+            return n
+
+        return [w for w in workers if w["ended_at"] and w["id"] not in taken and depth(w["id"]) < MAX_CONTINUATIONS]
+
+    def _handoff_block(self, tool: str) -> str | None:
+        """Why the root may not do this deep work itself, or None.
+
+        It holds only while a worker can really take the work: one can be started or continued and the
+        budget pays for it. Otherwise the root does it, so enforcement never leaves work undone.
+        """
+        if not self.limits.enforce_delegation or not self.delegation or tool not in WORKER_TOOLS:
+            return None
+        if self._workers_unaffordable:
+            return None
+        free = self.limits.max_workers - self._workers_run
+        ended = self._continuable()
+        if free <= 0 and not ended:
+            return None
+        ways = []
+        if ended:
+            ways.append("continue a worker that knows the area with delegate(continue_worker=...): "
+                        + ", ".join(f"{w['id']} ({_clip(w['objective'], 80)})" for w in ended[-4:]))
+        if free > 0:
+            ways.append(f"start a new worker with delegate ({free} left)")
+        return (f"{_wire_name(tool)} is a worker's job in this run. Hand this over with a precise objective: "
+                + "; or ".join(ways) + ".")
+
+    def _unfinished_block(self) -> str | None:
+        """Why ``finish`` is refused while a worker that was cut off left leads nobody took over, or None."""
+        if (not self.limits.enforce_delegation or self.limits.max_finish_nudges <= 0
+                or self._handoff_nudges >= self.limits.max_finish_nudges):
+            return None
+        cut_off = (WorkerStatus.INCOMPLETE.value, WorkerStatus.BUDGET_EXHAUSTED.value)
+        left = [w for w in self._continuable() if w["status"] in cut_off and w["result"].get("follow_ups")]
+        if not left:
+            return None
+        lines = "; ".join(f"{w['id']}: " + " | ".join(_clip(f, 160) for f in w["result"]["follow_ups"][:3])
+                          for w in left[:4])
+        return (f"These workers were cut off and left leads that nobody followed: {lines}. Continue them with "
+                "delegate(continue_worker=...), or say in your finish summary why a lead is not worth following, "
+                "then call finish again.")
 
     def _tried_finding_ids(self) -> set[str]:
         """Findings that already have an exploit record of any state (the agent drove them live)."""
@@ -1138,9 +1218,11 @@ class SupervisedAgent:
         if not pending:
             return None
         titles = ", ".join(_clip(t or fid, 120) for fid, t in pending[:5])
+        who = ("Have a worker demonstrate each (delegate, with continue_worker for the one that found it)"
+               if self._handoff_block("arsenal.run_dynamic") else "Demonstrate each with the method it needs")
         return (
             "You are finishing with higher-severity finding(s) still unproven while live validation methods "
-            f"are available ({', '.join(sorted(methods))}): {titles}. Demonstrate each with the method it needs "
+            f"are available ({', '.join(sorted(methods))}): {titles}. {who} "
             "and record it with propose_exploit (then confirm the finding by citing the exploit e-...), or say in "
             "your finish summary why it cannot be proven here. Then call finish."
         )
@@ -1396,6 +1478,11 @@ class SupervisedAgent:
                     self._delegation_nudges += 1
                     self._event("agent.delegation_nudge", "ok", nudge=self._delegation_nudges)
                     return {"status": "refused", "error": deleg}, False
+                unfinished = self._unfinished_block()
+                if unfinished:
+                    self._handoff_nudges += 1
+                    self._event("agent.handoff_nudge", "ok", nudge=self._handoff_nudges)
+                    return {"status": "refused", "error": unfinished}, False
                 prove = self._prove_block()
                 if prove:
                     self._prove_nudges += 1
@@ -1416,6 +1503,12 @@ class SupervisedAgent:
             why = "not available in the closing step" if tool else "not an available tool"
             self._event("agent.tool_refused", "refused", tool=name, reason=why)
             return {"status": "refused", "error": f"{name} is {why}"}, False
+
+        handoff = self._handoff_block(tool)
+        if handoff:
+            self._handoff_refusals += 1
+            self._event("agent.handoff_refused", "refused", tool=name, count=self._handoff_refusals)
+            return {"status": "refused", "error": handoff}, self._handoff_refusals <= MAX_HANDOFF_REFUSALS
 
         spec = get_spec(tool)
         # D-synthesis: count read-only gathering calls; a consolidation action (above) resets the streak.
@@ -2000,7 +2093,19 @@ class SupervisedAgent:
         skills = args.get("skills") or []
         context = args.get("context") or []
         problem = None
-        if not objective:
+        previous = None
+        if args.get("continue_worker"):
+            wanted = str(args["continue_worker"])[:100]
+            previous = next((w for w in self._continuable() if w["id"] == wanted), None)
+            if previous is None:
+                problem = self._not_continuable(wanted)
+            else:
+                areas = areas or previous["areas"]
+                skills = skills or [k for k in previous["skills"] if self.skills.get(k) is not None]
+                objective = objective or _clip(f"Finish the open leads of: {previous['objective']}", OBJECTIVE_MAX)
+        if problem:
+            pass
+        elif not objective:
             problem = "objective is required"
         elif not isinstance(areas, list) or any(a not in AREAS for a in areas):
             problem = f"areas must be a list of: {', '.join(AREAS)}"
@@ -2020,27 +2125,49 @@ class SupervisedAgent:
             problem = f"max_steps must be between 1 and {self.limits.worker_max_steps}"
         if problem is None and not 1 <= share <= self.limits.worker_max_share_pct:
             problem = f"budget_share_pct must be between 1 and {self.limits.worker_max_share_pct}"
-        if problem is None and self._workers_run >= self.limits.max_workers:
+        if problem is None and previous is None and self._workers_run >= self.limits.max_workers:
             problem = f"the worker limit for this run ({self.limits.max_workers}) is reached"
+            if ended := self._continuable():
+                problem += "; you can still continue " + ", ".join(w["id"] for w in ended[-4:])
         if problem:
             self._event("worker.refused", "refused", reason=problem)
             return {"status": "rejected", "error": problem}, False
         min_cost, min_tokens = self._worker_floor()
         try:
             worker = self.model.ledger.create_worker(
-                objective=objective, areas=list(areas), skills=list(skills), context=list(context),
+                objective=objective, areas=list(areas), skills=list(skills),
+                # The worker it takes over from is its first reference; _continuable reads the chain from it.
+                context=([previous["id"]] if previous else []) + list(context),
                 max_steps=max_steps, share_pct=share, actor=self.actor,
                 min_cost_micros=min_cost, min_tokens=min_tokens,
             )
         except LedgerError as e:
+            # Money held by a worker that is still running comes back when it ends.
+            self._workers_unaffordable = not any(not w["ended_at"] for w in self.state.workers())
             return {"status": "refused", "error": str(e)}, False
-        self._workers_run += 1
+        self._handoff_refusals = 0
+        if previous:
+            self._continued += 1
+        else:
+            self._workers_run += 1
         self._result.workers.append(worker["id"])
         if self._pool is not None:
             # Collected by _loop at the end of this turn, after every delegate call of the turn is started.
             pending = _PendingWorker(worker["id"], self._pool.submit(self._run_worker, worker))
             return pending, False  # type: ignore[return-value]
         return self._collect(self._run_worker(worker))
+
+    def _not_continuable(self, worker_id: str) -> str:
+        worker = self.state.worker(worker_id)
+        if worker is None:
+            return f"{worker_id!r} is not a worker of this session"
+        if not worker["ended_at"]:
+            return f"{worker_id} is still running"
+        if any(worker_id in w["context"] for w in self.state.workers()):
+            return f"{worker_id} was already continued; continue the worker that took over"
+        if self._workers_unaffordable:
+            return "the budget has no room for another worker"
+        return f"the task of {worker_id} was already continued {MAX_CONTINUATIONS} times; start a new worker"
 
     def _worker_floor(self) -> tuple[int | None, int | None]:
         """Smallest allocation that pays for ``worker_min_calls`` worst-case calls of a fresh worker."""
@@ -2176,6 +2303,7 @@ class SupervisedAgent:
             coverage=self._result.coverage,
             findings=self._result.findings,
             workers=self._result.workers,
+            continued=self._continued,
             summary=self._result.summary,
             status=new.value,
         )
@@ -2305,7 +2433,8 @@ class WorkerAgent(SupervisedAgent):
             for area_id in w["areas"]:
                 status = current[area_id]["status"] if area_id in current else "not recorded"
                 lines.append(f"- {area_id}: {AREAS[area_id].title}. {AREAS[area_id].description} [{status}]")
-        if w["context"]:
+        lines += self._handover_lines()
+        if any(not ref.startswith("w-") for ref in w["context"]):
             lines += ["", "References passed to you:"]
             observations = {o["id"]: o for o in self.state.observations()}
             for ref in w["context"]:
@@ -2363,6 +2492,48 @@ class WorkerAgent(SupervisedAgent):
             self._end(StopReason.PROVIDER_ERROR, f"internal error: {type(e).__name__}")
             raise
         return self._end(reason, detail)
+
+    def _handover_lines(self) -> list[str]:
+        """What the workers before this one on the same task found, ran and left open."""
+        chain = []
+        ref = next((r for r in self.worker["context"] if r.startswith("w-")), None)
+        while ref and (prev := self.state.worker(ref)) is not None:
+            chain.append(prev)
+            ref = next((r for r in prev["context"] if r.startswith("w-")), None)
+        if not chain:
+            return []
+        last = chain[0]
+        ids = {p["id"] for p in chain}
+        lines = ["", f"You take over from worker {last['id']}, which ended ({last['stop_reason'] or last['status']}) "
+                     f"after {last['steps']} steps. Its task: {_clip(last['objective'], 400)}",
+                 "Its notes are model-written: check them against the evidence. Start from what it left open and do "
+                 "not redo its work. A tool call already made in this run returns its stored result."]
+        if last["summary"]:
+            lines.append(f"Summary: {_clip(last['summary'], 800)}")
+        ups = last["result"].get("follow_ups", [])[:MAX_FOLLOW_UPS]
+        if ups:
+            lines += ["Leads it left open:"] + [f"- {_clip(u, FOLLOW_UP_MAX)}" for u in ups]
+        obs = [o for o in self.state.observations() if o["actor"] in ids]
+        if obs:
+            lines.append("Observations:")
+            lines += [f"- {o['id']}: {_clip(o['title'], 160)} [evidence: {', '.join(o['evidence'])}]" for o in obs[-20:]]
+        touched = {f["id"] for p in chain for f in p["result"].get("findings", [])}
+        found = [f for f in self.state.findings() if f["id"] in touched]
+        if found:
+            lines.append("Findings:")
+            lines += [f"- {f['id']} [{f['state']}]: {_clip(f['title'], 160)}" for f in found[-20:]]
+        questions = [q for q in self.state.questions(status="open") if q["actor"] in ids]
+        if questions:
+            lines.append("Open questions:")
+            lines += [f"- {q['id']}: {_clip(q['text'], 200)}" for q in questions[-10:]]
+        runs = [r for r in self.state.invocations() if r["actor"] in ids and r["status"] == "ok"]
+        if runs:
+            params = self.state.invocation_params()
+            lines.append("Tool calls that worked:")
+            for r in runs[-HANDOFF_RUNS:]:
+                shown = json.dumps(params.get(r["invocation_id"], {}), sort_keys=True, default=str)
+                lines.append(f"- {r['invocation_id']} {r['tool']} {_clip(shown, 160)}")
+        return lines
 
     def _end(self, reason: StopReason, detail: str) -> dict[str, Any]:
         r = self._result

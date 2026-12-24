@@ -1115,6 +1115,21 @@ Tests: `tests/test_approval_flow.py`. **Not tested:** a live model run, a real i
 | After its first call a worker keeps enough of its allocation for one more call of the same size, so the closing call can be paid for | `budget.py` (`_allocation_problem`) |
 | A worker with more than 5 steps left cannot finish while it names follow-ups or has an assigned area recorded as partial, at most `max_finish_nudges` (3) times | `agent.py` (`_leads_block`) |
 
-**Known limits:** the gate acts on leads the worker names itself; it cannot see one the worker does not mention. More steps cost more, within the same budget allocation. Next: the root continues a stopped worker instead of doing its work (sst chose to enforce this, decision card 2026-12-22), and every medium or higher finding ends proven, tried or blocked.
+**Known limits:** the gate acts on leads the worker names itself; it cannot see one the worker does not mention. More steps cost more, within the same budget allocation. §47 lets the root continue a stopped worker.
 
 Tests: `tests/test_worker_depth.py`. **Not tested:** a live model run and Windows.
+
+## 47. The root hands deep work to workers (on `feat/continue-workers`, not merged)
+
+**What went wrong.** In the same run as §46 the root did the dynamic analysis itself after both workers stopped. It could not continue a stopped worker, and the instruction to delegate was only advice. sst chose to enforce it (decision card 2026-12-22).
+
+| Area | What changed |
+|---|---|
+| The root's calls to the tools in `WORKER_TOOLS` (code reading, native investigation, consoles, Frida, component starts, HTTP) are refused while a worker can be started or continued. Triage tools, decompiling, listing code and tool installs stay with the root | `agent.py` (`_handoff_block`), `session_cli.py` (`enforce_delegation`) |
+| The root may do the work itself when workers are off, the limit is used and nobody can be continued, or the budget has no room for a worker | `agent.py` (`_handoff_block`) |
+| `delegate(continue_worker=...)` starts a fresh worker on the task of one that ended. Its briefing has the summary, leads, observations, findings, open questions and last 40 successful tool calls. At most 2 times per task, on top of `--workers` | `agent.py` (`_continuable`, `_handover_lines`) |
+| `finish` is refused, at most 3 times, while a worker that was cut off left leads nobody took over | `agent.py` (`_unfinished_block`) |
+
+**Known limits:** a continued worker gets references, not the earlier conversation, so it may read a file again. The first 5 refused calls in a row count as activity; after that the normal stall limit applies, so a model that never delegates ends as `no-progress`. A `--workers 3` run can start up to 9 workers in total, each within the session budget.
+
+Tests: `tests/test_worker_handoff.py`. **Not tested:** a live model run and Windows.
