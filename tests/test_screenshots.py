@@ -331,3 +331,14 @@ def test_pictures_reach_every_layout_and_stay_out_of_a_client_report(state, devi
     assert image not in render("html", *client).decode() and not docx_has_it(render("docx", *client))
     assert image in render("html", *client, "--pictures").decode()
     assert docx_has_it(render("docx", *client, "--pictures"))
+
+
+def test_reports_from_the_web_dashboard_have_the_pictures_unless_redacted(state, device) -> None:
+    import base64
+
+    from droidreaver.assessment.web import build_report_file
+
+    _finding(state, [_list(state)], [shoot(state).invocation_id])
+    image = base64.b64encode(device.png)
+    assert image in build_report_file(state.dir, "html", False)[0]
+    assert image not in build_report_file(state.dir, "html", True)[0]

@@ -185,6 +185,19 @@ The report is separate from provider egress. An internal report (what `engage` p
 - The report is unredacted by default; at the close of an `engage` run you are asked whether to redact it. Redact when you will share it beyond the people allowed to see raw findings.
 - Keep API keys in the environment, not in `droidreaver.toml` or shell history files that are synced or committed.
 
+## Web Dashboard
+
+`engage` and `session run` with a live view, and `session dashboard`, serve a page with live engagement data and controls (message, approve, deny, pause, stop, make a report). The server (`droidreaver/assessment/web.py`, Python standard library) is limited as follows:
+
+- It listens on `127.0.0.1` only and has no option to listen elsewhere. It stops when the view or command closes.
+- Every request needs a cookie that only the link printed in the terminal sets (a random key per start; `HttpOnly`, `SameSite=Strict`). Requests with another `Host` name are refused (DNS rebinding), and actions need a same-origin POST with a custom header.
+- The page loads no outside files, and its Content-Security-Policy blocks inline and foreign scripts. Text from the model or the APK is sent as JSON and inserted as text, never as HTML.
+- Actions go through the same records as the terminal keys and are logged as operator events. Approving is per request; the page shows the full request.
+
+Limits: the traffic is plain http on the loopback interface, so an administrator or a process running as you can read it. The link gives full control of the session view, so do not share it; it ends up in the terminal scrollback and may be kept in the browser history until the server stops, after which it is useless. Reports are kept in memory for download, and like `session report` each one is also stored in the session folder. A locked PDF's password is stored in the session, as with `engage`, and the Reports page shows it, also for reports made earlier.
+
+DroidReaver sends no email. The Email button makes a draft file with the report attached, or opens the system's share window where the browser has one; you send it from your own mail program, and the report then leaves the machine through that program. The draft never contains the password. A report without a password can be read by anyone who gets the email.
+
 ## MCP Clients
 
 `droidreaver mcp serve [SESSION]` exposes one session to an MCP client (for example Claude Code or Claude Desktop) over stdio. It opens no network port; the client launches it as a subprocess. It is read-only by construction:

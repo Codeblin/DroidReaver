@@ -264,6 +264,12 @@ def _header_renderable(snap: dict[str, Any]):
     return Group(row1, info)
 
 
+def _web_link_renderable(address: str):
+    from rich.text import Text
+
+    return Text.assemble(("Web dashboard: ", MUTED), (address, f"underline {BLUE}"), ("   click here or press Ctrl+O", MUTED))
+
+
 def _agent_card_renderable(ag: dict[str, Any], *, selected: bool = False):
     """The content of one sidebar card: id, responsibility, status, progress, task."""
     from rich.console import Group
@@ -588,6 +594,12 @@ if HAVE_TEXTUAL:
     class AppHeader(Static):
         """Top bar: product/version, target, device, model and orchestration status."""
 
+    class WebLink(Static):
+        """The web dashboard's address; a click anywhere on the line opens it."""
+
+        def on_click(self) -> None:
+            self.app.action_open_web()
+
     class AgentRow(Static):
         """One selectable agent card in the sidebar."""
 
@@ -776,6 +788,7 @@ if HAVE_TEXTUAL:
             Binding("ctrl+p", "pause", "Pause", priority=True),
             Binding("ctrl+s", "stop", "Stop", priority=True),
             Binding("ctrl+f", "toggle_findings", "Findings", priority=True),
+            Binding("ctrl+o", "open_web", "Open in browser", priority=True),
             Binding("ctrl+q", "quit_view", "Quit", priority=True),
         ]
 
@@ -789,8 +802,9 @@ if HAVE_TEXTUAL:
 
         def __init__(self, source: Any, *, worker: Optional[Callable[[], Any]] = None,
                      cancel: Any = None, close_when_worker_done: bool = True,
-                     stop_event: Any = None, poll_interval: float = 0.4) -> None:
+                     stop_event: Any = None, poll_interval: float = 0.4, web: Any = None) -> None:
             super().__init__()
+            self._web = web  # the web.Dashboard serving this run, or None
             self.source = source
             self._worker = worker
             self._cancel = cancel
@@ -814,6 +828,8 @@ if HAVE_TEXTUAL:
 
         def compose(self) -> ComposeResult:
             yield AppHeader(id="appheader")
+            if self._web is not None:
+                yield WebLink(_web_link_renderable(self._web.address), id="weblink")
             yield Static(id="approval-banner")
             with Horizontal(id="body"):
                 with Vertical(id="sidebar"):
@@ -1248,6 +1264,16 @@ if HAVE_TEXTUAL:
             except Exception as e:  # noqa: BLE001
                 self.notify(f"could not stop: {e}", severity="error", timeout=4)
 
+        def check_action(self, action: str, parameters: tuple[object, ...]) -> Optional[bool]:
+            return False if action == "open_web" and self._web is None else True  # hides the key
+
+        def action_open_web(self) -> None:
+            from droidreaver.assessment.web import open_browser
+
+            if self._web is not None and not open_browser(self._web.url):
+                # Over SSH or without a display: show the link, which signs a browser in.
+                self.notify(f"Open this link in a browser on this machine: {self._web.url}", timeout=30)
+
         def action_quit_view(self) -> None:
             if self._worker_running and self._cancel is not None:
                 self._quit_requested = True
@@ -1277,7 +1303,7 @@ if HAVE_TEXTUAL:
 # -- entry points ----------------------------------------------------------------------
 
 
-def run_session(session_dir: Any, *, worker: Callable[[], Any], cancel: Any = None) -> Any:
+def run_session(session_dir: Any, *, worker: Callable[[], Any], cancel: Any = None, web: Any = None) -> Any:
     """Run the engage view for a live session; ``worker`` runs the agent on a thread.
 
     Returns whatever ``worker`` returned (the run result); re-raises a worker error.
@@ -1286,7 +1312,7 @@ def run_session(session_dir: Any, *, worker: Callable[[], Any], cancel: Any = No
     try:
         # The view stays open after the run finishes so the operator has time to inspect
         # the whole process and the findings; they close it themselves with Ctrl+Q.
-        app = EngageApp(source, worker=worker, cancel=cancel, close_when_worker_done=False)
+        app = EngageApp(source, worker=worker, cancel=cancel, close_when_worker_done=False, web=web)
         # Mouse clicks and wheel scrolling stay on; the custom driver (see EngageApp.get_driver_class)
         # drops only motion tracking so terminals that echo it back can't flood the view. PgUp/PgDn
         # scroll from the keyboard as well.
@@ -1304,7 +1330,8 @@ def run_session(session_dir: Any, *, worker: Callable[[], Any], cancel: Any = No
         source.close()
 
 
-def run_demo(world: Any, *, script: Callable[[], Any], stop_event: Any = None) -> None:
+def run_demo(world: Any, *, script: Callable[[], Any], stop_event: Any = None, web: Any = None) -> None:
     """Run the engage view over the scripted demo world; ``script`` advances it on a thread."""
-    app = EngageApp(world, worker=script, cancel=None, close_when_worker_done=False, stop_event=stop_event)
+    app = EngageApp(world, worker=script, cancel=None, close_when_worker_done=False, stop_event=stop_event,
+                    web=web)
     app.run()

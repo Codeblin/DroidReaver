@@ -1149,7 +1149,7 @@ Tests: `tests/test_worker_handoff.py`. **Not tested:** a live model run and Wind
 
 Tests: `tests/test_finding_outcomes.py`. **Not tested:** a live model run and Windows.
 
-## 49. Reports a developer can act on (on `claude/project-thread-s1wu3v`, not merged)
+## 49. Reports a developer can act on (#87)
 
 **What went wrong.** The PDF was plain text and tables: no figures, no code, columns too narrow to read, near-empty pages. Every finding said "Not described" and "Not provided" for impact and remediation, because only the tester could write them.
 
@@ -1165,7 +1165,28 @@ Tests: `tests/test_finding_outcomes.py`. **Not tested:** a live model run and Wi
 
 Tests: `tests/test_report_layout.py`. **Not tested:** a live model run, Windows, and Microsoft Word (the DOCX was opened in LibreOffice).
 
-## 50. Pictures as report evidence (on `feat/screenshot-evidence`, not merged)
+## 50. Web dashboard, M9.7 (#88, not merged)
+
+The browser view of a run, after sst's reference image (`design/web-dashboard-reference.png` in the project files) and blueprint 16 §3.11.
+
+| Area | What changed |
+|---|---|
+| Local server on the standard library: static page, server-sent events, POST actions. One database connection behind a lock, read at most every 0.7 s however many tabs are open; a tab gets the state when it changes and only new conversation entries | `web.py` (`Dashboard`, `SessionFeed`, `build_view`) |
+| Access: loopback only, per-start key in the link, `HttpOnly` cookie, `Host` and `Origin` checks, strict CSP. See `THREAT_MODEL.md` | `web.py` (`_Handler`) |
+| Pages: Dashboard, Agents (each agent's messages, or the full log), Findings, Reports, Device, Settings (read-only), dark and light | `webui/` |
+| Conversation entries are classified by the terminal view's own code, so both views agree | `web.py`, `tui.py` (`_classify`) |
+| `--web/--no-web` and `--web-port` on `engage` and `session run`; `session dashboard`; `Ctrl+O` in the terminal view; `engage --demo` | `session_cli.py`, `assess_cli.py`, `tui.py` |
+| Findings page shows the report's own finding records, so the two cannot differ. This includes the agent's write-up from §49 (`agent_impact`, `agent_remediation`, `reproduction`, `excerpts`, `live_runs`); findings from older sessions have no steps unless a proof of concept was recorded | `web.py` (`details`), `webui/app.js` (`findingBody`) |
+| Reports: download, password with a copy button, list of earlier reports. Email is a draft file (`.eml`, `X-Unsent`) or the system share window; DroidReaver has no mail account and sends nothing | `web.py` (`email_draft`, `stored_report`) |
+| The address in the terminal view is a line of its own; clicking it opens the page. A run does not open the browser by itself (sst's choice); `session dashboard` does, unless `--no-open` | `tui.py` (`WebLink`) |
+
+**Differences from the reference image.** The CPU, memory and disk chart is spend over time instead, because DroidReaver does not measure those. "Execution progress" is coverage of the expected areas, the only progress the records support, and it stays meaningful for a run without a step limit. The model is shown but cannot be switched during a run. The default port is 8765 because Burp and mitmproxy use 8080.
+
+**Known limits:** after a resume, a reloaded page shows the current run's activity only, like the terminal view. A message to an agent that is not running is stored but not read until something runs it again, and the page says so. Client-audience reports, finding reviews and budget changes stay in the terminal.
+
+Tests: `tests/test_web.py`. Also checked in Chromium with the demo and a mock-provider run. PDF, locked PDF and Markdown downloads and the email draft were made from the page there. **Not tested:** a live model run, a real device, Windows, Firefox and Safari, opening the draft in a mail program, and the share window.
+
+## 51. Pictures as report evidence (on `feat/screenshot-evidence`, not merged)
 
 sst asked on 2026-12-24 for agents to take pictures of the device as evidence, behind a flag.
 
@@ -1175,7 +1196,7 @@ sst asked on 2026-12-24 for agents to take pictures of the device as evidence, b
 | The `screenshot` verb of `console.exec` is removed, so there is one way to take a picture and it is opt-in | `adapters/console_bridge.py` |
 | The agent cannot see a picture (the providers are text only), so a finding cannot be confirmed by pictures alone and the report labels every caption as unseen | `store.py` (`_check_finding_rules`), `report.py` |
 | Each finding in the report has `pictures`: the ones it, or an observation it links, cites. The image bytes are loaded separately and only when the file still matches its hash | `report.py` (`_pictures`, `load_pictures`) |
-| Client and redacted reports leave pictures out unless the operator passes `--pictures` | `report.py` (`choose_pictures`), `session_cli.py`, `assess_cli.py` |
+| Client and redacted reports leave pictures out unless the operator passes `--pictures` | `report.py` (`choose_pictures`), `session_cli.py`, `assess_cli.py`, `web.py` |
 
 The report layout of §49 draws them. No change to the database schema.
 
