@@ -1109,7 +1109,7 @@ Tests: `tests/test_approval_flow.py`. **Not tested:** a live model run, a real i
 
 | Area | What changed |
 |---|---|
-| (Removed in §50) Worker step limit by depth: basic 20, extended 40, deep 60. A `delegate` call can still ask for fewer | `depth.py` (`worker_steps`), `session_cli.py` |
+| (Removed in §52) Worker step limit by depth: basic 20, extended 40, deep 60. A `delegate` call can still ask for fewer | `depth.py` (`worker_steps`), `session_cli.py` |
 | Any agent with at least 10 steps is told once, 5 steps before the end, to conclude its lead and record what it knows | `agent.py` (`_warn_steps_left`) |
 | At the step or budget limit, root and workers get up to 2 calls with recording tools only. They are not counted as steps at the step limit. A worker also lists its unfinished leads | `agent.py` (`_closing_turn`) |
 | After its first call a worker keeps enough of its allocation for one more call of the same size, so the closing call can be paid for | `budget.py` (`_allocation_problem`) |
@@ -1182,11 +1182,29 @@ The browser view of a run, after sst's reference image (`design/web-dashboard-re
 
 **Differences from the reference image.** The CPU, memory and disk chart is spend over time instead, because DroidReaver does not measure those. "Execution progress" is coverage of the expected areas, the only progress the records support, and it stays meaningful for a run without a step limit. The model is shown but cannot be switched during a run. The default port is 8765 because Burp and mitmproxy use 8080.
 
-**Known limits:** after a resume, a reloaded page shows the current run's activity only, like the terminal view. A message is read only while the run is open (see §51); after that it is stored for the next run, and the page says so. Client-audience reports, finding reviews and budget changes stay in the terminal.
+**Known limits:** after a resume, a reloaded page shows the current run's activity only, like the terminal view. A message is read only while the run is open (see §52); after that it is stored for the next run, and the page says so. Client-audience reports, finding reviews and budget changes stay in the terminal.
 
 Tests: `tests/test_web.py`. Also checked in Chromium with the demo and a mock-provider run. PDF, locked PDF and Markdown downloads and the email draft were made from the page there. **Not tested:** a live model run, a real device, Windows, Firefox and Safari, opening the draft in a mail program, and the share window.
 
-## 51. Runs end when the work ends (#89, not merged)
+## 51. Pictures as report evidence (#90)
+
+sst asked on 2026-12-24 for agents to take pictures of the device as evidence, behind a flag.
+
+| Area | What changed |
+|---|---|
+| New read-only tool `device.screenshot(device, caption)`, offered only with `Scope.screenshots` (`--screenshots`) and a device. It refuses when an app outside the scope, the lock screen or the notification shade is in front, checked before and after the capture. At most 40 pictures per session | `adapters/device_screenshot.py`, `models.py`, `agent.py` |
+| The `screenshot` verb of `console.exec` is removed, so there is one way to take a picture and it is opt-in | `adapters/console_bridge.py` |
+| The agent cannot see a picture (the providers are text only), so a finding cannot be confirmed by pictures alone and the report labels every caption as unseen | `store.py` (`_check_finding_rules`), `report.py` |
+| Each finding in the report has `pictures`: the ones it, or an observation it links, cites. The image bytes are loaded separately and only when the file still matches its hash | `report.py` (`_pictures`, `load_pictures`) |
+| Client and redacted reports leave pictures out unless the operator passes `--pictures` | `report.py` (`choose_pictures`), `session_cli.py`, `assess_cli.py`, `web.py` |
+
+The report layout of §49 draws them. No change to the database schema.
+
+**Known limits:** the picture can come too early or too late, and only a person can tell. A `FLAG_SECURE` window is captured as black; an almost blank picture gets a warning. Two workers that use one device at the same time can change each other's screen; the foreground activity is recorded with each picture. Markdown reports name the image file instead of showing it.
+
+Tests: `tests/test_screenshots.py`. **Not tested:** a real device, a live model run and Windows.
+
+## 52. Runs end when the work ends (#89, not merged)
 
 **What went wrong.** In a live extended run (2026-12-24, GLM-4.6, $0.96 of the budget, 3 workers) the root stopped with `no-progress` after 12 steps, all 3 workers were incomplete, and no finding was tried live. Refusing `finish` counted as an idle turn, so three refusals from the gates of §46 to §48 ended the run (reproduced with the mock provider). `net.http` could not send the app's API key header, so API findings could not be tested. sst's decision: no step limits; only a budget, if one is set, and an exhausted scope end a run, and the agents can be restarted afterwards.
 

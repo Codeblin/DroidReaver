@@ -4,6 +4,14 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 
 ## [Unreleased]
 
+### Added
+
+- Pictures as evidence. With `engage --screenshots` (or `session init --screenshots`) the agent can take pictures of the target app on the device and cite them in a finding, and the report shows them under that finding. Off by default. It refuses while another app is in front. Client and redacted reports leave pictures out, because pictures cannot be redacted; `session report --pictures` includes them and `--no-pictures` leaves them out of any report.
+
+### Changed
+
+- `console.exec` no longer takes screenshots for the agent, so no picture is taken without the flag. The `screenshot` command of `droidreaver console` is unchanged.
+
 ### Fixed
 
 - Parallel workers can no longer draw the same record ID in the same second, which crashed the second one.

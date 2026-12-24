@@ -229,6 +229,7 @@ def _load_builtin_adapters() -> None:
         code_tools,
         console_bridge,
         device_actions,
+        device_screenshot,
         device_tools,
         native_investigate,
         net_http,
