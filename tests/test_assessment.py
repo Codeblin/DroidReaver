@@ -8,6 +8,7 @@ import sqlite3
 import struct
 import zipfile
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -593,3 +594,15 @@ def test_cli_full_flow(cli_env, apk) -> None:
 def test_cli_unknown_session(cli_env) -> None:
     assert _cli("show", "s-20261210T000000-abcdef").exit_code == 1
     assert _cli("tool", "../x", "apk.inventory").exit_code == 1
+
+
+def test_new_ids_do_not_repeat_when_the_random_part_does(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from droidreaver.assessment import models
+
+    draws = iter(["aaaaaa", "aaaaaa", "bbbbbb"])
+    monkeypatch.setattr(models, "_ids_this_second", ("", set()))
+    monkeypatch.setattr(models, "datetime", SimpleNamespace(now=lambda tz: datetime(2026, 1, 2, tzinfo=tz)))
+    monkeypatch.setattr(models.uuid, "uuid4", lambda: SimpleNamespace(hex=next(draws)))
+    assert [models.new_id("i"), models.new_id("l")] == ["i-20260102T000000-aaaaaa", "l-20260102T000000-bbbbbb"]
