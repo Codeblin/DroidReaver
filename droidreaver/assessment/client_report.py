@@ -23,7 +23,7 @@ from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 from droidreaver.assessment.redact import redact
-from droidreaver.assessment.report import FINDING_SECTIONS, SEVERITY_ORDER
+from droidreaver.assessment.report import EXPLOIT_STATUS_TEXT, FINDING_SECTIONS, SEVERITY_ORDER
 
 AUDIENCES = ("internal", "client")
 DEFAULT_CLASSIFICATION = "Confidential"
@@ -150,6 +150,8 @@ def _ref_text(e: dict[str, Any]) -> str:
         what = f"tester attachment {e['filename']}" + (f", sha256 {sha}…" if sha else "")
     elif e["type"] == "invocation":
         what = f"{e['tool']} v{e['tool_version']} run ({e['status']})"
+    elif e["type"] == "exploit":
+        what = f"live demonstration by the agent ({e['state']}), see Proof-of-concept evidence"
     else:
         what = f"{e['kind']} file" + (f", sha256 {sha}…" if sha else "")
     flags = []
@@ -165,6 +167,7 @@ def _all_refs(report: dict[str, Any]) -> list[dict[str, Any]]:
     groups = [o["evidence"] for o in report["observations"]] + [c["evidence"] for c in report["coverage"]]
     for f in report["findings"]:
         groups += [f["supporting"], f["refuting"]]
+        groups += [x["evidence"] for x in f["exploits"]]
         for p in f["pocs"]:
             groups.append(p["files"])
             groups += [r["evidence"] for r in p["results"]]
@@ -203,6 +206,9 @@ def _executive_summary(report: dict[str, Any]) -> list[tuple]:
     if open_:
         blocks.append(("p", f"{_plural(len(open_), 'further finding')} could not be verified (unverified or "
                             "inconclusive); they are suspected issues, not confirmed vulnerabilities."))
+    if c["findings_proven_live"]:
+        blocks.append(("p", f"{_plural(c['findings_proven_live'], 'finding')} demonstrated live by the agent on the "
+                            "authorized target; see Proof-of-concept evidence."))
     if c["pocs"]:
         blocks.append(("p", f"{_plural(c['findings_with_succeeded_poc'], 'finding')} demonstrated by a proof of "
                             "concept carried out and recorded by the tester."))
@@ -227,6 +233,7 @@ def _finding_blocks(report: dict[str, Any], f: dict[str, Any], n: int) -> list[t
           ("Confidence", f["confidence"]), ("Affected component", f["component"] or "-")]
     if f["cvss"]:
         kv.append(("CVSS vector", f"{f['cvss']} (entered by the tester, not scored by DroidReaver)"))
+    kv.append(("Live demonstration", EXPLOIT_STATUS_TEXT[f["exploit_status"]]))
     kv.append(("Review", f"{f['review']} by the tester at {f['reviewed_at']}" if f["reviewed"] else
                "not yet reviewed"))
     if not f["severity"] and f["suggested_severity"] and not client:
@@ -262,9 +269,31 @@ def _finding_blocks(report: dict[str, Any], f: dict[str, Any], n: int) -> list[t
 
 def _poc_blocks(report: dict[str, Any], shown: list[dict[str, Any]]) -> list[tuple]:
     pocs = [(f, p) for f in shown for p in f["pocs"]]
-    if not pocs:
+    demos: dict[str, dict[str, Any]] = {x["id"]: x for f in shown for x in f["exploits"]}
+    if not pocs and not demos:
         return [("p", "No proof-of-concept was recorded.")]
-    blocks: list[tuple] = [("note", "PoC records and results were entered by the tester. DroidReaver stores and "
+    blocks: list[tuple] = []
+    if demos:
+        titles = {f["id"]: f["title"] for f in shown}
+        blocks.append(("note", "The demonstrations below were carried out live by the DroidReaver agent on the "
+                               "authorized target. Titles and descriptions are model-written; the cited tool runs "
+                               "are the evidence."))
+        for x in demos.values():
+            blocks.append(("h3", f"{x['id']}: {x['title']} ({x['state']})"))
+            kv = [("Findings", "; ".join(f"{i} {titles[i]}" for i in x["finding_ids"] if i in titles)),
+                  ("Result", EXPLOIT_STATUS_TEXT[x["state"]]), ("Technique", x["technique"]),
+                  ("What it shows", x["claim"]), ("Recorded", x["created_at"])]
+            if x["parent_ids"]:
+                kv.append(("Builds on", ", ".join(x["parent_ids"])))
+            if not x["current"]:
+                kv.append(("Superseded by", x["superseded_by"]))
+            blocks.append(("kv", kv))
+            blocks.append(("bullets", [f"Evidence {_ref_text(e)}" for e in x["evidence"]]))
+            if not x["evidence_valid"]:
+                blocks.append(("note", f"Evidence problem: {x['evidence_problem']}"))
+    if not pocs:
+        return blocks
+    blocks += [("note", "PoC records and results were entered by the tester. DroidReaver stores and "
                                     "hash-checks attached files; it did not run the PoC. A PoC without a result is "
                                     "a proposed demonstration, not an observed one.")]
     for f, p in pocs:

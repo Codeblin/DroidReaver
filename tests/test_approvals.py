@@ -449,7 +449,7 @@ def test_report_lists_every_request_with_its_decisions_and_result(state, device)
     denied = _request(state, component=".Denied").data["approval_id"]
     state.decide_approval(denied, actor=OPERATOR_ACTOR, approve=False, reason="out of rules")
     report = build_report(state)
-    assert report["format_version"] == "11"
+    assert report["format_version"] == "12"
     assert report["counts"]["approvals"] == 3
     assert report["counts"]["approvals_by_status"] == {"consumed": 1, "denied": 1, "pending": 1}
     text = " ".join(report["limitations"])
