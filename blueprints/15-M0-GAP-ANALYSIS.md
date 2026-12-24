@@ -1103,7 +1103,7 @@ sst reversed the operator-only choice on 2026-12-22. Ghidra is now in the agent-
 
 Tests: `tests/test_approval_flow.py`. **Not tested:** a live model run, a real install during a run, and Windows.
 
-## 46. Workers go deep (on `feat/worker-depth`, not merged)
+## 46. Workers go deep (#79)
 
 **What went wrong.** In a live extended run (2026-12-22, 71 root steps, $0.90) both workers stopped mid-lead at 12 of 12 steps. The limit was fixed, the workers were not warned, and they got no last turn, so the root repeated their work itself.
 
@@ -1119,7 +1119,7 @@ Tests: `tests/test_approval_flow.py`. **Not tested:** a live model run, a real i
 
 Tests: `tests/test_worker_depth.py`. **Not tested:** a live model run and Windows.
 
-## 47. The root hands deep work to workers (on `feat/continue-workers`, not merged)
+## 47. The root hands deep work to workers (#81)
 
 **What went wrong.** In the same run as §46 the root did the dynamic analysis itself after both workers stopped. It could not continue a stopped worker, and the instruction to delegate was only advice. sst chose to enforce it (decision card 2026-12-22).
 
@@ -1133,3 +1133,18 @@ Tests: `tests/test_worker_depth.py`. **Not tested:** a live model run and Window
 **Known limits:** a continued worker gets references, not the earlier conversation, so it may read a file again. The first 5 refused calls in a row count as activity; after that the normal stall limit applies, so a model that never delegates ends as `no-progress`. A `--workers 3` run can start up to 9 workers in total, each within the session budget.
 
 Tests: `tests/test_worker_handoff.py`. **Not tested:** a live model run and Windows.
+
+## 48. Every important finding gets a live outcome (on `feat/finding-outcomes`, not merged)
+
+**What went wrong.** After the live run of 2026-12-22 sst could not tell whether the agent had tried to exploit a finding. The agent finished once its coverage was recorded, and only a hypothesis without an exploit record was pushed, without a way to say why it could not be tried.
+
+| Area | What changed |
+|---|---|
+| Each finding has one outcome: proven, inconclusive or attempted (the best current exploit record), blocked with a reason, or not tried. Stored as `exploit.blocked` events, so the session database schema is unchanged | `store.py` (`block_exploit`, `exploit_outcomes`) |
+| New agent tool `exploit_blocked`. It is refused after a real try and in the closing turn, because running out of steps is not an obstacle | `agent.py` |
+| `finish` is refused, at most `max_finish_nudges` (3) times, while a medium or higher finding has no outcome. Findings confirmed from static evidence count too. A worker answers for the findings it proposed or revised, the root for all | `agent.py` (`_prove_block`) |
+| The findings list and the activity stream show the outcome, and the report gives the reason (report format 13) | `live.py`, `tui.py`, `live_controls.py`, `report.py`, `client_report.py` |
+
+**Known limits:** the reason is model-written and not checked. The gate is silent when no live method is available, and it gives way after 3 refusals, so a finding can still end as "not tried", which the dashboard and report then say. Not tested with a live model.
+
+Tests: `tests/test_finding_outcomes.py`. **Not tested:** a live model run and Windows.

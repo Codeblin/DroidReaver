@@ -233,7 +233,10 @@ def _finding_blocks(report: dict[str, Any], f: dict[str, Any], n: int) -> list[t
           ("Confidence", f["confidence"]), ("Affected component", f["component"] or "-")]
     if f["cvss"]:
         kv.append(("CVSS vector", f"{f['cvss']} (entered by the tester, not scored by DroidReaver)"))
-    kv.append(("Live demonstration", EXPLOIT_STATUS_TEXT[f["exploit_status"]]))
+    live = EXPLOIT_STATUS_TEXT[f["exploit_status"]]
+    if f["exploit_blocked_reason"]:
+        live += f" (reported by the agent): {f['exploit_blocked_reason']}"
+    kv.append(("Live demonstration", live))
     kv.append(("Review", f"{f['review']} by the tester at {f['reviewed_at']}" if f["reviewed"] else
                "not yet reviewed"))
     if not f["severity"] and f["suggested_severity"] and not client:

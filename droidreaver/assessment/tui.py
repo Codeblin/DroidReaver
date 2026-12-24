@@ -445,6 +445,13 @@ def _conv_header_renderable(ag: dict[str, Any]):
 _SEVERITY_COLOUR = {"critical": RED, "high": RED, "medium": YELLOW, "low": BLUE, "info": MUTED}
 
 
+# How far the agents got in exploiting a finding -> (words, colour)
+_EXPLOIT_WORDS = {
+    "proven": ("proven live", GREEN), "attempted": ("tried, not proven", YELLOW),
+    "inconclusive": ("tried, inconclusive", YELLOW), "blocked": ("blocked", RED), "none": ("not tried", MUTED),
+}
+
+
 def _finding_renderable(f: dict[str, Any]):
     """One finding row: a severity chip, the state, and the title."""
     from rich.console import Group
@@ -460,7 +467,11 @@ def _finding_renderable(f: dict[str, Any]):
     label = (sev.upper() + (" (suggested)" if suggested else ""))
     head.add_row(Text(f" {label} ", style=f"bold #06120f on {colour}"),
                  Text(f"  {f.get('state', '')}   {f.get('id', '')}", style=MUTED))
-    return Group(head, Text(f.get("title") or "(no title)", style=TEXT))
+    word, tone = _EXPLOIT_WORDS.get(f.get("exploit") or "none", _EXPLOIT_WORDS["none"])
+    live = Text(f"exploit: {word}", style=tone)
+    if f.get("exploit_reason"):
+        live.append(f" - {f['exploit_reason']}", style=MUTED)
+    return Group(head, Text(f.get("title") or "(no title)", style=TEXT), live)
 
 
 # -- unified conversation: merge every agent's timeline into one ordered stream ---------

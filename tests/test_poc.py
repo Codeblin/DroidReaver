@@ -342,7 +342,7 @@ def test_enum_values() -> None:
 def test_report_without_pocs_keeps_static_limitation(state) -> None:
     _finding(state)
     report = build_report(state)
-    assert report["format_version"] == "12"
+    assert report["format_version"] == "13"
     assert report["counts"]["pocs"] == 0 and report["counts"]["attachments"] == 0
     assert any(lim.startswith("Static analysis of the APK only") for lim in report["limitations"])
     assert report["findings"][0]["poc_status"] == "none"

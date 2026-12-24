@@ -1833,6 +1833,33 @@ class SessionState:
             rows = [e for e in rows if finding_id in e["finding_ids"]]
         return rows
 
+    def block_exploit(self, finding_id: str, *, actor: str, reason: str) -> None:
+        """Record why a finding could not be tried live. An exploit record, even a failed one, replaces it."""
+        reason = self._poc_text("reason", reason, required=True, limit=MAX_EXPLOIT_TEXT)
+        if not FINDING_ID_RE.match(finding_id or "") or self.finding(finding_id) is None:
+            raise StoreError(f"no such finding: {str(finding_id)[:100]}")
+        if self.exploits(finding_id=finding_id):
+            raise StoreError(f"{finding_id} was already tried live; record a new attempt with propose_exploit")
+        self.add_event(Event(session_id=self.session().id, actor=actor, action="exploit.blocked", result="blocked",
+                             correlation_id=finding_id, data={"reason": reason}))
+
+    def exploit_outcomes(self) -> dict[str, dict[str, Any]]:
+        """How far each finding got live: ``proven``, ``inconclusive``, ``attempted`` or ``blocked``.
+
+        Findings nobody tried and nobody explained are left out. The best current exploit decides.
+        """
+        out = {e.correlation_id: {"status": "blocked", "reason": e.data["reason"], "actor": e.actor, "ts": e.ts}
+               for e in self.events(action="exploit.blocked")}
+        rank = [ExploitState.ATTEMPTED.value, ExploitState.INCONCLUSIVE.value, ExploitState.PROVEN.value]
+        for x in self.exploits():
+            if x["superseded_by"] is not None:
+                continue
+            for fid in x["finding_ids"]:
+                have = out.get(fid, {}).get("status")
+                if have not in rank or rank.index(x["state"]) > rank.index(have):
+                    out[fid] = {"status": x["state"], "exploit": x["id"], "actor": x["actor"], "ts": x["created_at"]}
+        return out
+
     def exploit_evidence_problem(self, exploit: dict[str, Any]) -> str | None:
         """Re-check a stored exploit (for reports): does its live evidence still resolve?"""
         return self.check_live_evidence(exploit["evidence"])

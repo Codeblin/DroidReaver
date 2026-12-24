@@ -26,7 +26,7 @@ from droidreaver.assessment.models import (
 )
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "12"
+REPORT_FORMAT_VERSION = "13"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
@@ -130,15 +130,6 @@ def _exploits(ev: _Evidence) -> list[dict[str, Any]]:
     return out
 
 
-def _exploit_status(exploits: list[dict[str, Any]]) -> str:
-    """How far the agent got in demonstrating a finding live, from its current exploit records."""
-    states = {x["state"] for x in exploits if x["current"]}
-    for s in (ExploitState.PROVEN, ExploitState.INCONCLUSIVE, ExploitState.ATTEMPTED):
-        if s.value in states:
-            return s.value
-    return "none"
-
-
 def _acting_tools(tools_used: dict[str, str]) -> list[str]:
     """Tools of this session that act on a device, the app or a host, as opposed to reading."""
     from droidreaver.assessment.gateway import get_spec
@@ -160,6 +151,7 @@ def _findings(ev: _Evidence) -> list[dict[str, Any]]:
     state = ev.state
     out = []
     exploits = _exploits(ev)
+    outcomes = state.exploit_outcomes()
     for f in state.findings():
         pocs = _pocs(ev, f["id"])
         demos = [x for x in exploits if f["id"] in x["finding_ids"]]
@@ -185,7 +177,8 @@ def _findings(ev: _Evidence) -> list[dict[str, Any]]:
             "pocs": pocs,
             "poc_status": _poc_status(pocs),
             "exploits": demos,
-            "exploit_status": _exploit_status(demos),
+            "exploit_status": outcomes.get(f["id"], {}).get("status", "none"),
+            "exploit_blocked_reason": outcomes.get(f["id"], {}).get("reason"),
             "history": [{k: h[k] for k in ("rev", "actor", "state", "confidence", "reason", "created_at",
                                            "review", "severity", "cvss", "suggested_severity")}
                         for h in history],
@@ -597,12 +590,16 @@ EXPLOIT_STATUS_TEXT = {
     "proven": "demonstrated live by the agent",
     "attempted": "tried live by the agent, not demonstrated",
     "inconclusive": "tried live by the agent, inconclusive",
+    "blocked": "could not be tried live",
     "none": "not tried live",
 }
 
 
 def _render_exploits(w, f: dict[str, Any]) -> None:
     w(f"Live demonstration *(agent)*: {EXPLOIT_STATUS_TEXT[f['exploit_status']]}.")
+    if f["exploit_blocked_reason"]:
+        w("")
+        w(f"What blocked it *(model-written)*: {_md_escape(f['exploit_blocked_reason'])}")
     w("")
     for x in f["exploits"]:
         state = "" if x["current"] else f" — superseded by `{x['superseded_by']}`"
@@ -893,8 +890,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             if f["last_agent_change"]:
                 w(f"Last agent change *(model-written reason)*: {_md_escape(f['last_agent_change']['reason'])}")
             w("")
-            if f["exploits"]:
-                _render_exploits(w, f)
+            _render_exploits(w, f)
             if f["pocs"]:
                 _render_pocs(w, f)
 

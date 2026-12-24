@@ -47,7 +47,7 @@ _FEED_ACTIONS = frozenset({
     "agent.consolidation_nudge", "agent.consolidation_cadence", "agent.waiting", "devices.probed",
     "tool.invoked", "tool.denied",
     "observation.recorded", "finding.proposed", "finding.revised", "finding.reviewed",
-    "coverage.recorded", "question.opened", "question.resolved", "skill.loaded",
+    "exploit.recorded", "exploit.blocked", "coverage.recorded", "question.opened", "question.resolved", "skill.loaded",
     "approval.requested", "approval.approved", "approval.denied", "approval.executed",
     "worker.created", "worker.started", "worker.ended", "worker.refused", "worker.spawn_refused",
     "budget.exhausted", "session.status",
@@ -102,6 +102,10 @@ def _feed_line(e) -> str:
         return f"finding {e.correlation_id} {d.get('from', '?')} -> {e.result}"
     if a == "finding.reviewed":
         return f"finding {e.correlation_id} reviewed: {e.result}"
+    if a == "exploit.recorded":
+        return f"exploit {e.result} for finding {', '.join(d.get('findings') or [])}: {_cap(d.get('technique'))}"
+    if a == "exploit.blocked":
+        return f"finding {e.correlation_id} could not be tried live: {_cap(d.get('reason'))}"
     if a == "approval.requested":
         return f"approval requested: {d.get('tool', '?')} ({e.correlation_id})"
     if a.startswith("approval."):
@@ -209,6 +213,12 @@ def _timeline_line(e) -> dict[str, Any] | None:
                 "text": f"finding ({e.result}{', suggests ' + sev if sev else ''}): {_full(d.get('title'))}"}
     if a == "finding.revised":
         return {"kind": "tell", "text": f"finding {e.correlation_id}: {d.get('from', '?')} -> {e.result}"}
+    if a == "exploit.recorded":
+        return {"kind": "tell", "text": f"exploit {e.result} for finding {', '.join(d.get('findings') or [])}: "
+                                        f"{_full(d.get('technique'))}"}
+    if a == "exploit.blocked":
+        return {"kind": "tell",
+                "text": f"finding {e.correlation_id} could not be tried live: {_full(d.get('reason'))}"}
     if a == "question.opened":
         return {"kind": "tell", "text": f"asks: {_full(d.get('text') or e.correlation_id)}"}
     if a == "coverage.recorded":
@@ -241,6 +251,7 @@ def _timeline_line(e) -> dict[str, Any] | None:
 _TIMELINE_ACTIONS = frozenset({
     "agent.reasoning",
     "tool.invoked", "tool.denied", "observation.recorded", "finding.proposed", "finding.revised",
+    "exploit.recorded", "exploit.blocked",
     "question.opened", "coverage.recorded", "skill.loaded", "approval.requested", "approval.executed",
     "agent.consolidation_nudge", "agent.consolidation_cadence",
     OPERATOR_INSTRUCTION, "operator.instruction_received", "operator.reply",
@@ -357,6 +368,7 @@ def snapshot(
         usage = Ledger(state).summary()
         workers = state.workers()
         findings = state.findings()
+        outcomes = state.exploit_outcomes() if findings else {}
         observations = state.observations()
         coverage = state.coverage()
         approvals = state.approvals()
@@ -433,6 +445,8 @@ def snapshot(
                                       if r.get("actor") == w["id"]][-5:]} for w in workers],
         "finding_list": [{"id": f["id"], "state": f["state"], "severity": f.get("severity"),
                           "suggested_severity": f.get("suggested_severity"), "review": f.get("review"),
+                          "exploit": outcomes.get(f["id"], {}).get("status", "none"),
+                          "exploit_reason": _cap(outcomes.get(f["id"], {}).get("reason"), 200),
                           "title": _cap(f.get("title"), 120)} for f in findings][-50:],
         "findings": {"total": len(findings), "by_state": by_state, "unreviewed": unreviewed,
                      "by_severity": {k: by_severity[k] for k in _SEVERITY_ORDER if k in by_severity},
