@@ -306,7 +306,7 @@ def test_report_sections_follow_review_and_severity(state) -> None:
     state.review_finding(disputed, actor=OPERATOR_ACTOR, reason="debug flavour only", verdict="rejected")
 
     report = build_report(state)
-    assert report["format_version"] == "12" and report["draft"] is True
+    assert report["format_version"] == "13" and report["draft"] is True
     c = report["counts"]
     assert c["findings"] == 5 and c["reviewed_findings"] == 3 and c["unreviewed_findings"] == 2
     assert c["confirmed_findings"] == 4 and c["confirmed_reviewed_findings"] == 2

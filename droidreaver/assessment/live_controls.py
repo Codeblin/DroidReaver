@@ -254,14 +254,14 @@ class LiveController:
 
     def _findings(self, items: list[dict[str, Any]]) -> Panel:
         t = Table(show_edge=False, header_style="bold magenta", expand=True, box=None)
-        for col, kw in (("", {}), ("#", {}), ("Finding", {}), ("State", {}), ("Severity", {}), ("Review", {}),
-                        ("Title", {"ratio": 1})):
+        for col, kw in (("", {}), ("#", {}), ("Finding", {}), ("State", {}), ("Severity", {}), ("Exploit", {}),
+                        ("Review", {}), ("Title", {"ratio": 1})):
             t.add_column(col, no_wrap=True, overflow="ellipsis", **kw)
         start = max(0, min(self.selected - 4, len(items) - 9))
         for i, f in enumerate(items[start:start + 9], start):
             sev = f["severity"] or (f"{f['suggested_severity']}?" if f["suggested_severity"] else "-")
             t.add_row(self._marker(i), str(i + 1), Text(f["id"]), Text(f["state"]), Text(sev),
-                      Text(f["review"] or "-"), Text(f["title"]))
+                      Text(f.get("exploit") or "none"), Text(f["review"] or "-"), Text(f["title"]))
         note = Text("\nSeverity with ? is the agent's suggestion. Review with: droidreaver session review f-...",
                     style="dim")
         return Panel(_group(t, note), title=f"Findings ({len(items)})", border_style="magenta")

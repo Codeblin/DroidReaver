@@ -128,7 +128,7 @@ def test_full_run_records_evidence_backed_observations(state) -> None:
     base = {
         "apk_inventory", "apk_manifest", "apk_network_config", "apk_runtime", "artifact_read", "record_observation",
         "add_question", "finish", "load_skill", "record_coverage", "resolve_question", "propose_finding",
-        "update_finding", "propose_exploit",
+        "update_finding", "propose_exploit", "exploit_blocked",
         # the arsenal execution plane is always offered (M9.1/M9.2/M9.3)
         "arsenal_list", "arsenal_run", "console_exec", "script_write",
     }

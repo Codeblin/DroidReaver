@@ -195,6 +195,7 @@ WORKER_TOOLS = frozenset({
     "device.run_as", "device.backup", "net.http",
 })
 STEPS_WARNING = 5  # an agent is told to consolidate when this many steps are left
+NOT_WHEN_CLOSING = ("load_skill", "exploit_blocked")  # an agent that ran out did not find an obstacle
 CLOSING_CALLS = 2  # recording-only calls an agent gets after its budget or steps run out
 HIGH_VALUE_SEVERITIES = frozenset({"medium", "high", "critical"})
 # Size allowance for a worker's task briefing when estimating what its calls cost.
@@ -448,6 +449,23 @@ INTERNAL_TOOLS: dict[str, ToolDef] = {
                 "state": {"type": "string", "enum": [s.value for s in ExploitState]},
             },
             "required": ["title", "technique", "claim", "finding_ids", "evidence"],
+            "additionalProperties": False,
+        },
+    ),
+    "exploit_blocked": ToolDef(
+        name="exploit_blocked",
+        description=(
+            "Record why a finding cannot be tried live in this run: the exact obstacle, such as a login you do not "
+            "have, a required second app or a device state you cannot reach. Use it only after looking for a way; "
+            "running out of steps is not a reason. If you ran anything live, use propose_exploit instead."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "finding_id": {"type": "string", "description": "Finding ID (f-...)"},
+                "reason": {"type": "string", "description": f"What blocks it and what would unblock it, max {CLAIM_MAX}"},
+            },
+            "required": ["finding_id", "reason"],
             "additionalProperties": False,
         },
     ),
@@ -719,6 +737,8 @@ WORKER_SYSTEM_PROMPT = SYSTEM_PROMPT.replace(
 - Record coverage only for the areas assigned to you. The areas say where to start, not when you are done: go
   deep on what matters. Follow each promising lead until it is proven, refuted or blocked for a reason you can
   name, and use your steps for that.
+- When a live method is available, every finding of medium or higher severity you propose needs a live outcome
+  from you: proven or attempted (propose_exploit), or blocked with the exact obstacle (exploit_blocked).
 - Record an observation as soon as the evidence supports it, not at the end."""
 
 
@@ -784,7 +804,7 @@ def _instruction_lines(state: SessionState, actor: str) -> list[str]:
 # Internal tools that consolidate gathered evidence into durable records; calling one resets the
 # gather streak (D-synthesis).
 _SYNTHESIS_TOOLS = frozenset(
-    {"record_observation", "propose_finding", "update_finding", "propose_exploit", "record_coverage",
+    {"record_observation", "propose_finding", "update_finding", "propose_exploit", "exploit_blocked", "record_coverage",
      "resolve_question"}
 )
 
@@ -1177,37 +1197,24 @@ class SupervisedAgent:
                 "delegate(continue_worker=...), or say in your finish summary why a lead is not worth following, "
                 "then call finish again.")
 
-    def _tried_finding_ids(self) -> set[str]:
-        """Findings that already have an exploit record of any state (the agent drove them live)."""
-        tried: set[str] = set()
-        for ex in self.state.exploits():
-            tried.update(ex.get("finding_ids", ()))
-        return tried
-
     def _unproven_high_value_findings(self) -> list[tuple[str, str]]:
-        """(id, title) of medium+ findings still a hypothesis that no exploit has tried to prove."""
-        tried = self._tried_finding_ids()
-        out: list[tuple[str, str]] = []
-        for f in self.state.findings():
-            if f.get("state") != FindingState.HYPOTHESIS.value:
-                continue
-            if (f.get("suggested_severity") or "") not in HIGH_VALUE_SEVERITIES:
-                continue
-            if f["id"] in tried:
-                continue
-            out.append((f["id"], f.get("title") or ""))
-        return out
+        """(id, title) of the medium+ findings with no live outcome: not tried, and no reason why not.
+
+        A finding confirmed from static evidence counts too: whether it can be exploited is still open.
+        """
+        settled = self.state.exploit_outcomes()
+        closed = (FindingState.REJECTED.value, FindingState.DUPLICATE.value)
+        return [(f["id"], f.get("title") or "") for f in self.state.findings()
+                if f["state"] not in closed and f["id"] not in settled
+                and (f.get("severity") or f.get("suggested_severity") or "") in HIGH_VALUE_SEVERITIES]
 
     def _prove_block(self) -> str | None:
-        """Why ``finish`` is refused to push an unproven high-value finding to a live exploit, or None.
+        """Why ``finish`` is refused while a high-value finding has no live outcome, or None.
 
-        When a live validation method is available and a medium-or-higher finding is still a
-        hypothesis that the agent never tried to demonstrate live, steer it to prove the finding with
-        ``propose_exploit`` before finishing - this is where "proof is live only" gets teeth. Bounded
-        by its own counter (capped by ``max_finish_nudges``), so it nudges a bounded number of times
-        and never traps the run. Stays silent when no device/method is available, when the only
-        unproven findings are low/info, or when each high-value finding already has an exploit record
-        (even an attempted one) - a lead the agent already drove live is never nagged.
+        When a live validation method is available, every medium-or-higher finding must end as proven,
+        tried without proof (``propose_exploit``) or blocked with a reason (``exploit_blocked``). The
+        root answers for all findings, a worker for its own. Bounded by its own counter (capped by
+        ``max_finish_nudges``), so it never traps the run. Silent when no device/method is available.
         """
         if self.limits.max_finish_nudges <= 0 or self._prove_nudges >= self.limits.max_finish_nudges:
             return None
@@ -1217,14 +1224,15 @@ class SupervisedAgent:
         pending = self._unproven_high_value_findings()
         if not pending:
             return None
-        titles = ", ".join(_clip(t or fid, 120) for fid, t in pending[:5])
+        titles = ", ".join(f"{fid} ({_clip(t, 120)})" for fid, t in pending[:5])
         who = ("Have a worker demonstrate each (delegate, with continue_worker for the one that found it)"
                if self._handoff_block("arsenal.run_dynamic") else "Demonstrate each with the method it needs")
         return (
-            "You are finishing with higher-severity finding(s) still unproven while live validation methods "
+            "You are finishing with higher-severity finding(s) nobody tried live while live validation methods "
             f"are available ({', '.join(sorted(methods))}): {titles}. {who} "
-            "and record it with propose_exploit (then confirm the finding by citing the exploit e-...), or say in "
-            "your finish summary why it cannot be proven here. Then call finish."
+            "and record it with propose_exploit, state attempted if it did not work (then confirm a proven finding "
+            "by citing the exploit e-...). If one cannot be tried here, record why with exploit_blocked. Then call "
+            "finish."
         )
 
     def _system_prompt(self) -> str:
@@ -1404,6 +1412,17 @@ class SupervisedAgent:
 
         if name == "propose_exploit":
             return self._exploit_call(args)
+
+        if name == "exploit_blocked":
+            if closing:
+                return {"status": "refused", "error": "exploit_blocked is not available in the closing step"}, False
+            fid = str(args.get("finding_id") or "")[:100]
+            try:
+                self.state.block_exploit(fid, actor=self.actor, reason=_clip(args.get("reason"), CLAIM_MAX))
+            except StoreError as e:
+                self._event("exploit.rejected", "rejected", reason=str(e))
+                return {"status": "rejected", "error": str(e)}, False
+            return {"status": "recorded", "finding_id": fid, "outcome": "blocked"}, True
 
         if name == "load_skill":
             if closing:
@@ -2222,7 +2241,7 @@ class SupervisedAgent:
     # -- closing ---------------------------------------------------------------
 
     def _closing_defs(self) -> tuple[ToolDef, ...]:
-        return tuple(d for n, d in INTERNAL_TOOLS.items() if n != "load_skill")
+        return tuple(d for n, d in INTERNAL_TOOLS.items() if n not in NOT_WHEN_CLOSING)
 
     def _closing_turn(self, messages: list[Message], reason: StopReason) -> None:
         """Let the agent record what it has before it stops: out of budget or out of steps.
@@ -2398,7 +2417,11 @@ class WorkerAgent(SupervisedAgent):
         return " ".join(parts)
 
     def _closing_defs(self) -> tuple[ToolDef, ...]:
-        return tuple(d for d in self.worker_defs() if d.name != "load_skill")
+        return tuple(d for d in self.worker_defs() if d.name not in NOT_WHEN_CLOSING)
+
+    def _unproven_high_value_findings(self) -> list[tuple[str, str]]:
+        """Only the findings this worker proposed or revised: whoever found it knows best how to try it."""
+        return [(fid, title) for fid, title in super()._unproven_high_value_findings() if fid in self._result.findings]
 
     def _closing_hint(self) -> str:
         return " List every lead you did not finish in follow_ups, precisely enough for someone else to continue."

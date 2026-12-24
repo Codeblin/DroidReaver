@@ -295,7 +295,7 @@ def _script(world: DemoWorld, stop: threading.Event) -> None:
     if w2 is not None:
         with world.lock:
             world.findings.append({"id": "f-0001", "state": "proposed", "severity": None,
-                                   "suggested_severity": "high", "review": "",
+                                   "suggested_severity": "high", "review": "", "exploit": "attempted",
                                    "title": "World-readable SharedPreferences exposes session token"})
         w2.say("mark", "finding (proposed, suggests high): world-readable prefs leak the session token")
 
