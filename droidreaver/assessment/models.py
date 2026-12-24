@@ -417,6 +417,9 @@ class Scope:
     # egress: install egress (PyPI/GitHub/apt) is governed by this flag alone, so installs are
     # refused when it is off even if a lab host is in scope.
     allow_tool_install: bool = False
+    # Pictures of the device screen as report evidence (sst, 2026-12-24). Off by default: a screen
+    # can show personal data, and pixels cannot be redacted like text.
+    screenshots: bool = False
 
     def validate(self) -> None:
         """Raise ScopeError when the scope cannot be trusted as written."""
@@ -446,6 +449,8 @@ class Scope:
                 raise ScopeError("permitted device serials must be non-empty")
         if self.lab_auto and not self.permitted_devices:
             raise ScopeError("lab auto mode needs at least one permitted device")
+        if self.screenshots and not self.permitted_devices:
+            raise ScopeError("screenshots need at least one permitted device")
 
     def permits_device(self, serial: str) -> bool:
         return serial in self.permitted_devices
@@ -505,6 +510,7 @@ class Scope:
             confirmed_at=data.get("confirmed_at", ""),
             lab_auto=bool(data.get("lab_auto", False)),
             allow_tool_install=bool(data.get("allow_tool_install", False)),
+            screenshots=bool(data.get("screenshots", False)),
         )
 
 

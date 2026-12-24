@@ -367,6 +367,7 @@ Analysis of an app you are authorized to test, by a model you configure: static 
 | `--basic`, `--extended` (default), `--deep` | Depth |
 | `-b 0.50` or `--max-tokens N`, `--max-steps`, `-w`, `-p` | Budget, steps, workers and how many run at once |
 | `-o report.pdf` / `-o report.md` | Password-locked PDF (default) or plain Markdown |
+| `--screenshots` | Let the agent take pictures of the target app as evidence (needs a `--device`; off by default) |
 | `--plain -y --no-redact-report` | Unattended run: no live view, no questions |
 
 The agent links observations into findings (hypothesis, confirmed, inconclusive, rejected, duplicate). It may confirm a finding only when the cited evidence demonstrates it. It may suggest a severity, shown as an unverified suggestion, but never sets the final severity or a CVSS vector: take its suggestion over with `--use-suggested-severity`, replace it with `--severity`, or remove it with `--clear-suggestion`. Every finding stays unreviewed and the report stays a draft until a tester reviews it with `session review`. Each review is a new revision in the finding's history with your reason; if the agent revises a reviewed finding later, it is unreviewed again. CVSS vectors are syntax-checked and shown as written; DroidReaver does not compute scores.

@@ -35,6 +35,9 @@ BASE_LIMITATIONS = (
     "as exploitable.",
 )
 
+PICTURE_LIMITATION = ("Picture captions were written by the agent, which cannot see the pictures; a person must check "
+                      "that each picture shows what its caption says.")
+
 # Order of the finding sections in the report (decisions D13, D14). A finding's
 # section comes from its state and the operator's review (see ``_section``).
 FINDING_SECTIONS = (
@@ -141,6 +144,50 @@ def _acting_tools(tools_used: dict[str, str]) -> list[str]:
         t.startswith(("device.", "console.", "arsenal.console")) and (spec := get_spec(t)) and spec.risk is not Risk.READ_ONLY))
 
 
+def _pictures(ev: _Evidence, refs: list[str]) -> list[dict[str, Any]]:
+    """The device pictures among ``refs`` (a ``device.screenshot`` run or its artifact), without their bytes."""
+    out: dict[str, dict[str, Any]] = {}
+    for ref in refs:
+        cited = ev.state.artifact(ref)
+        inv = ev.state.invocation(cited.origin if cited else ref)
+        if inv is None or inv["tool"] != "device.screenshot" or inv["status"] != ToolStatus.OK.value:
+            continue
+        data = inv.get("data") or {}
+        for art in filter(None, map(ev.state.artifact, inv.get("artifacts", []))):
+            out[art.id] = {"id": art.id, "invocation_id": inv["invocation_id"], "sha256": art.sha256, "path": art.path,
+                           "intact": ev.intact(art), "client_ok": False,
+                           **{k: data.get(k) for k in ("caption", "mime", "width", "height", "captured_at", "device",
+                                                       "activity")}}
+    return list(out.values())
+
+
+def choose_pictures(report: dict[str, Any], *, redacted: bool, wanted: bool | None = None) -> int:
+    """Decide whether ``report`` (from :func:`build_report`) shows its pictures; returns how many were left out.
+
+    Text redaction cannot mask pixels, so a redacted report has no pictures unless ``wanted`` is True.
+    """
+    show = wanted if wanted is not None else not redacted
+    ids = {p["id"] for f in report["findings"] for p in f["pictures"]}
+    for f in report["findings"]:
+        f["pictures"] = [{**p, "client_ok": wanted is True} for p in f["pictures"]] if show else []
+    if show or not ids:
+        return 0
+    report["limitations"] = [x for x in report["limitations"] if x != PICTURE_LIMITATION]
+    report["limitations"].append(f"{len(ids)} picture(s) taken as evidence are left out of this report"
+                                 + (", because pictures cannot be redacted automatically." if redacted else "."))
+    return len(ids)
+
+
+def load_pictures(state: SessionState, report: dict[str, Any]) -> dict[str, bytes]:
+    """The bytes of the pictures ``report`` shows, by artifact ID. Modified or missing files are skipped."""
+    out: dict[str, bytes] = {}
+    for p in (p for f in report["findings"] for p in f["pictures"]):
+        art = state.artifact(p["id"])
+        if p["id"] not in out and art is not None and state.verify_artifact(art):
+            out[p["id"]] = state.artifact_path(art).read_bytes()
+    return out
+
+
 def _poc_status(pocs: list[dict[str, Any]]) -> str:
     """One word for a finding's demonstration status, from its current (not superseded) PoCs."""
     outcomes = {p["outcome"] for p in pocs if p["current"]}
@@ -159,6 +206,7 @@ def _findings(ev: _Evidence) -> list[dict[str, Any]]:
     package = state.session().scope.package_name
     exploits = _exploits(ev)
     outcomes = state.exploit_outcomes()
+    observed = {o["id"]: o["evidence"] for o in state.observations()}
     for f in state.findings():
         pocs = _pocs(ev, f["id"])
         demos = [x for x in exploits if f["id"] in x["finding_ids"]]
@@ -179,6 +227,7 @@ def _findings(ev: _Evidence) -> list[dict[str, Any]]:
             "live_runs": live_runs(state, cited, invocations, params, package),
             "supporting": [ev.resolve(r) for r in f["supporting"]],
             "refuting": [ev.resolve(r) for r in f["refuting"]],
+            "pictures": _pictures(ev, f["supporting"] + [r for o in f["observations"] for r in observed.get(o, [])]),
             "evidence_problem": ev.problem(f["supporting"] + f["refuting"], state.finding_evidence_problem(f)),
             "reviewed": reviewed,
             "reviewed_at": last_review["created_at"] if reviewed and last_review else None,
@@ -467,6 +516,14 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
     if bad_exploits:
         limitations.append(f"{len(bad_exploits)} live demonstration(s) cite evidence that no longer resolves or "
                            f"matches its hash: {', '.join(bad_exploits)}.")
+    shown = {p["invocation_id"] for f in findings for p in f["pictures"]}
+    uncited = [r["invocation_id"] for r in invocations if r["tool"] == "device.screenshot"
+               and r["status"] == ToolStatus.OK.value and r["invocation_id"] not in shown]
+    if uncited:
+        limitations.append(f"{len(uncited)} picture(s) of the device are not cited by any finding and are not shown: "
+                           f"{', '.join(uncited)}.")
+    if shown:
+        limitations.append(PICTURE_LIMITATION)
     current_pocs = [p for p in all_pocs if p["current"]]
     by_outcome: dict[str, int] = {}
     for p in current_pocs:
@@ -925,6 +982,14 @@ def render_markdown(report: dict[str, Any]) -> str:
             for label, refs in (("Supporting evidence", f["supporting"]), ("Refuting evidence", f["refuting"])):
                 if refs:
                     w(f"{label}: " + ", ".join(_md_ref(e) for e in refs))
+            if f["pictures"]:
+                w("Pictures *(captions written by the agent, which cannot see them)*:")
+                w("")
+                for p in f["pictures"]:
+                    w(f"- `{p['id']}` {_md_escape(p['caption'])} ({p['device']}, {p['captured_at']}"
+                      + (f", file `{p['path']}`" if p.get("path") else "")
+                      + ("" if p["intact"] else ", MODIFIED OR MISSING") + ")")
+                w("")
             if not f["evidence_valid"]:
                 w(f"- **Evidence problem:** {f['evidence_problem']}")
             if f["last_agent_change"]:

@@ -94,6 +94,8 @@ DroidReaver stores managed tools and cache data under the configured install dir
 
 `droidreaver engage` writes its report as a password-locked PDF: it prints the report as above, then encrypts it with a randomly generated password using the optional `droidreaver[report]` dependency (pypdf, with `cryptography` for AES-256). The encryption and the whole report stay on the host. The password is shown in the terminal and also saved in a `.key.txt` file next to the PDF and in the session's `report.locked` event, so a closed window cannot lock you out (`session report-key` shows it again). Delete the key file before you share the folder. This protects a PDF that is sent on its own, not one that sits next to its key or session. `engage -o report.md` writes unlocked Markdown instead.
 
+With `--screenshots` (on `engage` and `session init`, off by default) the agent may take pictures of the authorized device's screen. A picture is refused, or dropped after the capture, when an app outside the scope, the lock screen or the notification shade is in front. When Android does not say what is in front, the picture is kept with a warning. The status bar is always part of a picture. Pictures are stored in the session folder and are not sent to the model provider; the caption is written by the agent, which cannot see them. Pictures cannot be redacted, so client reports and redacted reports leave them out. `session report --pictures` includes them after you have checked them.
+
 Do not store client secrets, target app data, screenshots, or packet captures in a public repository. `.droidreaver/tools/` and cache directories are intended to be ignored by git.
 
 ## Model Provider Data

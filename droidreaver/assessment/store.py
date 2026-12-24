@@ -1162,6 +1162,11 @@ class SessionState:
     def _merge(old: list[str], new: list[str]) -> list[str]:
         return old + [r for r in new if r not in old]
 
+    def _is_picture(self, ref: str) -> bool:
+        art = self.artifact(ref)
+        inv = self.invocation(art.origin if art else ref)
+        return inv is not None and inv["tool"] == "device.screenshot"
+
     def _check_finding_rules(self, rev: dict[str, Any]) -> str | None:
         """Why a finding snapshot cannot be stored, or None."""
         problem = self._check_observations(rev["observations"])
@@ -1180,6 +1185,9 @@ class SessionState:
             problem = self.check_evidence(support)
             if problem:
                 return f"confirmed needs resolvable supporting evidence: {problem}"
+            if all(self._is_picture(r) for r in support):
+                return ("a picture of the screen cannot confirm a finding by itself, because the agent cannot see it; "
+                        "also cite the tool run that shows the claim")
         if state is FindingState.REJECTED and not rev["refuting"]:
             return "rejected needs refuting evidence (i-... or a-... IDs) that shows the claim is false"
         if state is FindingState.DUPLICATE:

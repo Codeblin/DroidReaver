@@ -1164,3 +1164,21 @@ Tests: `tests/test_finding_outcomes.py`. **Not tested:** a live model run and Wi
 **Known limits:** the agent's impact, fix and steps are model-written and not checked. Guidance is matched on the finding's title and can pick the wrong class. Excerpts for older findings are chosen from their text and can miss the best lines. Page numbers need Chrome or Edge 131 or later.
 
 Tests: `tests/test_report_layout.py`. **Not tested:** a live model run, Windows, and Microsoft Word (the DOCX was opened in LibreOffice).
+
+## 50. Pictures as report evidence (on `feat/screenshot-evidence`, not merged)
+
+sst asked on 2026-12-24 for agents to take pictures of the device as evidence, behind a flag.
+
+| Area | What changed |
+|---|---|
+| New read-only tool `device.screenshot(device, caption)`, offered only with `Scope.screenshots` (`--screenshots`) and a device. It refuses when an app outside the scope, the lock screen or the notification shade is in front, checked before and after the capture. At most 40 pictures per session | `adapters/device_screenshot.py`, `models.py`, `agent.py` |
+| The `screenshot` verb of `console.exec` is removed, so there is one way to take a picture and it is opt-in | `adapters/console_bridge.py` |
+| The agent cannot see a picture (the providers are text only), so a finding cannot be confirmed by pictures alone and the report labels every caption as unseen | `store.py` (`_check_finding_rules`), `report.py` |
+| Each finding in the report has `pictures`: the ones it, or an observation it links, cites. The image bytes are loaded separately and only when the file still matches its hash | `report.py` (`_pictures`, `load_pictures`) |
+| Client and redacted reports leave pictures out unless the operator passes `--pictures` | `report.py` (`choose_pictures`), `session_cli.py`, `assess_cli.py` |
+
+The report layout of §49 draws them. No change to the database schema.
+
+**Known limits:** the picture can come too early or too late, and only a person can tell. A `FLAG_SECURE` window is captured as black; an almost blank picture gets a warning. Two workers that use one device at the same time can change each other's screen; the foreground activity is recorded with each picture. Markdown reports name the image file instead of showing it.
+
+Tests: `tests/test_screenshots.py`. **Not tested:** a real device, a live model run and Windows.
