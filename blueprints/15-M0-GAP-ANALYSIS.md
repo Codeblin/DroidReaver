@@ -1148,3 +1148,19 @@ Tests: `tests/test_worker_handoff.py`. **Not tested:** a live model run and Wind
 **Known limits:** the reason is model-written and not checked. The gate is silent when no live method is available, and it gives way after 3 refusals, so a finding can still end as "not tried", which the dashboard and report then say. Not tested with a live model.
 
 Tests: `tests/test_finding_outcomes.py`. **Not tested:** a live model run and Windows.
+
+## 49. Reports a developer can act on (on `claude/project-thread-s1wu3v`, not merged)
+
+**What went wrong.** The PDF was plain text and tables: no figures, no code, columns too narrow to read, near-empty pages. Every finding said "Not described" and "Not provided" for impact and remediation, because only the tester could write them.
+
+| Area | What changed |
+|---|---|
+| `propose_finding` and `update_finding` take `impact`, `remediation`, `reproduction` and `code_refs`. A reference must point at lines a recorded `code.read` returned; a bad one is dropped and reported, the finding is kept. Schema 13 | `store.py`, `agent.py` |
+| Code excerpts and repeatable commands, built from the recorded tool runs | `report_evidence.py`, `report.py` (format 14) |
+| General guidance per weakness class, used only when nobody wrote a fix | `guidance.py` |
+| New layout for HTML and PDF; the same blocks go to Word, with tables for the figures | `client_report.py`, `report_html.py`, `pdf.py` |
+| `render_html` and `render_docx` take `pictures`, for the screenshot evidence feature. Client and redacted reports show only pictures marked `client_ok` | `client_report.py`, `report_html.py` |
+
+**Known limits:** the agent's impact, fix and steps are model-written and not checked. Guidance is matched on the finding's title and can pick the wrong class. Excerpts for older findings are chosen from their text and can miss the best lines. Page numbers need Chrome or Edge 131 or later.
+
+Tests: `tests/test_report_layout.py`. **Not tested:** a live model run, Windows, and Microsoft Word (the DOCX was opened in LibreOffice).
