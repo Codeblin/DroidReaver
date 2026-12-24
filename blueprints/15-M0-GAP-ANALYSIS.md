@@ -1160,9 +1160,12 @@ The browser view of a run, after sst's reference image (`design/web-dashboard-re
 | Pages: Dashboard, Agents (each agent's messages, or the full log), Findings, Reports, Device, Settings (read-only), dark and light | `webui/` |
 | Conversation entries are classified by the terminal view's own code, so both views agree | `web.py`, `tui.py` (`_classify`) |
 | `--web/--no-web` and `--web-port` on `engage` and `session run`; `session dashboard`; `Ctrl+O` in the terminal view; `engage --demo` | `session_cli.py`, `assess_cli.py`, `tui.py` |
+| Findings page shows the report's own finding records, so the two cannot differ. It also shows the fields the PDF redesign adds (`agent_impact`, `agent_remediation`, `reproduction`, `excerpts`, `live_runs`) once that is merged; until then, steps to reproduce appear only where a proof of concept was recorded | `web.py` (`details`), `webui/app.js` (`findingBody`) |
+| Reports: download, password with a copy button, list of earlier reports. Email is a draft file (`.eml`, `X-Unsent`) or the system share window; DroidReaver has no mail account and sends nothing | `web.py` (`email_draft`, `stored_report`) |
+| The address in the terminal view is a line of its own; clicking it opens the page | `tui.py` (`WebLink`) |
 
 **Differences from the reference image.** The CPU, memory and disk chart is spend over time instead, because DroidReaver does not measure those. "Execution progress" is coverage of the expected areas, the only progress the records support, and it stays meaningful for a run without a step limit. The model is shown but cannot be switched during a run. The default port is 8765 because Burp and mitmproxy use 8080.
 
 **Known limits:** after a resume, a reloaded page shows the current run's activity only, like the terminal view. A message to an agent that is not running is stored but not read until something runs it again, and the page says so. Client-audience reports, finding reviews and budget changes stay in the terminal.
 
-Tests: `tests/test_web.py`. Also checked in Chromium with the demo and a mock-provider run. **Not tested:** a live model run, a real device, Windows, Firefox and Safari.
+Tests: `tests/test_web.py`. Also checked in Chromium with the demo and a mock-provider run. PDF, locked PDF and Markdown downloads and the email draft were made from the page there. **Not tested:** a live model run, a real device, Windows, Firefox and Safari, opening the draft in a mail program, and the share window.

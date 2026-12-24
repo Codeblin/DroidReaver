@@ -498,12 +498,13 @@ def test_the_web_dashboard_is_named_and_opened_from_the_view(monkeypatch) -> Non
         async with app.run_test(size=(140, 40)) as pilot:
             await pilot.pause()
             await pilot.press("ctrl+o")
+            await pilot.click("#weblink", offset=(25, 0))
             await pilot.pause()
             app.exit()
         assert tui.EngageApp(_world()).check_action("open_web", ()) is False  # no key without a dashboard
 
     _run(scenario())
-    assert opened == [Dash.url]
+    assert opened == [Dash.url] * 2
     out = io.StringIO()
-    Console(file=out, width=140).print(tui._header_renderable(_world().snapshot(), Dash.address))
+    Console(file=out, width=140).print(tui._web_link_renderable(Dash.address))
     assert Dash.address in out.getvalue()

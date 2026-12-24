@@ -227,7 +227,7 @@ class _bar:
 # -- header / metrics / target renderables (fill their Static widgets) -----------------
 
 
-def _header_renderable(snap: dict[str, Any], web: str = ""):
+def _header_renderable(snap: dict[str, Any]):
     from rich.console import Group
     from rich.table import Table
     from rich.text import Text
@@ -241,9 +241,6 @@ def _header_renderable(snap: dict[str, Any], web: str = ""):
     title.append("  DroidReaver", style="bold white")
     title.append("  v0.1", style=DIM)
     title.append("   Android Pentest Agent", style=MUTED)
-    if web:
-        title.append("     Web: ", style=DIM)
-        title.append(web, style=BLUE)
 
     colour = GREEN if active else YELLOW
     status = Text.assemble(_chip(colour), ("  " + s["status"].capitalize(), f"bold {colour}"))
@@ -265,6 +262,12 @@ def _header_renderable(snap: dict[str, Any], web: str = ""):
         info.append("     Model: ", style=DIM)
         info.append(f"{provider}/{model}" if provider else model, style=PURPLE)
     return Group(row1, info)
+
+
+def _web_link_renderable(address: str):
+    from rich.text import Text
+
+    return Text.assemble(("Web dashboard: ", MUTED), (address, f"underline {BLUE}"), ("   click here or press Ctrl+O", MUTED))
 
 
 def _agent_card_renderable(ag: dict[str, Any], *, selected: bool = False):
@@ -591,6 +594,12 @@ if HAVE_TEXTUAL:
     class AppHeader(Static):
         """Top bar: product/version, target, device, model and orchestration status."""
 
+    class WebLink(Static):
+        """The web dashboard's address; a click anywhere on the line opens it."""
+
+        def on_click(self) -> None:
+            self.app.action_open_web()
+
     class AgentRow(Static):
         """One selectable agent card in the sidebar."""
 
@@ -819,6 +828,8 @@ if HAVE_TEXTUAL:
 
         def compose(self) -> ComposeResult:
             yield AppHeader(id="appheader")
+            if self._web is not None:
+                yield WebLink(_web_link_renderable(self._web.address), id="weblink")
             yield Static(id="approval-banner")
             with Horizontal(id="body"):
                 with Vertical(id="sidebar"):
@@ -926,8 +937,7 @@ if HAVE_TEXTUAL:
             if self.selected >= len(self._agents):
                 self.selected = max(len(self._agents) - 1, 0)
             try:
-                self.query_one("#appheader", AppHeader).update(
-                    _header_renderable(snap, self._web.address if self._web is not None else ""))
+                self.query_one("#appheader", AppHeader).update(_header_renderable(snap))
                 self._render_approval_banner(snap)
                 self.query_one("#metrics", Static).update(_metrics_renderable(snap))
                 self.query_one("#target", Static).update(_target_renderable(snap))

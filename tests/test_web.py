@@ -298,6 +298,50 @@ def test_a_locked_pdf_opens_with_the_password_shown(live, state, monkeypatch) ->
     assert state.last_event("report.locked").data["password"] == out["password"]
 
 
+def test_a_report_made_earlier_can_be_downloaded_again(live, state) -> None:
+    c = Client(live)
+    c.post("report", {"format": "md"})
+    state.add_event(Event(session_id=state.session().id, actor="operator", action="report.locked", result="ok",
+                          data={"path": "/somewhere/app-report.pdf", "password": "made-by-engage"}))
+    engage, mine = json.loads(c.get("/api/details")[1])["reports"]
+    assert engage["password"] == "made-by-engage" and engage["name"] == "app-report.pdf" and engage["id"] is None
+    assert b"Application is debuggable" in c.get(f"/download/{mine['id']}")[1]
+    # Only reports: no other artifact of the session is served.
+    assert c.get(f"/download/{_apk(state)}")[0].status == 404
+
+
+def test_an_email_draft_carries_the_report_but_never_the_password(live) -> None:
+    from email import message_from_bytes, policy
+
+    c = Client(live)
+    _, made = c.post("report", {"format": "md"})
+    ref = made["download"].rsplit("/", 1)[1]
+    status, out = c.post("email", {"ref": ref, "to": "a@example.com; b@example.com", "subject": "Report\r\nBcc: x@example.com",
+                                   "locked": True})
+    assert status == 200 and out["name"].endswith(".eml")
+    r, raw = c.get(out["download"])
+    msg = message_from_bytes(raw, policy=policy.default)
+    assert r.getheader("Content-Type") == "message/rfc822" and msg["X-Unsent"] == "1" and msg["Bcc"] is None
+    assert msg["To"] == "a@example.com, b@example.com" and msg["Subject"] == "Report Bcc: x@example.com"
+    [file] = msg.iter_attachments()
+    assert file.get_filename() == made["name"]
+    assert file.get_payload(decode=True).replace(b"\r\n", b"\n") == c.get(made["download"])[1]
+    assert "separately" in msg.get_body().get_content()
+    assert c.post("email", {"ref": ref, "to": "not an address"})[0] == 409
+    assert c.post("email", {"ref": "gone"})[0] == 409
+
+
+def test_finding_details_are_the_reports_own(live, state) -> None:
+    from droidreaver.assessment.report import build_report
+
+    [o, *_] = state.observations()
+    state.propose_finding(session_id=state.session().id, actor="root", title="Debuggable build", claim="The app is "
+                          "debuggable.", observations=[o["id"]], confidence="high", validation="Check the manifest.")
+    [f] = json.loads(Client(live).get("/api/details")[1])["findings"]
+    assert f == json.loads(json.dumps(build_report(state)["findings"][0]))
+    assert f["claim"] and f["validation"] and f["observations"] == [o["id"]]
+
+
 def test_pdf_is_not_offered_without_a_browser(monkeypatch) -> None:
     from droidreaver.assessment import pdf
 

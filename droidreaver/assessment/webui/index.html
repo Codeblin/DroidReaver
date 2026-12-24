@@ -27,6 +27,7 @@
     <div class="chip"><span data-icon="phone"></span><div><b>Device</b><small id="device"></small></div></div>
     <div class="chip"><span data-icon="chip"></span><div><b>Model</b><small id="model"></small></div></div>
     <div class="actions">
+      <a class="button primary" href="#/reports"><span data-icon="doc"></span>Get report</a>
       <button id="pause" type="button"><span data-icon="pause"></span>Pause</button>
       <button id="stop" type="button" class="danger"><span data-icon="stop"></span>Stop</button>
       <button id="theme" type="button" class="icon" aria-label="Switch between dark and light"><span data-icon="sun"></span></button>
@@ -68,7 +69,7 @@
 
     <section id="page-reports" class="page" hidden><h1>Reports</h1><p class="lead" id="report-lead"></p>
       <label class="check"><input type="checkbox" id="redact"> Mask secrets and personal data in the report</label>
-      <div id="formats"></div><div id="report-result" aria-live="polite"></div></section>
+      <div id="formats"></div><div id="report-result" aria-live="polite"></div><div id="earlier"></div></section>
 
     <section id="page-device" class="page" hidden><h1>Device</h1><div id="devices"></div></section>
 
@@ -83,6 +84,13 @@
 </div>
 
 <div id="toast" role="status"></div>
+<dialog id="mail" aria-label="Email the report">
+  <h1>Email the report</h1><p id="mail-file"></p>
+  <label>To<input id="mail-to" type="text" inputmode="email" autocomplete="email" placeholder="name@example.com"></label>
+  <label>Subject<input id="mail-subject" type="text" maxlength="200"></label>
+  <p id="mail-note" role="status"></p>
+  <div><button type="button" id="mail-cancel">Cancel</button><button type="button" id="mail-share" hidden>Share</button><button type="button" id="mail-draft" class="primary">Create email draft</button></div>
+</dialog>
 <dialog id="confirm"><p>Stop this run? It ends after the current step. Everything recorded so far is kept.</p><div><button type="button" id="stop-no">Keep running</button><button type="button" id="stop-yes" class="danger">Stop the run</button></div></dialog>
 </body>
 </html>

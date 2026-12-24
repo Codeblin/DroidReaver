@@ -220,7 +220,7 @@ function drawDashboard() {
   spark("s-tokens", v.series.usage.map((p) => p[2]));
   $("overview").replaceChildren(...v.agents.map((a) => agentRow(a, () => { location.hash = "#/agents/" + a.id; })));
   const found = [...(v.finding_list || [])].reverse().slice(0, 8);
-  $("latest").replaceChildren(...(found.length ? found.map((x) => el("a", { class: "find", href: "#/findings" }, severity(x),
+  $("latest").replaceChildren(...(found.length ? found.map((x) => el("a", { class: "find", href: "#/findings/" + x.id }, severity(x),
     el("span", {}, el("span", {}, x.title), " ", outcome(x.exploit)))) : [el("p", { class: "empty" }, "No findings yet.")]));
   ring(c.recorded, c.expected);
   chart(v);
@@ -291,9 +291,9 @@ function drawAgents() {
 
 // -- findings, reports, device, settings ----------------------------------------------
 
-async function loadDetails() {
+async function loadDetails(again) {
   const key = JSON.stringify([S.view.finding_list, S.view.observations, S.view.session.status, S.view.budget.limit_usd, S.view.budget.limit_tokens]);
-  if (S.details && S.detailKey === key) return drawDetails();
+  if (S.details && S.detailKey === key && !again) { if (S.drawn !== S.page || S.finding) drawDetails(); return; }
   try {
     const r = await fetch("/api/details"), d = await r.json();
     if (!r.ok) throw new Error(d.error);
@@ -301,7 +301,6 @@ async function loadDetails() {
     drawDetails();
   } catch (e) { if (!S.closed) toast(e.message || "Could not read the session.", true); }
 }
-const section = (title, body) => (body ? [el("h3", {}, title), el("p", {}, body)] : []);
 const kv = (rows) => el("dl", { class: "kv" }, rows.filter(([, v]) => v != null && v !== "").flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, typeof v === "boolean" ? (v ? "yes" : "no") : String(v))]));
 function keepOpen(box, nodes) {
   const open = new Set([...box.querySelectorAll("details[open]")].map((n) => n.dataset.id));
@@ -309,28 +308,76 @@ function keepOpen(box, nodes) {
   box.replaceChildren(...nodes);
 }
 
+// Text with `code` in it, as the agents write commands.
+const inline = (words) => String(words).split(/(`[^`\n]+`)/).map((t) => (t.length > 2 && t[0] === "`" && t.endsWith("`") ? el("code", {}, t.slice(1, -1)) : t));
+const block = (title, by, ...body) => (body.flat().some((x) => x != null && x !== "") ? [el("h3", {}, title, by ? el("small", {}, by) : null), ...body.flat()] : []);
+const para = (words) => (words ? el("p", {}, inline(words)) : null);
+const steps = (items) => (items && items.length ? el("ol", {}, items.map((x) => el("li", {}, inline(x)))) : null);
+const code = (words) => el("pre", { class: "code" }, words);
+const AGENT = "written by the agent", TESTER = "written by the tester";
+
+function evidenceLine(e) {
+  const what = e.type === "invocation" ? e.tool + (e.summary ? `: ${e.summary}` : "") : e.type === "attachment" ? `file ${e.filename}${e.note ? `: ${e.note}` : ""}`
+    : e.type === "exploit" ? `live attempt: ${e.title}` : e.type === "artifact" ? `recorded output (${e.kind})` : "no longer available";
+  return el("li", {}, what, " ", el("small", {}, e.id + (e.intact ? "" : ", does not match its record")));
+}
+function findingBody(f, observations) {
+  const now = (list) => (list || []).filter((x) => x.current !== false);
+  const pocs = now(f.pocs), tries = now(f.exploits), seen = (f.observations || []).map((id) => observations.get(id)).filter(Boolean);
+  const written = (f.reproduction || []).length || pocs.length;
+  return el("div", { class: "body" },
+    el("p", { class: "facts" }, [["State", f.state], ["Confidence", f.confidence], ["Severity", f.severity ? `${f.severity}, set by the tester` : f.suggested_severity ? `${f.suggested_severity}, suggested by the agent` : "not rated"],
+      ["Review", f.review], ["CVSS", f.cvss], ["ID", f.id]].filter(([, v]) => v).map(([k, v]) => el("span", {}, el("small", {}, k + " "), v))),
+    f.evidence_problem ? el("p", { class: "notice warn" }, `Evidence problem: ${f.evidence_problem}`) : null,
+    block("What it is", AGENT, para(f.claim)),
+    block("Where", "", para(f.component)),
+    f.impact ? block("Impact", TESTER, para(f.impact)) : block("Impact", AGENT, para(f.agent_impact)),
+    block("How to reproduce", AGENT, steps(f.reproduction)),
+    pocs.flatMap((p) => block(`Proof of concept: ${p.title}`, TESTER, para(p.purpose), p.prerequisites ? para("Before you start: " + p.prerequisites) : null,
+      code(p.steps), p.expected ? para("Expected: " + p.expected) : null, (p.results || []).map((r) => para(`Result (${r.outcome}): ${r.observed}`)))),
+    block("How to confirm or rule it out", AGENT, para(f.validation)),
+    written ? [] : block("How to reproduce", "", el("p", { class: "muted" }, "No step-by-step instructions were recorded for this finding. " + (S.view.active ? "You can ask the agent for them in the box below, or add" : "Add") + " your own with \"droidreaver session poc add\".")),
+    tries.flatMap((x) => block(`Live test: ${(EXPLOIT[x.state] || [x.state])[0]}`, AGENT, para(x.title), para(x.claim), para("Method: " + x.technique))),
+    f.exploit_status === "blocked" ? block("Why it was not tested live", AGENT, para(f.exploit_blocked_reason)) : [],
+    (f.live_runs || []).flatMap((x) => block("Command that ran", `${x.tool}, ${new Date(x.ran_at).toLocaleString()}`, code(x.command))),
+    (f.excerpts || []).flatMap((x) => block("Code", `${x.file}, lines ${x.start} to ${x.end}`, x.note ? para(x.note) : null, code(x.code))),
+    seen.length ? block("What the agents saw", "", seen.map((o) => el("div", { class: "seen" }, el("b", {}, o.title), para(o.detail)))) : [],
+    (f.supporting || []).length ? block("Evidence for it", "", el("ul", {}, f.supporting.map(evidenceLine))) : [],
+    (f.refuting || []).length ? block("Evidence against it", "", el("ul", {}, f.refuting.map(evidenceLine))) : [],
+    f.remediation ? block("How to fix it", TESTER, para(f.remediation)) : block("How to fix it", AGENT, para(f.agent_remediation)),
+    f.severity_rationale ? block("Why this severity", TESTER, para(f.severity_rationale)) : block("Why this severity", AGENT, para(f.suggested_severity_rationale)));
+}
 function drawFindings(d) {
-  const f = S.view.findings;
-  text("findings-lead", f.total ? `${f.total} recorded, ${f.unreviewed} not reviewed. Severities are the agent's suggestions until you review them with "droidreaver session review".` : "Nothing recorded yet.");
+  const f = S.view.findings, observations = new Map(d.observations.map((o) => [o.id, o]));
+  text("findings-lead", f.total ? `${f.total} recorded, ${f.unreviewed} not reviewed. Open one for the full description. Review them with "droidreaver session review".` : "Nothing recorded yet.");
   // The demo has no records behind its list; show what the live view has.
-  const items = d.findings.length ? d.findings : (S.view.finding_list || []).map((x) => ({ ...x, outcome: x.exploit, outcome_reason: x.exploit_reason, exploits: [] }));
+  const items = d.findings.length ? d.findings : (S.view.finding_list || []).map((x) => ({ ...x, exploit_status: x.exploit, exploit_blocked_reason: x.exploit_reason }));
   keepOpen($("finding-list"), items.map((x) => el("details", { class: "record", "data-id": x.id },
-    el("summary", {}, severity(x), el("b", {}, x.title), outcome(x.outcome)),
-    el("div", { class: "body" },
-      el("small", {}, [x.id, x.state, x.review, x.confidence ? x.confidence + " confidence" : "", x.severity ? "severity set by the tester" : x.suggested_severity ? "severity suggested by the agent" : ""].filter(Boolean).join(", ")),
-      section("Component", x.component), section("Claim", x.claim), section("Why this severity", x.severity_rationale || x.suggested_severity_rationale),
-      section("Why it could not be tried live", x.outcome === "blocked" ? x.outcome_reason : ""),
-      (x.exploits || []).flatMap((p) => section(`Live attempt: ${(EXPLOIT[p.state] || [p.state])[0]}`, `${p.title}\n${p.technique}\n${p.claim}`)),
-      section("Impact", x.impact), section("Remediation", x.remediation), section("CVSS", x.cvss)))));
+    el("summary", {}, severity(x), el("b", {}, x.title), outcome(x.exploit_status)), findingBody(x, observations))));
+  if (S.finding) {
+    const n = [...$("finding-list").children].find((x) => x.dataset.id === S.finding);
+    if (n) { n.open = true; n.scrollIntoView({ block: "start" }); S.finding = null; }
+  }
   keepOpen($("observation-list"), d.observations.length ? d.observations.map((o) => el("details", { class: "record", "data-id": o.id },
     el("summary", {}, el("b", {}, o.title), el("small", {}, label(o.actor))),
-    el("div", { class: "body" }, section("Component", o.component), section("Detail", o.detail)))) : [el("p", { class: "lead" }, `${S.view.observations} recorded.`)]);
+    el("div", { class: "body" }, block("Where", "", para(o.component)), block("Detail", AGENT, para(o.detail))))) : [el("p", { class: "lead" }, `${S.view.observations} recorded.`)]);
 }
+
 function drawReports(d) {
   text("report-lead", !d.formats.length ? "The demo has no records to report on." : S.view.active ? "The run is still going, so a report made now covers what has been recorded so far." : "Built from the session's records. No model is involved.");
-  if ($("formats").children.length) return;
-  $("formats").replaceChildren(...Object.entries(FORMATS).filter(([k]) => d.formats.includes(k)).map(([k, [name, note]]) =>
-    el("button", { type: "button", onclick: () => makeReport(k, name) }, el("b", {}, name), el("small", {}, note))));
+  if (!$("formats").children.length) {
+    $("formats").replaceChildren(...Object.entries(FORMATS).filter(([k]) => d.formats.includes(k)).map(([k, [name, note]]) =>
+      el("button", { type: "button", onclick: () => makeReport(k, name) }, el("b", {}, "Download " + name), el("small", {}, note))));
+  }
+  $("redact").parentElement.hidden = !d.formats.length;
+  $("earlier").replaceChildren(...(d.reports.length ? [el("h1", {}, "Reports made earlier"), ...d.reports.map((r) => el("div", { class: "card block made" },
+    el("div", { class: "grow" }, el("b", {}, r.name), el("small", {}, [new Date(r.ts).toLocaleString(), r.redacted || r.audience === "client" ? "secrets masked" : "not masked"].join(", ")),
+      r.path ? el("small", {}, `Saved at ${r.path}`) : null, r.password ? password(r.password) : null),
+    r.id ? el("div", { class: "buttons" }, el("a", { class: "button", href: "/download/" + r.id, download: r.name }, "Download"), emailButton(r.id, r.name, !!r.password)) : null))] : []));
+}
+function password(words) {
+  return el("p", { class: "password" }, "Password: ", el("code", {}, words), el("button", { type: "button", onclick: async () => {
+    try { await navigator.clipboard.writeText(words); toast("Password copied"); } catch (e) { toast("Could not copy. Select the password instead.", true); } } }, "Copy"));
 }
 async function makeReport(format, name) {
   const buttons = [...$("formats").children], result = $("report-result");
@@ -338,11 +385,44 @@ async function makeReport(format, name) {
   result.replaceChildren(el("div", { class: "notice" }, `Making the ${name} report. A PDF can take a few seconds.`));
   try {
     const r = await post("report", { format, redact: $("redact").checked });
-    const link = el("a", { href: r.download, download: r.name }, r.name);
-    result.replaceChildren(el("div", { class: "notice" }, "Ready: ", link, r.password ? el("p", {}, "Password: ", el("code", {}, r.password), ` (also: droidreaver session report-key ${S.view.session.id})`) : null));
+    const link = el("a", { class: "button", href: r.download, download: r.name }, "Download again");
+    result.replaceChildren(el("div", { class: "card block made" }, el("div", { class: "grow" }, el("b", {}, r.name), el("small", {}, "Ready, and downloading now"), r.password ? password(r.password) : null),
+      el("div", { class: "buttons" }, link, emailButton(r.download.split("/").pop(), r.name, !!r.password))));
     link.click();
+    loadDetails(true);
   } catch (e) { result.replaceChildren(el("div", { class: "notice warn" }, e.message)); }
   buttons.forEach((b) => { b.disabled = false; });
+}
+
+// -- email: a draft for your own mail program, or the system's share window ----------------
+
+function emailButton(ref, name, locked) { return el("button", { type: "button", onclick: () => openEmail(ref, name, locked) }, "Email"); }
+function openEmail(ref, name, locked) {
+  S.mail = { ref, name, locked, file: null };
+  text("mail-file", `Attached: ${name}`);
+  text("mail-note", locked ? "The password is not in the email. Send it another way, for example by phone or chat." : "This report has no password, so anyone who gets the email can read it.");
+  $("mail-subject").value = `Security assessment report: ${S.view.session.package}`;
+  $("mail-share").hidden = true;
+  $("mail").showModal();
+  // Sharing has to start from a click with the file already at hand, so fetch it now.
+  if (navigator.canShare) {
+    const mine = S.mail;
+    fetch("/download/" + ref).then((r) => (r.ok ? r.blob() : Promise.reject())).then((b) => {
+      const file = new File([b], name, { type: b.type.split(";")[0] });
+      if (S.mail === mine && navigator.canShare({ files: [file] })) { mine.file = file; $("mail-share").hidden = false; }
+    }).catch(() => { /* the draft still works */ });
+  }
+}
+async function emailDraft() {
+  try {
+    const r = await post("email", { ref: S.mail.ref, locked: S.mail.locked, to: $("mail-to").value, subject: $("mail-subject").value });
+    el("a", { href: r.download, download: r.name }).click();
+    $("mail").close();
+    toast("Draft downloaded. Open it to check and send it from your mail program.");
+  } catch (e) { text("mail-note", e.message); }
+}
+async function shareReport() {
+  try { await navigator.share({ files: [S.mail.file], title: $("mail-subject").value }); $("mail").close(); } catch (e) { if (e.name !== "AbortError") text("mail-note", "Sharing did not work here. Use the email draft instead."); }
 }
 function drawDevice(d) {
   const serials = S.view.session.devices || [];
@@ -361,16 +441,16 @@ function drawDevice(d) {
 }
 function drawSettings(d) {
   const v = S.view, run = v.run || {}, s = d.scope, many = (x) => (x && x.length ? x.join(", ") : "none");
-  const block = (title, rows) => el("div", { class: "card block" }, el("h2", {}, title), kv(rows));
+  const group = (title, rows) => el("div", { class: "card block" }, el("h2", {}, title), kv(rows));
   $("settings").replaceChildren(
-    block("Run", [["Session", v.session.id], ["Depth", cap(v.session.depth)], ["Provider", run.provider], ["Model", run.model], ["Orchestrator step limit", run.max_steps || "none"],
+    group("Run", [["Session", v.session.id], ["Depth", cap(v.session.depth)], ["Provider", run.provider], ["Model", run.model], ["Orchestrator step limit", run.max_steps || "none"],
       ["Budget", num(v.budget.limit_usd) != null ? usd(v.budget.limit_usd) : v.budget.limit_tokens ? count(v.budget.limit_tokens) + " tokens" : "none"]]),
-    ...(s.package_name ? [block("Scope", [["Package", s.package_name], ["Other packages", many(s.permitted_packages)], ["APK SHA-256", s.apk_sha256], ["Devices", many(s.permitted_devices)],
+    ...(s.package_name ? [group("Scope", [["Package", s.package_name], ["Other packages", many(s.permitted_packages)], ["APK SHA-256", s.apk_sha256], ["Devices", many(s.permitted_devices)],
       ["Network", s.network], ["Hosts", many(s.lab_hosts)], ["Excluded", many(s.exclusions)], ["Lab auto mode", !!s.lab_auto], ["Agent may request tool installs", !!s.allow_tool_install],
       ["Authorized by", s.authorized_by], ["Authorization note", s.authorization_note], ["Confirmed", s.confirmed_at && new Date(s.confirmed_at).toLocaleString()]])] : []),
     el("p", { class: "lead" }, `To change the budget: droidreaver session budget ${v.session.id}`));
 }
-function drawDetails() { ({ findings: drawFindings, reports: drawReports, device: drawDevice, settings: drawSettings }[S.page] || (() => {}))(S.details); }
+function drawDetails() { S.drawn = S.page; ({ findings: drawFindings, reports: drawReports, device: drawDevice, settings: drawSettings }[S.page] || (() => {}))(S.details); }
 
 // -- frame: top bar, approvals, notices, composer ----------------------------------------
 
@@ -427,6 +507,7 @@ function route() {
   const [, page, arg] = location.hash.split("/");
   S.page = document.getElementById("page-" + page) ? page : "dashboard";
   if (S.page === "agents" && arg) S.agent = decodeURIComponent(arg);
+  if (S.page === "findings") S.finding = arg || null;
   document.querySelectorAll(".page").forEach((p) => { p.hidden = p.id !== "page-" + S.page; });
   document.querySelectorAll(".nav").forEach((a) => { if (a.dataset.page === S.page) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
   if (!S.view) return;
@@ -470,6 +551,9 @@ $("theme").onclick = () => {
   document.documentElement.dataset.theme = t;
   try { localStorage.setItem("droidreaver-theme", t); } catch (e) { /* storage is off */ }
 };
+$("mail-cancel").onclick = () => $("mail").close();
+$("mail-draft").onclick = emailDraft;
+$("mail-share").onclick = shareReport;
 $("pause").onclick = () => act("pause");
 $("stop").onclick = () => $("confirm").showModal();
 $("stop-no").onclick = () => $("confirm").close();

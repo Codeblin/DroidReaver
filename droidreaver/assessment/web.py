@@ -21,6 +21,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import secrets
 import socket
 import sys
@@ -54,7 +55,9 @@ HEARTBEAT_S = 10.0
 MAX_BODY = 4 * MAX_INSTRUCTION_CHARS + 4096
 FEED_LINES = 200
 SERIES_POINTS = 200
-KEPT_DOWNLOADS = 4
+KEPT_DOWNLOADS = 6
+KEPT_REPORTS = 20
+_EMAIL_RE = re.compile(r"[^\s@,;<>\"]+@[^\s@,;<>\"]+\.[^\s@,;<>\"]+")
 REPORT_FORMATS = {
     "pdf": "application/pdf",
     "pdf-locked": "application/pdf",
@@ -110,38 +113,45 @@ class SessionFeed:
         return str((a or {}).get("preview") or "")
 
     def details(self) -> dict[str, Any]:
-        """The slower reads behind the Findings, Device and Settings pages."""
-        from droidreaver.assessment.budget import Ledger
-        from droidreaver.assessment.report import _devices
+        """The slower reads behind the Findings, Reports, Device and Settings pages.
 
-        state = self.source.state
-        s = state.session()
-        outcomes, exploits = state.exploit_outcomes(), state.exploits()
-        findings = []
-        for f in state.findings():
-            findings.append({
-                **{k: f.get(k) for k in (
-                    "id", "title", "state", "review", "severity", "severity_rationale", "suggested_severity",
-                    "suggested_severity_rationale", "claim", "component", "confidence", "impact", "remediation",
-                    "proposed_by", "proposed_at", "cvss")},
-                "outcome": outcomes.get(f["id"], {}).get("status", "none"),
-                "outcome_reason": outcomes.get(f["id"], {}).get("reason", ""),
-                "exploits": [{k: x[k] for k in ("id", "title", "technique", "claim", "state", "created_at")}
-                             for x in exploits if f["id"] in x["finding_ids"] and x["superseded_by"] is None],
-            })
-        return {
-            "findings": findings,
-            "observations": [{k: o[k] for k in ("id", "title", "detail", "component", "actor", "created_at")}
-                             for o in state.observations()],
-            "devices": [{"serial": d["serial"], "summary": (d["probe"] or {}).get("summary", ""),
-                         "warnings": (d["probe"] or {}).get("warnings", []),
-                         "probed_at": (d["probe"] or {}).get("finished_at"),
-                         "data": (d["probe"] or {}).get("data", {})}
-                        for d in _devices(state, s.scope.permitted_devices)],
-            "scope": s.scope.to_dict(),
-            "limits": Ledger(state).limits().to_dict(),
-            "created_at": s.created_at,
-        }
+        Findings are the report's own records, so the page and the report cannot differ.
+        On its own connection: evidence files are hashed, which must not hold up the live view.
+        """
+        from droidreaver.assessment.budget import Ledger
+        from droidreaver.assessment.report import _devices, _Evidence, _findings
+        from droidreaver.assessment.store import SessionState
+
+        with SessionState(self.dir) as state:
+            s = state.session()
+            return {
+                "findings": _findings(_Evidence(state)),
+                "observations": [{k: o[k] for k in ("id", "title", "detail", "component", "actor", "created_at")}
+                                 for o in state.observations()],
+                "devices": [{"serial": d["serial"], "summary": (d["probe"] or {}).get("summary", ""),
+                             "warnings": (d["probe"] or {}).get("warnings", []),
+                             "probed_at": (d["probe"] or {}).get("finished_at"),
+                             "data": (d["probe"] or {}).get("data", {})}
+                            for d in _devices(state, s.scope.permitted_devices)],
+                "scope": s.scope.to_dict(),
+                "limits": Ledger(state).limits().to_dict(),
+                "created_at": s.created_at,
+                "reports": [_made_report(state, e) for e in sorted(
+                    state.events(action="report.rendered") + state.events(action="report.locked"),
+                    key=lambda e: -(e.seq or 0))][:KEPT_REPORTS],
+            }
+
+    def stored_report(self, ref: str) -> tuple[bytes, str, str] | None:
+        """(bytes, file name, type) of a report made earlier in this session."""
+        from droidreaver.assessment.store import SessionState
+
+        with SessionState(self.dir) as state:
+            made = next((r for r in map(lambda e: _made_report(state, e), state.events(action="report.rendered")
+                                        + state.events(action="report.locked")) if r["id"] and r["id"] == ref), None)
+            art = state.artifact(ref) if made else None
+            if art is None or art.kind != "report" or not state.verify_artifact(art):
+                return None
+            return state.artifact_path(art).read_bytes(), made["name"], REPORT_FORMATS[made["format"]]
 
     def send(self, target: str, text: str) -> str:
         return self.source.send_instruction(target, text)
@@ -188,7 +198,10 @@ class DemoFeed:
         return ""
 
     def details(self) -> dict[str, Any]:
-        return {"findings": [], "observations": [], "devices": [], "scope": {}, "limits": {}}
+        return {"findings": [], "observations": [], "devices": [], "scope": {}, "limits": {}, "reports": []}
+
+    def stored_report(self, _ref: str) -> None:
+        return None
 
     def report(self, _fmt: str, _redact: bool) -> tuple[bytes, str, str | None]:
         raise WebError("The demo has no records to report on.")
@@ -203,6 +216,40 @@ def _thin(points: list) -> list:
         return points
     step = (len(points) - 1) / (SERIES_POINTS - 1)
     return [points[round(i * step)] for i in range(SERIES_POINTS)]
+
+
+def _made_report(state: Any, event: Any) -> dict[str, Any]:
+    """A report made earlier, by any command. ``id`` is None when no copy was stored in the session."""
+    from droidreaver.assessment.models import OPERATOR_ACTOR
+
+    d = event.data or {}
+    fmt = d.get("format") or "pdf-locked"
+    art = state.artifact(event.correlation_id) if event.correlation_id and event.actor == OPERATOR_ACTOR else None
+    name = Path(str(d.get("path") or "").split(" (")[0]).name or f"{event.session_id}-report.{fmt.split('-')[0]}"
+    return {"id": art.id if art is not None and fmt in REPORT_FORMATS else None, "format": fmt, "name": name,
+            "ts": event.ts, "password": d.get("password"), "redacted": bool(d.get("redacted")),
+            "audience": d.get("audience") or "internal", "path": d.get("path") if art is None else None}
+
+
+def email_draft(data: bytes, name: str, ctype: str, *, to: str, subject: str, locked: bool) -> bytes:
+    """An unsent message with the report attached, for the operator's own mail program.
+
+    DroidReaver sends no mail itself. The password never goes into the draft: anyone who gets
+    the message would then have both the file and its key.
+    """
+    from email.message import EmailMessage
+    from email.policy import SMTP
+
+    msg = EmailMessage(policy=SMTP)
+    msg["X-Unsent"] = "1"  # opens as a draft to finish and send
+    if to:
+        msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content("Hello,\n\nThe security assessment report is attached.\n"
+                    + ("It is protected with a password, which I will send you separately.\n" if locked else ""))
+    kind, sub = ctype.split(";")[0].split("/")
+    msg.add_attachment(data, maintype=kind, subtype=sub, filename=name)
+    return msg.as_bytes()
 
 
 def report_formats() -> list[str]:
@@ -355,6 +402,7 @@ class Dashboard:
         self._read_at = 0.0
         self._downloads: dict[str, tuple[bytes, str, str]] = {}
         self._report_lock = threading.Lock()
+        self._offer_lock = threading.Lock()
         self._formats: list[str] | None = None
         handler = type("Handler", (_Handler,), {"dash": self})
         try:
@@ -429,6 +477,8 @@ class Dashboard:
     def act(self, name: str, body: dict[str, Any]) -> dict[str, Any]:
         if name == "report":
             return self._report(body)
+        if name == "email":
+            return self._email(body)
         with self.lock:
             if self.stopping.is_set():
                 raise WebError("the dashboard has closed")
@@ -473,11 +523,34 @@ class Dashboard:
         # Not under the feed lock: printing a PDF takes seconds and has its own connection.
         with self._report_lock:
             data, name, password = self.feed.report(fmt, body.get("redact") is True)
-            ref = secrets.token_urlsafe(12)
-            self._downloads[ref] = (data, name, REPORT_FORMATS[fmt])
+        return {**self._offer(data, name, REPORT_FORMATS[fmt]), "password": password}
+
+    def _offer(self, data: bytes, name: str, ctype: str) -> dict[str, Any]:
+        """Keep a file ready for download; only the last few are kept."""
+        ref = secrets.token_urlsafe(12)
+        with self._offer_lock:
+            self._downloads[ref] = (data, name, ctype)
             for old in list(self._downloads)[:-KEPT_DOWNLOADS]:
                 del self._downloads[old]
-        return {"download": f"/download/{ref}", "name": name, "password": password}
+        return {"download": f"/download/{ref}", "name": name}
+
+    def file(self, ref: Any) -> tuple[bytes, str, str] | None:
+        """A file made for this page, or a report stored in the session."""
+        ref = str(ref or "")
+        return self._downloads.get(ref) or self.feed.stored_report(ref)
+
+    def _email(self, body: dict[str, Any]) -> dict[str, Any]:
+        """An email draft with one report attached. Nothing is sent."""
+        got = self.file(body.get("ref"))
+        if got is None:
+            raise WebError("That report is no longer available. Make it again.")
+        to = [a.strip() for a in re.split("[,;]", str(body.get("to") or "")) if a.strip()]
+        if any(not _EMAIL_RE.fullmatch(a) for a in to):
+            raise WebError("Check the email address.")
+        subject = " ".join(str(body.get("subject") or "").split())[:200] or "Security assessment report"
+        data, name, ctype = got
+        draft = email_draft(data, name, ctype, to=", ".join(to), subject=subject, locked=body.get("locked") is True)
+        return self._offer(draft, f"{Path(name).stem}-email.eml", "message/rfc822")
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -549,15 +622,12 @@ class _Handler(BaseHTTPRequestHandler):
             return self._stream()
         if url.path == "/api/details":
             try:
-                with self.dash.lock:
-                    if self.dash.stopping.is_set():
-                        raise WebError("the dashboard has closed")
-                    details = self.dash.feed.details()
+                details = self.dash.feed.details()
                 return self._json(200, {**details, "formats": self.dash.formats()})
             except Exception as e:  # noqa: BLE001 - e.g. the database is busy; the page says so
                 return self._json(503, {"error": f"Could not read the session: {e}"})
         if url.path.startswith("/download/"):
-            got = self.dash._downloads.get(url.path.removeprefix("/download/"))
+            got = self.dash.file(url.path.removeprefix("/download/"))
             if got:
                 data, name, ctype = got
                 return self._send(200, data, ctype, {"Content-Disposition": f'attachment; filename="{name}"'})
@@ -569,7 +639,7 @@ class _Handler(BaseHTTPRequestHandler):
                 or (origin is not None and origin != f"http://{self.headers.get('Host')}"):
             return self._refuse(403, "Refused.")
         name = urlsplit(self.path).path.removeprefix("/api/")
-        if name not in ("message", "approve", "deny", "pause", "stop", "report"):
+        if name not in ("message", "approve", "deny", "pause", "stop", "report", "email"):
             return self._refuse(404, "Not found.")
         try:
             length = int(self.headers.get("Content-Length", ""))
