@@ -22,6 +22,16 @@ AppHeader {
     border-bottom: solid #1c2432;
 }
 
+#weblink {
+    height: 1;
+    padding: 0 2;
+    background: #11161f;
+}
+
+#weblink:hover {
+    background: #1c2432;
+}
+
 /* -- approval banner: loud, shown only while an action waits ------------------ */
 
 #approval-banner {

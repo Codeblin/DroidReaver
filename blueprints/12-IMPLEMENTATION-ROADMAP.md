@@ -10,7 +10,7 @@ M0–M9 (foundations, agent, skills, delegation, findings, reporting, interfaces
 2. **PoC / exploit scripting and orchestrator chaining.** A finding declares the method it needs; the agent writes and runs the PoC that tests it, and a live-proven result becomes an **exploit**. The orchestrator combines findings/exploits into new ones. (The finding-proof mechanics and the agent-launcher fix "Slice A" are owned by the separate validation thread — build on them, do not duplicate.)
 3. **HTTP dynamic testing.** When a finding points at the backend (e.g. "the flag lives on the server"), the agent uses all in-scope tools and methods to test it — bounded, host-scoped egress and probing — to turn it into an exploit. **The agent discovers the hosts itself** (manifest, network-security-config, URLs in decompiled code) and proposes them; the operator authorizes each in-run rather than typing `--lab-host` up front. Mechanism in doc 15 §42 (the `discretionary` network policy, implemented 2026-12-22).
 4. **Native decompilation, RE and patching.** Ghidra-headless (and the REA direction, doc 15 §36), deeper native analysis, and binary/`.so` patching → repackage → re-sign → install on an authorized device.
-5. **Web dashboard (last).** The localhost live view over the event store, built once the capabilities above exist to show.
+5. **Web dashboard (last).** The localhost live view over the event store, built once the capabilities above exist to show. Built on `feat/web-dashboard` (doc 15 §50), #88.
 
 The M10/M11 definitions below are kept for reference and are **re-sequenced and superseded** by items 1–5 above; see doc 15 §39 for the detailed slicing.
 

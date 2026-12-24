@@ -1165,7 +1165,28 @@ Tests: `tests/test_finding_outcomes.py`. **Not tested:** a live model run and Wi
 
 Tests: `tests/test_report_layout.py`. **Not tested:** a live model run, Windows, and Microsoft Word (the DOCX was opened in LibreOffice).
 
-## 50. Runs end when the work ends (on `feat/no-step-limits`, not merged)
+## 50. Web dashboard, M9.7 (#88)
+
+The browser view of a run, after sst's reference image (`design/web-dashboard-reference.png` in the project files) and blueprint 16 §3.11.
+
+| Area | What changed |
+|---|---|
+| Local server on the standard library: static page, server-sent events, POST actions. One database connection behind a lock, read at most every 0.7 s however many tabs are open; a tab gets the state when it changes and only new conversation entries | `web.py` (`Dashboard`, `SessionFeed`, `build_view`) |
+| Access: loopback only, per-start key in the link, `HttpOnly` cookie, `Host` and `Origin` checks, strict CSP. See `THREAT_MODEL.md` | `web.py` (`_Handler`) |
+| Pages: Dashboard, Agents (each agent's messages, or the full log), Findings, Reports, Device, Settings (read-only), dark and light | `webui/` |
+| Conversation entries are classified by the terminal view's own code, so both views agree | `web.py`, `tui.py` (`_classify`) |
+| `--web/--no-web` and `--web-port` on `engage` and `session run`; `session dashboard`; `Ctrl+O` in the terminal view; `engage --demo` | `session_cli.py`, `assess_cli.py`, `tui.py` |
+| Findings page shows the report's own finding records, so the two cannot differ. This includes the agent's write-up from §49 (`agent_impact`, `agent_remediation`, `reproduction`, `excerpts`, `live_runs`); findings from older sessions have no steps unless a proof of concept was recorded | `web.py` (`details`), `webui/app.js` (`findingBody`) |
+| Reports: download, password with a copy button, list of earlier reports. Email is a draft file (`.eml`, `X-Unsent`) or the system share window; DroidReaver has no mail account and sends nothing | `web.py` (`email_draft`, `stored_report`) |
+| The address in the terminal view is a line of its own; clicking it opens the page. A run does not open the browser by itself (sst's choice); `session dashboard` does, unless `--no-open` | `tui.py` (`WebLink`) |
+
+**Differences from the reference image.** The CPU, memory and disk chart is spend over time instead, because DroidReaver does not measure those. "Execution progress" is coverage of the expected areas, the only progress the records support, and it stays meaningful for a run without a step limit. The model is shown but cannot be switched during a run. The default port is 8765 because Burp and mitmproxy use 8080.
+
+**Known limits:** after a resume, a reloaded page shows the current run's activity only, like the terminal view. A message is read only while the run is open (see §51); after that it is stored for the next run, and the page says so. Client-audience reports, finding reviews and budget changes stay in the terminal.
+
+Tests: `tests/test_web.py`. Also checked in Chromium with the demo and a mock-provider run. PDF, locked PDF and Markdown downloads and the email draft were made from the page there. **Not tested:** a live model run, a real device, Windows, Firefox and Safari, opening the draft in a mail program, and the share window.
+
+## 51. Runs end when the work ends (#89, not merged)
 
 **What went wrong.** In a live extended run (2026-12-24, GLM-4.6, $0.96 of the budget, 3 workers) the root stopped with `no-progress` after 12 steps, all 3 workers were incomplete, and no finding was tried live. Refusing `finish` counted as an idle turn, so three refusals from the gates of §46 to §48 ended the run (reproduced with the mock provider). `net.http` could not send the app's API key header, so API findings could not be tested. sst's decision: no step limits; only a budget, if one is set, and an exhausted scope end a run, and the agents can be restarted afterwards.
 
@@ -1176,10 +1197,10 @@ Tests: `tests/test_report_layout.py`. **Not tested:** a live model run, Windows,
 | The budget is optional. A worker has an allocation only when the session has a limit | `budget.py` (`create_worker`), `session_cli.py` |
 | `finish` is refused once per coverage record that is `partial` or `gap`; recording it again with the obstacle settles it | `agent.py` (`_shallow_block`) |
 | Past 300,000 characters the conversation is rebuilt from the briefing, the records and the last 6 turns | `agent.py` (`_renew_context`) |
-| In the dashboard the run stays open after the work ends, with the session still `running` (`agent.idle`, `agent.resumed`). A message to the root continues its conversation; one to an ended worker starts a new worker on the same task. This also lifts a pause | `agent.py` (`_standby`, `_answer_worker_notes`), `live.py`, `tui.py` |
+| In the terminal view and the web page the run stays open after the work ends, with the session still `running` (`agent.idle`, `agent.resumed`). A message to the root continues its conversation; one to an ended worker starts a new worker on the same task. This also lifts a pause | `agent.py` (`_standby`, `_answer_worker_notes`), `live.py`, `tui.py`, `session_cli.py` |
 | `completed` sessions can move back to `running` with `session run` | `models.py`, `session_cli.py` |
 | `net.http` v2 takes request headers, bound to the approval. `Host`, framing and proxy headers and control characters are refused | `net_http.py` |
 
-**Known limits:** without a budget only the no-progress limit and the operator stop a run, so a model that keeps finding new things to read keeps spending. A message to a running worker is still read at its next step, and the root reads messages only after its running workers end. The basic Rich live view, used when Textual is missing, does not stay open.
+**Known limits:** without a budget only the no-progress limit and the operator stop a run, so a model that keeps finding new things to read keeps spending. A message to a running worker is still read at its next step, and the root reads messages only after its running workers end. The basic Rich live view (used when Textual is missing) and `--plain` stay open only with the web page, until Ctrl+C.
 
 Tests: `tests/test_open_ended_runs.py`, `tests/test_net_http.py`. **Not tested:** a live model run and Windows.

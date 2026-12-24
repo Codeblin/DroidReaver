@@ -141,7 +141,8 @@ def test_run_in_a_terminal_uses_the_live_view(env, monkeypatch) -> None:
     # and never emit \x1b[?1049h, which is what we assert on here.
     monkeypatch.setattr(session_cli, "console", Console(file=buf, force_terminal=True, width=140,
                                                         color_system=None, legacy_windows=False))
-    r = _cli("session", "run", sid_, "--yes")
+    # Without a page to write in, this view ends with the work.
+    r = _cli("session", "run", sid_, "--yes", "--no-web")
     assert r.exit_code == 0, r.output
     out = buf.getvalue()
     assert "\x1b[?1049h" in out and "Run ended: finished" in out
@@ -162,8 +163,9 @@ def test_run_uses_the_textual_view_when_the_ui_extra_is_available(env, monkeypat
 
     calls = {"n": 0}
 
-    def fake_run_session(session_dir, *, worker, cancel=None):
+    def fake_run_session(session_dir, *, worker, cancel=None, web=None):
         calls["n"] += 1
+        assert web is not None and web.address.startswith("http://127.0.0.1:")  # served next to the view
         with ThreadPoolExecutor(1) as pool, SessionState(session_dir) as view:
             run = pool.submit(worker)
             # The run waits for the operator after the work ended; close the dashboard then.

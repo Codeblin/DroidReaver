@@ -83,7 +83,7 @@ where = ["."]
 include = ["droidreaver*"]
 
 [tool.setuptools.package-data]
-droidreaver = ["../droidreaver.toml.default", "scripts/*.js", "banner_art.txt", "assessment/skills/*.toml", "assessment/*.tcss"]
+droidreaver = ["../droidreaver.toml.default", "scripts/*.js", "banner_art.txt", "assessment/skills/*.toml", "assessment/*.tcss", "assessment/webui/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

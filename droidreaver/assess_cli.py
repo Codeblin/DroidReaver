@@ -25,7 +25,14 @@ from droidreaver.assessment.instructions import (
     load_instructions,
     store_instructions,
 )
-from droidreaver.session_cli import NO_WORKER_LIMIT, agents_text, console, session_init, session_run
+from droidreaver.session_cli import (
+    NO_WORKER_LIMIT,
+    agents_text,
+    console,
+    session_init,
+    session_run,
+    web_dashboard,
+)
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -166,6 +173,11 @@ def _resolve_devices(devices: tuple[str, ...]) -> tuple[str, ...]:
 @click.option("--mask-provider", "-mask-provider", "mask_provider", is_flag=True,
               help="Mask secrets and personal data out of everything sent to the model provider (and the stored "
                    "transcript). Off by default: the agent reasons over the raw tool output.")
+@click.option("--web/--no-web", "web", default=None,
+              help="Serve the web dashboard for this run on 127.0.0.1 and print its link "
+                   "(default: on with the live view, off with --plain)")
+@click.option("--web-port", type=click.IntRange(1, 65535), default=None,
+              help="Port for the web dashboard (default: 8765, or a free one when it is taken)")
 @click.option("--yes", "-y", "assume_yes", is_flag=True, help="Skip the single start prompt")
 @click.pass_context
 def engage(
@@ -195,6 +207,8 @@ def engage(
     browser: str | None,
     plain: bool,
     mask_provider: bool,
+    web: bool | None,
+    web_port: int | None,
     assume_yes: bool,
 ) -> None:
     """Engage a target with the pentest agent — one command, one window.
@@ -222,13 +236,17 @@ def engage(
     the dashboard you can then write to any agent to start it again; the report
     is written when you close it. A run that stops early still gets a
     report; resume it with `droidreaver session run`.
+
+    With the live view the run can also be followed in the browser, on this machine
+    only, with the same controls and report downloads. Click the link in the view or
+    press Ctrl+O to open it (--no-web turns it off).
     """
     import tempfile
 
     from droidreaver.config import ensure_config, load_config
 
     if demo:
-        _run_demo(plain)
+        _run_demo(plain, web=web is not False, web_port=web_port)
         return
 
     if not target:
@@ -330,7 +348,7 @@ def engage(
     try:
         ctx.invoke(session_run, session_id=sid, max_steps=max_steps, max_workers=max_workers,
                    max_parallel=max_parallel, assume_yes=True, plain=plain, quiet=True,
-                   mask_provider=mask_provider)
+                   mask_provider=mask_provider, web=web, web_port=web_port)
     except SystemExit as e:
         if e.code not in (0, None):
             console.print(f"Session [cyan]{sid}[/] did not finish. Resume it with "
@@ -455,7 +473,7 @@ def _require_ui(plain: bool) -> None:
         raise click.UsageError(tui.INSTALL_HINT)
 
 
-def _run_demo(plain: bool) -> None:
+def _run_demo(plain: bool, *, web: bool = False, web_port: int | None = None) -> None:
     """Drive the engage dashboard with scripted fake agents — no model, no device, no cost."""
     import threading
 
@@ -470,10 +488,12 @@ def _run_demo(plain: bool) -> None:
         return
 
     from droidreaver.assessment.demo import DemoWorld, _script
+    from droidreaver.assessment.web import DemoFeed
 
     world = DemoWorld()
     stop = threading.Event()
-    tui.run_demo(world, script=lambda: _script(world, stop), stop_event=stop)
+    with web_dashboard(DemoFeed(world), enabled=web, port=web_port) as dash:
+        tui.run_demo(world, script=lambda: _script(world, stop), stop_event=stop, web=dash)
 
 
 def _load_instructions(instruction: str | None, files: tuple[Path, ...]) -> list[Instruction]:
