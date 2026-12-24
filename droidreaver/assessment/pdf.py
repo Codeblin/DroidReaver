@@ -85,6 +85,7 @@ def _argv(browser: Path, html: Path, pdf: Path, profile: Path, *, sandbox: bool 
         "--disable-default-apps",
         f"--user-data-dir={profile}",
         "--no-pdf-header-footer",
+        "--generate-pdf-document-outline",  # bookmarks from the headings
         "--print-to-pdf-no-header",  # older Chromium spelling; unknown flags are ignored
         f"--print-to-pdf={pdf}",
     ]

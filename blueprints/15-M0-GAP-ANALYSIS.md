@@ -1109,7 +1109,7 @@ Tests: `tests/test_approval_flow.py`. **Not tested:** a live model run, a real i
 
 | Area | What changed |
 |---|---|
-| (Removed in §49) Worker step limit by depth: basic 20, extended 40, deep 60. A `delegate` call can still ask for fewer | `depth.py` (`worker_steps`), `session_cli.py` |
+| (Removed in §50) Worker step limit by depth: basic 20, extended 40, deep 60. A `delegate` call can still ask for fewer | `depth.py` (`worker_steps`), `session_cli.py` |
 | Any agent with at least 10 steps is told once, 5 steps before the end, to conclude its lead and record what it knows | `agent.py` (`_warn_steps_left`) |
 | At the step or budget limit, root and workers get up to 2 calls with recording tools only. They are not counted as steps at the step limit. A worker also lists its unfinished leads | `agent.py` (`_closing_turn`) |
 | After its first call a worker keeps enough of its allocation for one more call of the same size, so the closing call can be paid for | `budget.py` (`_allocation_problem`) |
@@ -1149,7 +1149,23 @@ Tests: `tests/test_worker_handoff.py`. **Not tested:** a live model run and Wind
 
 Tests: `tests/test_finding_outcomes.py`. **Not tested:** a live model run and Windows.
 
-## 49. Runs end when the work ends (on `feat/no-step-limits`, not merged)
+## 49. Reports a developer can act on (#87)
+
+**What went wrong.** The PDF was plain text and tables: no figures, no code, columns too narrow to read, near-empty pages. Every finding said "Not described" and "Not provided" for impact and remediation, because only the tester could write them.
+
+| Area | What changed |
+|---|---|
+| `propose_finding` and `update_finding` take `impact`, `remediation`, `reproduction` and `code_refs`. A reference must point at lines a recorded `code.read` returned; a bad one is dropped and reported, the finding is kept. Schema 13 | `store.py`, `agent.py` |
+| Code excerpts and repeatable commands, built from the recorded tool runs | `report_evidence.py`, `report.py` (format 14) |
+| General guidance per weakness class, used only when nobody wrote a fix | `guidance.py` |
+| New layout for HTML and PDF; the same blocks go to Word, with tables for the figures | `client_report.py`, `report_html.py`, `pdf.py` |
+| `render_html` and `render_docx` take `pictures`, for the screenshot evidence feature. Client and redacted reports show only pictures marked `client_ok` | `client_report.py`, `report_html.py` |
+
+**Known limits:** the agent's impact, fix and steps are model-written and not checked. Guidance is matched on the finding's title and can pick the wrong class. Excerpts for older findings are chosen from their text and can miss the best lines. Page numbers need Chrome or Edge 131 or later.
+
+Tests: `tests/test_report_layout.py`. **Not tested:** a live model run, Windows, and Microsoft Word (the DOCX was opened in LibreOffice).
+
+## 50. Runs end when the work ends (on `feat/no-step-limits`, not merged)
 
 **What went wrong.** In a live extended run (2026-12-24, GLM-4.6, $0.96 of the budget, 3 workers) the root stopped with `no-progress` after 12 steps, all 3 workers were incomplete, and no finding was tried live. Refusing `finish` counted as an idle turn, so three refusals from the gates of §46 to §48 ended the run (reproduced with the mock provider). `net.http` could not send the app's API key header, so API findings could not be tested. sst's decision: no step limits; only a budget, if one is set, and an exhausted scope end a run, and the agents can be restarted afterwards.
 

@@ -663,7 +663,7 @@ def test_report_counts_tool_runs_per_worker(state) -> None:
     _agent(state, provider, parallel=2).run()
     report = build_report(state)
     assert [w["tool_runs"] for w in report["workers"]] == [1, 0]
-    assert report["format_version"] == "13"
+    assert report["format_version"] == "14"
     md = render_markdown(report)
     assert "| Tool runs |" in md
 

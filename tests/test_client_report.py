@@ -248,9 +248,9 @@ def test_finding_detail_has_impact_remediation_and_rationale(state) -> None:
     _session(state)
     html_text = render_html(for_audience(build_report(state), "client"))
     for text in ("An attacker with USB access can debug.", "Set android:debuggable to false in release builds.",
-                 "attach a debugger", "Not provided by the tester.", "Reproduction prerequisites"):
+                 "attach a debugger", "How to reproduce", "general guidance"):
         assert text in html_text
-    summary = html_text[html_text.index("1. Executive summary"):html_text.index("2. Scope")]
+    summary = html_text[html_text.rindex("1. Executive summary"):html_text.rindex("2. Scope")]
     assert "1 finding confirmed and accepted by the reviewer: 1 High." in summary
     assert "not written by a model" in summary
 
@@ -260,7 +260,7 @@ def test_cover_shows_identity_and_classification(state) -> None:
     client = for_audience(build_report(state, generated_at=GEN), "client", classification="Client X: Restricted")
     html_text = render_html(client)
     assert state.session().scope.apk_sha256 in html_text
-    assert "Client X: Restricted" in html_text and GEN in html_text
+    assert "Client X: Restricted" in html_text and "16 Dec 2026, 00:00 UTC" in html_text
     footer = zipfile.ZipFile(io.BytesIO(render_docx(client))).read("word/footer1.xml").decode()
     assert "CLIENT X: RESTRICTED" in footer and "PAGE" in footer
 
@@ -275,7 +275,8 @@ def test_html_is_self_contained_and_escaped(state) -> None:
     assert html_text.startswith("<!DOCTYPE html>")
     assert "<script" not in html_text.lower() and "<img" not in html_text.lower()
     assert "&lt;script&gt;" in html_text and "&amp;" in html_text
-    assert not re.search(r"(?i)<[^>]*\b(src|href)=", html_text)  # no external resources or links
+    assert not re.search(r"(?i)<[^>]*\bsrc=", html_text)
+    assert not re.search(r'(?i)<[^>]*\bhref="(?!#)', html_text)  # links only inside the document
     assert not re.search(r"(?i)(@import|url\(|https?://)", html_text)
     assert "@media print" in html_text and "break-before:page" in html_text
 
@@ -299,7 +300,7 @@ def test_docx_is_a_valid_package_and_deterministic(state) -> None:
     assert "Debuggable release build" in text and "Executive summary" in text
     styles = [p.get(f"{W}val") for p in root.iter(f"{W}pStyle")]
     assert styles.count("Heading1") == 10 and "Title" in styles and "ListBullet" in styles
-    assert len(list(root.iter(f"{W}pageBreakBefore"))) == 10
+    assert len(list(root.iter(f"{W}pageBreakBefore"))) == 4
 
 
 def test_docx_drops_characters_xml_cannot_carry(state) -> None:
