@@ -146,6 +146,11 @@ class CancelToken:
         self.reason = reason
         self._event.set()
 
+    def reset(self) -> None:
+        """Allow new work after a pause that the operator lifted."""
+        self.reason = ""
+        self._event.clear()
+
     @property
     def cancelled(self) -> bool:
         return self._event.is_set()

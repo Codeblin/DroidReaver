@@ -14,6 +14,16 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 - Workers go deeper. One worker may now take 20, 40 or 60 steps in a basic, extended or deep run; it was always 12. Near the limit it is told to bring its lead to a conclusion, and when its steps or budget run out it gets up to two recording-only calls to save its findings and list the leads it did not finish. While it has steps left it cannot finish with follow-ups or partly examined areas of its own, up to three reminders. The main agent gets the same warning and closing calls at its step limit.
 - With workers enabled, the main agent leaves deep work to them. Its own code reading and app testing (Frida, consoles, starting components, HTTP) are refused while a worker can be started or continued and the budget allows it; otherwise it still does the work itself. It can continue a worker that ended with `delegate(continue_worker=...)`: a fresh worker takes over with the evidence, notes and unfinished leads, up to 2 times per task and without using up the `--workers` limit. It cannot finish while a worker that was cut off left leads nobody followed, up to three reminders.
 - Every finding of medium or higher severity now ends with a live outcome when a device method is available: proven, tried without proof, or blocked with the reason (new agent tool `exploit_blocked`). The agent that found it makes the attempt, `finish` is refused (at most 3 times) while one is missing, and the dashboard and report show the outcome of each finding (report format 13).
+- Runs no longer stop with `no-progress` when `finish` is refused because work is still open. The refusal counted as a turn without progress, so three of them ended the run before the open findings were tried.
+- `net.http` can send request headers, such as an API key found in the app or a session token. They are shown to the operator with the request. `Host` and other headers that decide where a request goes are refused.
+- An overlong conversation restarts from a fresh briefing built from the session records plus the latest turns, so a long run does not outgrow the model's context.
+
+### Changed
+
+- No step limits. The main agent and its workers run until the scope is exhausted or a budget you set is used up, and a run may start as many workers as it needs. `--max-steps` and `-w` set a limit only when you give them. The worker step limits of 20, 40 and 60 are gone.
+- The budget is optional: `engage` and `session run` work without one, and `-b none` ignores the default saved by `agent setup`.
+- `finish` is refused once for each coverage area that is only partly examined or was skipped, until the area is examined or its exact obstacle is recorded.
+- The `engage` dashboard stays connected after the work ends. A message to the orchestrator or any worker, including one that has ended, starts the work again. The report is written when you close the dashboard. A completed session can be run again.
 
 ### Added
 

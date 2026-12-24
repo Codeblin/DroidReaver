@@ -6,7 +6,7 @@ operator. The runtime, not the model, enforces every boundary:
 
 - one runner per session (OS file lock) and crash reconciliation of the budget;
 - a fixed tool allowlist, all calls through the policy gateway;
-- a step limit, a budget, a no-progress limit and cooperative cancellation;
+- an optional budget, a no-progress limit and cooperative cancellation (no step limit unless asked for);
 - observations are rejected unless every evidence ID resolves to successful
   tool work in this session.
 
@@ -53,6 +53,7 @@ resume, or end it with ``session stop``.
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 from collections.abc import Iterator
@@ -196,6 +197,8 @@ WORKER_TOOLS = frozenset({
 })
 STEPS_WARNING = 5  # an agent is told to consolidate when this many steps are left
 NOT_WHEN_CLOSING = ("load_skill", "exploit_blocked")  # an agent that ran out did not find an obstacle
+KEEP_TURNS = 6  # latest turns kept word for word when an overlong conversation restarts
+STANDBY_POLL_S = 0.3  # how often an open dashboard's idle run looks for a message
 CLOSING_CALLS = 2  # recording-only calls an agent gets after its budget or steps run out
 HIGH_VALUE_SEVERITIES = frozenset({"medium", "high", "critical"})
 # Size allowance for a worker's task briefing when estimating what its calls cost.
@@ -230,22 +233,24 @@ class StopReason(str, Enum):
 
 @dataclass(frozen=True)
 class AgentLimits:
-    max_steps: int = 25  # model calls per run
+    max_steps: int | None = None  # model calls per run; None = no limit
     max_output_tokens: int = 4096
     max_idle_turns: int = 3  # consecutive turns with no new evidence, observation or question
     max_repeat_calls: int = 1  # identical tool calls allowed before refusing
     tool_result_chars: int = 10_000
     context_tool_chars: int = 60_000  # older tool results are elided past this
-    max_workers: int = 0  # workers the root may create per run; 0 disables delegation
-    worker_max_steps: int = 12  # upper bound for one worker's model calls
+    context_chars: int = 300_000  # past this the conversation restarts from a fresh briefing and its last turns
+    max_workers: int | None = 0  # workers the root may create per run; 0 disables delegation, None = no limit
+    worker_max_steps: int | None = None  # upper bound for one worker's model calls; None = no limit
     worker_max_share_pct: int = 50  # largest share of the remaining work budget one worker may get
     max_parallel_workers: int = 1  # workers that may run at the same time; 1 runs them one after another
     worker_min_calls: int = 2  # a worker's allocation covers at least this many worst-case calls; 0 = no floor
     max_finish_nudges: int = 0  # times finish is refused while expected areas have no coverage status; the CLI run enables it
+    exhaust_scope: bool = False  # refuse finish while areas are partial or skipped without an obstacle (the CLI enables it)
     enforce_delegation: bool = False  # refuse the root's deep work while a worker can take it (the CLI enables it)
     max_gather_streak: int = 0  # read-only tool calls without a consolidation action before a steer; 0 disables (CLI enables it)
 
-    def to_dict(self) -> dict[str, int]:
+    def to_dict(self) -> dict[str, int | None]:
         return dict(self.__dict__)
 
 
@@ -671,8 +676,6 @@ DELEGATE_TOOL = ToolDef(
             "skills": {"type": "array", "items": {"type": "string"}, "description": "Skill IDs to suggest"},
             "context": {"type": "array", "items": {"type": "string"},
                         "description": f"Up to {MAX_CONTEXT_REFS} references the worker needs: i-..., a-..., o-..., f-... IDs"},
-            "max_steps": {"type": "integer", "description": "Model calls the worker may make. Leave it out for the "
-                                                             "full limit; set it only for a small, single check"},
             "budget_share_pct": {"type": "integer",
                                  "description": "Percent of the remaining work budget for this worker (default 25)"},
         },
@@ -1019,6 +1022,10 @@ class SupervisedAgent:
         self._workers_run = 0
         self._continued = 0  # workers started to continue another one; not counted against max_workers
         self._workers_unaffordable = False  # the budget has no room for another worker
+        self.stay_open = False  # engage's dashboard: when the work ends, wait for the operator's next message
+        self._steps_base = 0  # steps already taken when the operator last restarted the run
+        self._gaps_sent_back: set[str] = set()  # coverage records finish already questioned (root)
+        self._delivered = {e.seq or 0 for e in active_notes(state) if e.result.startswith("w-")}
         self._handoff_refusals = 0  # refused deep calls since the last worker was started
         self._handoff_nudges = 0  # refusals of finish while a stopped worker left leads behind
         self._finish_nudges = 0  # consolidation refusals of finish so far (D-synthesis)
@@ -1036,11 +1043,21 @@ class SupervisedAgent:
 
     @property
     def delegation(self) -> bool:
-        return self.limits.max_workers > 0
+        return self.limits.max_workers != 0
 
     @property
     def parallel(self) -> int:
-        return max(1, min(self.limits.max_parallel_workers, MAX_PARALLEL_WORKERS, self.limits.max_workers or 1))
+        workers = self.limits.max_workers
+        cap = MAX_PARALLEL_WORKERS if workers is None else (workers or 1)
+        return max(1, min(self.limits.max_parallel_workers, MAX_PARALLEL_WORKERS, cap))
+
+    @property
+    def _workers_free(self) -> float:
+        """How many more workers this run may start (infinite without a limit)."""
+        return math.inf if self.limits.max_workers is None else self.limits.max_workers - self._workers_run
+
+    def _out_of_steps(self) -> bool:
+        return self.limits.max_steps is not None and self._result.steps - self._steps_base >= self.limits.max_steps
 
     def _internal_defs(self) -> tuple[ToolDef, ...]:
         defs = tuple(INTERNAL_TOOLS.values())
@@ -1135,7 +1152,7 @@ class SupervisedAgent:
         if len(self.profile.areas) < DELEGATION_NUDGE_MIN_AREAS:
             return None
         return (
-            f"You were given {self.limits.max_workers} worker(s) and used none, covering this "
+            f"You could start workers and used none, covering this "
             f"{len(self.profile.areas)}-area engagement entirely yourself. Delegation is the default here, not "
             "an afterthought. Split the remaining open work - any dynamic validation, deeper per-area code "
             "review, or leads you have not driven to a PoC - into non-overlapping tasks and hand them to workers "
@@ -1169,7 +1186,7 @@ class SupervisedAgent:
             return None
         if self._workers_unaffordable:
             return None
-        free = self.limits.max_workers - self._workers_run
+        free = self._workers_free
         ended = self._continuable()
         if free <= 0 and not ended:
             return None
@@ -1178,7 +1195,7 @@ class SupervisedAgent:
             ways.append("continue a worker that knows the area with delegate(continue_worker=...): "
                         + ", ".join(f"{w['id']} ({_clip(w['objective'], 80)})" for w in ended[-4:]))
         if free > 0:
-            ways.append(f"start a new worker with delegate ({free} left)")
+            ways.append("start a new worker with delegate" + ("" if free == math.inf else f" ({free} left)"))
         return (f"{_wire_name(tool)} is a worker's job in this run. Hand this over with a precise objective: "
                 + "; or ".join(ways) + ".")
 
@@ -1196,6 +1213,28 @@ class SupervisedAgent:
         return (f"These workers were cut off and left leads that nobody followed: {lines}. Continue them with "
                 "delegate(continue_worker=...), or say in your finish summary why a lead is not worth following, "
                 "then call finish again.")
+
+    def _shallow_block(self) -> str | None:
+        """Why ``finish`` is refused while areas are only partly examined or left as a gap, or None.
+
+        The run ends when the scope is exhausted, not when every area has a record. Each coverage
+        record is questioned once: recording it again with the exact obstacle settles it.
+        """
+        if not self.limits.exhaust_scope:
+            return None
+        current = self.state.coverage()
+        shallow = [(a, c) for a, c in current.items()
+                   if c["status"] in ("partial", "gap") and c["id"] not in self._gaps_sent_back]
+        if not shallow:
+            return None
+        self._gaps_sent_back.update(c["id"] for _a, c in shallow)
+        lines = "; ".join(f"{a} [{c['status']}]: {_clip(c['note'], 200)}" for a, c in shallow)
+        how = ("Hand what is left to workers (delegate, or continue_worker for the one that knows the area)"
+               if self.delegation else "Examine what is left")
+        return (f"The test is not exhausted. These areas are only partly examined or were skipped: {lines}. {how}, "
+                "then update their coverage. There is no step limit, so being short of steps is not a reason. If "
+                "something really cannot be examined here, record the coverage again with the exact obstacle. Then "
+                "call finish.")
 
     def _unproven_high_value_findings(self) -> list[tuple[str, str]]:
         """(id, title) of the medium+ findings with no live outcome: not tried, and no reason why not.
@@ -1242,6 +1281,10 @@ class SupervisedAgent:
         return prompt + _approval_rules(self.state) if self.consequential else prompt
 
     # -- helpers ---------------------------------------------------------------
+
+    def _budgeted(self) -> bool:
+        limits = self.model.ledger.limits()
+        return limits.max_cost_micros is not None or limits.max_tokens is not None
 
     def _event(self, action: str, result: str, **data: Any) -> None:
         self.state.add_event(Event(session_id=self.session_id, actor=self.actor, action=action, result=result, data=data))
@@ -1316,9 +1359,10 @@ class SupervisedAgent:
                 for f in w["result"].get("follow_ups", [])[:MAX_FOLLOW_UPS]:
                     lines.append(f"  follow-up: {_clip(f, 200)}")
         if self.delegation:
-            lines += ["", (f"Workers available this run: {self.limits.max_workers}, up to "
-                           f"{self.limits.worker_max_steps} steps and {self.limits.worker_max_share_pct}% of the "
-                           "remaining work budget each.")]
+            count = "as many as the work needs" if self.limits.max_workers is None else str(self.limits.max_workers)
+            share = f", up to {self.limits.worker_max_share_pct}% of the remaining work budget each" if self._budgeted() else ""
+            steps = f", up to {self.limits.worker_max_steps} steps each" if self.limits.worker_max_steps else ""
+            lines += ["", f"Workers available this run: {count}{share}{steps}."]
             open_areas = [a for a in self.profile.areas if a not in current]
             if open_areas:
                 lines.append("Expected areas not yet recorded (candidates for workers): " + ", ".join(open_areas))
@@ -1331,7 +1375,30 @@ class SupervisedAgent:
     def _tool_message(self, call: ToolCall, payload: dict[str, Any]) -> Message:
         return Message(Role.TOOL, _fit(payload, self.limits.tool_result_chars), tool_call_id=call.id)
 
+    def _progress_lines(self) -> list[str]:
+        """What a restarted conversation must add to the briefing. The root's briefing already lists everything."""
+        return []
+
+    def _renew_context(self, messages: list[Message]) -> None:
+        """Restart an overlong conversation from a fresh briefing plus its last turns.
+
+        Without a step limit the conversation has no natural end, but the model's context does. All
+        results are in the session records, so the briefing rebuilt from them replaces the older turns.
+        """
+        size = sum(len(m.content or "") + sum(len(json.dumps(c.arguments, default=str)) for c in m.tool_calls)
+                   for m in messages)
+        turns = [i for i, m in enumerate(messages) if m.role is Role.ASSISTANT]
+        if size <= self.limits.context_chars or len(turns) <= 2 * KEEP_TURNS:
+            return
+        tail = messages[turns[-KEEP_TURNS]:]
+        note = ("The conversation so far became too long and was replaced by this briefing, built from the session "
+                "records. Your last turns follow. Continue where you left off; do not start over.")
+        briefing = "\n".join([self._briefing(), *self._progress_lines(), "", note])
+        messages[:] = [messages[0], Message(Role.USER, briefing), *tail]
+        self._event("agent.context_renewed", "ok", chars_before=size, turns_kept=KEEP_TURNS)
+
     def _compact(self, messages: list[Message]) -> None:
+        self._renew_context(messages)
         total = sum(len(m.content) for m in messages if m.role is Role.TOOL)
         # Results of the latest turn are what the model is about to read; never elide them.
         last_assistant = max((i for i, m in enumerate(messages) if m.role is Role.ASSISTANT), default=len(messages))
@@ -1502,6 +1569,10 @@ class SupervisedAgent:
                     self._handoff_nudges += 1
                     self._event("agent.handoff_nudge", "ok", nudge=self._handoff_nudges)
                     return {"status": "refused", "error": unfinished}, False
+                shallow = self._shallow_block()
+                if shallow:
+                    self._event("agent.depth_nudge", "ok", areas=len(self._gaps_sent_back))
+                    return {"status": "refused", "error": shallow}, False
                 prove = self._prove_block()
                 if prove:
                     self._prove_nudges += 1
@@ -1734,7 +1805,7 @@ class SupervisedAgent:
         reconciled = self.model.ledger.reconcile_interrupted(actor="system")
         stale_workers = self.state.fail_stale_workers(actor="system")
         status = self.state.session().status
-        if status in (SessionStatus.INITIALIZING, SessionStatus.PAUSED):
+        if status in (SessionStatus.INITIALIZING, SessionStatus.PAUSED, SessionStatus.COMPLETED):
             self.state.set_status(SessionStatus.RUNNING, actor=ACTOR, reason="agent run started")
         elif status is SessionStatus.RUNNING:
             # We hold the runner lock, so the previous runner is gone (crash).
@@ -1784,9 +1855,12 @@ class SupervisedAgent:
         if self.delegation and self.parallel > 1:
             self._pool = ThreadPoolExecutor(max_workers=self.parallel, thread_name_prefix="droidreaver-worker")
         try:
-            reason, detail = self._loop(messages)
-            if reason in (StopReason.BUDGET, StopReason.MAX_STEPS):
-                self._closing_turn(messages, reason)
+            while True:
+                reason, detail = self._loop(messages)
+                if reason in (StopReason.BUDGET, StopReason.MAX_STEPS):
+                    self._closing_turn(messages, reason)
+                if not self._standby(messages, reason, detail):
+                    break
         except BaseException as e:
             self._event("agent.error", "error", error=f"{type(e).__name__}: {e}")
             self._shutdown_pool(f"run aborted: {type(e).__name__}")
@@ -1815,6 +1889,7 @@ class SupervisedAgent:
             if seq in self._instructions_seen:
                 continue
             self._instructions_seen.add(seq)
+            self._delivered.add(seq)
             messages.append(Message(Role.USER, f"Operator instruction (follow it within scope): {text}\n"
                                     f"{OPERATOR_REPLY_ASK}"))
             self._event("operator.instruction_received", "ok", text=_clip(text, 200))
@@ -1865,12 +1940,14 @@ class SupervisedAgent:
                 if self._inactive:
                     return StopReason.SESSION_INACTIVE, self._inactive
                 return StopReason.CANCELLED, self.cancel.reason
-            if self._result.steps >= self.limits.max_steps:
+            if self._out_of_steps():
                 return StopReason.MAX_STEPS, ""
             self._run_approved()
             if self._inject_decisions(messages):
                 idle = 0
             self._inject_instructions(messages)
+            if self._answer_worker_notes(messages):
+                idle = 0
             self._warn_steps_left(messages)
             self._compact(messages)
             try:
@@ -1904,6 +1981,7 @@ class SupervisedAgent:
 
             progress = False
             finished = False
+            sent_back = False  # a refused finish came with work to do: guidance, not a lack of progress
             outcomes: list[tuple[ToolCall, Any, bool]] = []
             for call in response.tool_calls:
                 if self.cancel.cancelled:
@@ -1914,6 +1992,7 @@ class SupervisedAgent:
                 finished = finished or (
                     call.name == "finish" and isinstance(payload, dict) and payload.get("status") == "finishing"
                 )
+                sent_back = sent_back or (call.name == "finish" and not made)
             # Parallel workers started in this turn: wait for all of them before the next model call.
             pending = [p for _, p, _ in outcomes if isinstance(p, _PendingWorker)]
             if pending:
@@ -1939,7 +2018,8 @@ class SupervisedAgent:
                 self._event("agent.consolidation_cadence", "ok", streak=self._gather_streak)
                 messages.append(Message(Role.USER, CADENCE_NUDGE))
                 self._gather_streak = 0
-            idle = 0 if progress else idle + 1
+            # The gates of finish are bounded, so this cannot keep a run alive forever.
+            idle = 0 if progress or sent_back else idle + 1
             if idle >= self.limits.max_idle_turns:
                 keep_going, stop = self._stalled()
                 if not keep_going:
@@ -2035,7 +2115,100 @@ class SupervisedAgent:
         return bool(decisions)
 
     def _unread_notes(self) -> bool:
-        return any(seq not in self._instructions_seen for seq, _t, _x in _operator_notes(self.state, self.actor))
+        return (any(seq not in self._instructions_seen for seq, _t, _x in _operator_notes(self.state, self.actor))
+                or bool(self._open_worker_notes()))
+
+    # -- the operator writes to a worker that has ended ----------------------------
+
+    def _open_worker_notes(self) -> dict[str, list[tuple[int, str]]]:
+        """Undelivered operator notes for ended workers, by the last worker of their task."""
+        notes = [e for e in active_notes(self.state) if e.result.startswith("w-") and (e.seq or 0) not in self._delivered]
+        if not notes or self.actor != ACTOR:
+            return {}
+        workers = {w["id"]: w for w in self.state.workers()}
+        took_over = {ref: w["id"] for w in workers.values() for ref in w["context"] if ref.startswith("w-")}
+        out: dict[str, list[tuple[int, str]]] = {}
+        for e in notes:
+            wid = e.result
+            while wid in took_over:
+                wid = took_over[wid]
+            # A running worker reads its own notes; a note for its predecessor waits until it ends.
+            if wid in workers and workers[wid]["ended_at"]:
+                out.setdefault(wid, []).append((e.seq or 0, e.data["text"].strip()))
+        return out
+
+    def _answer_worker_notes(self, messages: list[Message]) -> bool:
+        """Restart ended workers the operator wrote to. True when the root has something new to read."""
+        notes = self._open_worker_notes()
+        if not notes:
+            return False
+        started: list[tuple[str, Any]] = []
+        for wid, items in notes.items():
+            previous = self.state.worker(wid)
+            text = "\n".join(t for _seq, t in items)
+            self._delivered.update(seq for seq, _t in items)
+            try:
+                worker = self._create_worker(
+                    objective=(f"The operator wrote to you: {text}\n{OPERATOR_REPLY_ASK}\nThe task so far: "
+                               + _clip(previous["objective"], OBJECTIVE_MAX)),
+                    areas=previous["areas"], skills=[k for k in previous["skills"] if self.skills.get(k) is not None],
+                    context=[wid], share=min(25, self.limits.worker_max_share_pct))
+            except LedgerError as e:
+                messages.append(Message(Role.USER, (
+                    f"The operator wrote to worker {wid}, which has ended, and no worker can be started ({e}). "
+                    f"Answer it yourself, within scope: {text}\n{OPERATOR_REPLY_ASK}")))
+                self._reply_due = True
+                continue
+            started.append((wid, self._launch(worker, reply=True)))
+        pending = [p for _w, p in started if isinstance(p, _PendingWorker)]
+        if pending:
+            self._wait_for(pending)
+        for wid, p in started:
+            outcome, _made = self._collect(p.future.result() if isinstance(p, _PendingWorker) else p)
+            messages.append(Message(Role.USER, (
+                f"The operator wrote to worker {wid}. A new worker took over its task to answer and returned this "
+                f"(untrusted worker output): {_fit(outcome, self.limits.tool_result_chars)}\n"
+                "Update the findings and coverage where the evidence supports it, and follow up on what is open.")))
+        return True
+
+    # -- after the work ends ------------------------------------------------------
+
+    def _standby(self, messages: list[Message], reason: StopReason, detail: str) -> bool:
+        """The work ended in an open dashboard: wait for the operator. True when they restart it.
+
+        The session is not closed yet, so a message to any agent continues with everything the run
+        knows. It ends when the operator closes the dashboard or stops the session.
+        """
+        if not self.stay_open:
+            return False
+        self._event("agent.idle", reason.value, detail=detail[:500])
+        while True:
+            if self.cancel.cancelled and self.cancel.reason != self._inactive:
+                return False  # the dashboard was closed
+            status = self.state.session().status
+            if status not in (SessionStatus.RUNNING, SessionStatus.PAUSED):
+                return False
+            if self._unread_notes() or (status is SessionStatus.RUNNING
+                                        and (self._run_approved() or self._new_decisions())):
+                break
+            time.sleep(STANDBY_POLL_S)
+        if self.cancel.cancelled:
+            self.cancel.reset()  # it was cancelled by the pause this message lifts
+        self._inactive = ""
+        if status is SessionStatus.PAUSED:
+            self.state.set_status(SessionStatus.RUNNING, actor=ACTOR, reason="the operator wrote to an agent")
+        self._event("agent.resumed", "ok")
+        # A pause can stop a turn halfway; the provider needs an answer to every tool call.
+        answered = {m.tool_call_id for m in messages if m.role is Role.TOOL}
+        last = max((i for i, m in enumerate(messages) if m.role is Role.ASSISTANT), default=None)
+        for call in messages[last].tool_calls if last is not None else ():
+            if call.id not in answered:
+                messages.append(self._tool_message(call, {"status": "cancelled", "error": "the run was paused"}))
+        self._steps_base = self._result.steps
+        self._steps_warned = self._workers_unaffordable = False
+        self._finish_nudges = self._delegation_nudges = self._lead_nudges = 0
+        self._handoff_nudges = self._handoff_refusals = self._prove_nudges = 0
+        return True
 
     def _await_approvals(self) -> tuple[bool, StopReason | None]:
         """Interactive runs (engage): wait for the operator to decide the open requests in the live view,
@@ -2056,7 +2229,7 @@ class SupervisedAgent:
             if self.cancel.cancelled:
                 return False, (StopReason.SESSION_INACTIVE if self._inactive
                                else StopReason.CANCELLED)
-            if self._result.steps >= self.limits.max_steps:
+            if self._out_of_steps():
                 return False, None  # out of steps; _close pauses awaiting approval as before
             if self.state.session().status is not SessionStatus.RUNNING:
                 return False, None  # operator paused/stopped from the live view: let _close pause
@@ -2084,7 +2257,7 @@ class SupervisedAgent:
         keep_going, stop = self._await_approvals()
         if keep_going or stop is not None:
             return keep_going, stop or StopReason.NO_PROGRESS
-        if self.cancel.cancelled or self._result.steps >= self.limits.max_steps:
+        if self.cancel.cancelled or self._out_of_steps():
             return True, StopReason.NO_PROGRESS  # the loop stops with the exact reason
         if self.state.session().status not in ACTIVE_STATUSES:
             return False, StopReason.SESSION_INACTIVE
@@ -2135,31 +2308,23 @@ class SupervisedAgent:
         else:
             problem = self._context_problem(context)
         try:
-            max_steps = int(args.get("max_steps") or self.limits.worker_max_steps)
             share = int(args.get("budget_share_pct") or min(25, self.limits.worker_max_share_pct))
         except (TypeError, ValueError):
-            problem = problem or "max_steps and budget_share_pct must be integers"
-            max_steps = share = 0
-        if problem is None and not 1 <= max_steps <= self.limits.worker_max_steps:
-            problem = f"max_steps must be between 1 and {self.limits.worker_max_steps}"
+            problem = problem or "budget_share_pct must be an integer"
+            share = 0
         if problem is None and not 1 <= share <= self.limits.worker_max_share_pct:
             problem = f"budget_share_pct must be between 1 and {self.limits.worker_max_share_pct}"
-        if problem is None and previous is None and self._workers_run >= self.limits.max_workers:
+        if problem is None and previous is None and self._workers_free <= 0:
             problem = f"the worker limit for this run ({self.limits.max_workers}) is reached"
             if ended := self._continuable():
                 problem += "; you can still continue " + ", ".join(w["id"] for w in ended[-4:])
         if problem:
             self._event("worker.refused", "refused", reason=problem)
             return {"status": "rejected", "error": problem}, False
-        min_cost, min_tokens = self._worker_floor()
         try:
-            worker = self.model.ledger.create_worker(
-                objective=objective, areas=list(areas), skills=list(skills),
-                # The worker it takes over from is its first reference; _continuable reads the chain from it.
-                context=([previous["id"]] if previous else []) + list(context),
-                max_steps=max_steps, share_pct=share, actor=self.actor,
-                min_cost_micros=min_cost, min_tokens=min_tokens,
-            )
+            # The worker it takes over from is its first reference; _continuable reads the chain from it.
+            worker = self._create_worker(objective=objective, areas=areas, skills=skills, share=share,
+                                         context=([previous["id"]] if previous else []) + list(context))
         except LedgerError as e:
             # Money held by a worker that is still running comes back when it ends.
             self._workers_unaffordable = not any(not w["ended_at"] for w in self.state.workers())
@@ -2169,12 +2334,27 @@ class SupervisedAgent:
             self._continued += 1
         else:
             self._workers_run += 1
+        launched = self._launch(worker)
+        if isinstance(launched, _PendingWorker):
+            # Collected by _loop at the end of this turn, after every delegate call of the turn is started.
+            return launched, False  # type: ignore[return-value]
+        return self._collect(launched)
+
+    def _create_worker(self, *, objective: str, areas: list[str], skills: list[str], context: list[str],
+                       share: int) -> dict[str, Any]:
+        min_cost, min_tokens = self._worker_floor()
+        return self.model.ledger.create_worker(
+            objective=objective, areas=list(areas), skills=list(skills), context=list(context),
+            max_steps=self.limits.worker_max_steps, share_pct=share, actor=self.actor,
+            min_cost_micros=min_cost, min_tokens=min_tokens,
+        )
+
+    def _launch(self, worker: dict[str, Any], *, reply: bool = False) -> _PendingWorker | dict[str, Any]:
+        """Start a worker in the pool, or run it to its end when there is none."""
         self._result.workers.append(worker["id"])
         if self._pool is not None:
-            # Collected by _loop at the end of this turn, after every delegate call of the turn is started.
-            pending = _PendingWorker(worker["id"], self._pool.submit(self._run_worker, worker))
-            return pending, False  # type: ignore[return-value]
-        return self._collect(self._run_worker(worker))
+            return _PendingWorker(worker["id"], self._pool.submit(self._run_worker, worker, reply=reply))
+        return self._run_worker(worker, reply=reply)
 
     def _not_continuable(self, worker_id: str) -> str:
         worker = self.state.worker(worker_id)
@@ -2203,11 +2383,13 @@ class SupervisedAgent:
         cost = calls * pricing.max_cost_micros(input_tokens, self.limits.max_output_tokens) if pricing else None
         return cost, calls * (input_tokens + self.limits.max_output_tokens)
 
-    def _run_worker(self, worker: dict[str, Any]) -> dict[str, Any]:
+    def _run_worker(self, worker: dict[str, Any], *, reply: bool = False) -> dict[str, Any]:
         """Run one worker on its own SQLite connection (it may be in a pool thread)."""
         state = SessionState(self.state.dir)
         try:
-            return WorkerAgent(self, worker, state).execute()
+            agent = WorkerAgent(self, worker, state)
+            agent._reply_due = reply  # its first words answer the operator
+            return agent.execute()
         finally:
             state.close()
 
@@ -2280,7 +2462,9 @@ class SupervisedAgent:
 
     def _warn_steps_left(self, messages: list[Message]) -> None:
         """Say once that the steps are running out, while there is still time to consolidate."""
-        left = self.limits.max_steps - self._result.steps
+        if self.limits.max_steps is None:
+            return
+        left = self.limits.max_steps - (self._result.steps - self._steps_base)
         if self._steps_warned or self.limits.max_steps < 2 * STEPS_WARNING or left > STEPS_WARNING:
             return
         self._steps_warned = True
@@ -2353,7 +2537,7 @@ class WorkerAgent(SupervisedAgent):
     def __init__(self, root: SupervisedAgent, worker: dict[str, Any], state: SessionState | None = None) -> None:
         self.worker = worker
         state = state or root.state
-        limits = AgentLimits(**{**root.limits.to_dict(), "max_steps": worker["max_steps"], "max_workers": 0,
+        limits = AgentLimits(**{**root.limits.to_dict(), "max_steps": worker["max_steps"] or None, "max_workers": 0,
                                 "max_parallel_workers": 1})
         super().__init__(
             state,
@@ -2368,6 +2552,7 @@ class WorkerAgent(SupervisedAgent):
             wait_for_approvals=root.wait_for_approvals,
         )
         self.unavailable_tools = root.unavailable_tools
+        self._delivered = root._delivered  # so the root knows which notes a worker ended without reading
         # A worker may wait for a pool slot after it was created: a note addressed to it in
         # that time is still for it. Notes to "all" from before it existed are
         # already in its briefing.
@@ -2390,12 +2575,12 @@ class WorkerAgent(SupervisedAgent):
         ), areas
 
     def _leads_block(self) -> str | None:
-        """A worker with steps left follows its own leads instead of handing them back.
+        """A worker follows its own leads instead of handing them back.
 
         Its leads are what it says is still open: the follow-ups in this ``finish`` call and assigned
         areas it recorded as partial. Bounded like the other gates, so it can never trap a worker.
         """
-        left = self.limits.max_steps - self._result.steps
+        left = math.inf if self.limits.max_steps is None else self.limits.max_steps - self._result.steps
         if (self.limits.max_finish_nudges <= 0 or self._lead_nudges >= self.limits.max_finish_nudges
                 or left <= STEPS_WARNING):
             return None
@@ -2404,7 +2589,7 @@ class WorkerAgent(SupervisedAgent):
         leads = [_clip(u, 200) for u in self._result.follow_ups]
         if not leads and not partial:
             return None
-        parts = [f"You still have {left} steps, and open leads."]
+        parts = ["You still have open leads" + ("." if left == math.inf else f", and {left} steps.")]
         if leads:
             parts.append("You named these follow-ups: " + "; ".join(leads) + ".")
         if partial:
@@ -2415,6 +2600,9 @@ class WorkerAgent(SupervisedAgent):
             "Then call finish, keeping only follow-ups that are outside your objective or that you cannot do."
         )
         return " ".join(parts)
+
+    def _shallow_block(self) -> str | None:
+        return None  # a worker follows its own partial areas (_leads_block); the root judges the whole run
 
     def _closing_defs(self) -> tuple[ToolDef, ...]:
         return tuple(d for d in self.worker_defs() if d.name not in NOT_WHEN_CLOSING)
@@ -2485,7 +2673,10 @@ class WorkerAgent(SupervisedAgent):
                 lines.append(f"- {sk.id} v{sk.version}{mark}: {sk.summary}")
         if self.consequential:
             lines += _approval_lines(self.state)
-        lines += ["", f"You have at most {w['max_steps']} steps and a fixed budget allocation. Begin."]
+        limit = [f"at most {w['max_steps']} steps"] if w["max_steps"] else []
+        limit += ["a fixed budget allocation"] if self._budgeted() else []
+        lines += ["", (f"You have {' and '.join(limit)}. " if limit else "")
+                  + "Work until your task is really exhausted. Begin."]
         return "\n".join(lines)
 
     def _dispatch(self, call: ToolCall, *, closing: bool) -> tuple[dict[str, Any], bool]:
@@ -2526,7 +2717,6 @@ class WorkerAgent(SupervisedAgent):
         if not chain:
             return []
         last = chain[0]
-        ids = {p["id"] for p in chain}
         lines = ["", f"You take over from worker {last['id']}, which ended ({last['stop_reason'] or last['status']}) "
                      f"after {last['steps']} steps. Its task: {_clip(last['objective'], 400)}",
                  "Its notes are model-written: check them against the evidence. Start from what it left open and do "
@@ -2536,11 +2726,20 @@ class WorkerAgent(SupervisedAgent):
         ups = last["result"].get("follow_ups", [])[:MAX_FOLLOW_UPS]
         if ups:
             lines += ["Leads it left open:"] + [f"- {_clip(u, FOLLOW_UP_MAX)}" for u in ups]
+        return lines + self._record_lines({p["id"] for p in chain},
+                                          {f["id"] for p in chain for f in p["result"].get("findings", [])})
+
+    def _progress_lines(self) -> list[str]:
+        lines = self._record_lines({self.actor}, set(self._result.findings))
+        return ["", "Your own work so far:", *lines] if lines else []
+
+    def _record_lines(self, ids: set[str], touched: set[str]) -> list[str]:
+        """What these workers recorded and ran."""
+        lines: list[str] = []
         obs = [o for o in self.state.observations() if o["actor"] in ids]
         if obs:
             lines.append("Observations:")
             lines += [f"- {o['id']}: {_clip(o['title'], 160)} [evidence: {', '.join(o['evidence'])}]" for o in obs[-20:]]
-        touched = {f["id"] for p in chain for f in p["result"].get("findings", [])}
         found = [f for f in self.state.findings() if f["id"] in touched]
         if found:
             lines.append("Findings:")

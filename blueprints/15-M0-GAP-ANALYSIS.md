@@ -1109,7 +1109,7 @@ Tests: `tests/test_approval_flow.py`. **Not tested:** a live model run, a real i
 
 | Area | What changed |
 |---|---|
-| Worker step limit by depth: basic 20, extended 40, deep 60. A `delegate` call can still ask for fewer | `depth.py` (`worker_steps`), `session_cli.py` |
+| (Removed in §49) Worker step limit by depth: basic 20, extended 40, deep 60. A `delegate` call can still ask for fewer | `depth.py` (`worker_steps`), `session_cli.py` |
 | Any agent with at least 10 steps is told once, 5 steps before the end, to conclude its lead and record what it knows | `agent.py` (`_warn_steps_left`) |
 | At the step or budget limit, root and workers get up to 2 calls with recording tools only. They are not counted as steps at the step limit. A worker also lists its unfinished leads | `agent.py` (`_closing_turn`) |
 | After its first call a worker keeps enough of its allocation for one more call of the same size, so the closing call can be paid for | `budget.py` (`_allocation_problem`) |
@@ -1134,7 +1134,7 @@ Tests: `tests/test_worker_depth.py`. **Not tested:** a live model run and Window
 
 Tests: `tests/test_worker_handoff.py`. **Not tested:** a live model run and Windows.
 
-## 48. Every important finding gets a live outcome (on `feat/finding-outcomes`, not merged)
+## 48. Every important finding gets a live outcome (#86)
 
 **What went wrong.** After the live run of 2026-12-22 sst could not tell whether the agent had tried to exploit a finding. The agent finished once its coverage was recorded, and only a hypothesis without an exploit record was pushed, without a way to say why it could not be tried.
 
@@ -1148,3 +1148,22 @@ Tests: `tests/test_worker_handoff.py`. **Not tested:** a live model run and Wind
 **Known limits:** the reason is model-written and not checked. The gate is silent when no live method is available, and it gives way after 3 refusals, so a finding can still end as "not tried", which the dashboard and report then say. Not tested with a live model.
 
 Tests: `tests/test_finding_outcomes.py`. **Not tested:** a live model run and Windows.
+
+## 49. Runs end when the work ends (on `feat/no-step-limits`, not merged)
+
+**What went wrong.** In a live extended run (2026-12-24, GLM-4.6, $0.96 of the budget, 3 workers) the root stopped with `no-progress` after 12 steps, all 3 workers were incomplete, and no finding was tried live. Refusing `finish` counted as an idle turn, so three refusals from the gates of §46 to §48 ended the run (reproduced with the mock provider). `net.http` could not send the app's API key header, so API findings could not be tested. sst's decision: no step limits; only a budget, if one is set, and an exhausted scope end a run, and the agents can be restarted afterwards.
+
+| Area | What changed |
+|---|---|
+| A refused `finish` is not an idle turn. The gates are bounded, so this cannot keep a run alive | `agent.py` (`_loop`) |
+| No step limit for the root and workers, no limit on the number of workers. `--max-steps` and `-w` are opt-in | `agent.py` (`AgentLimits`), `session_cli.py`, `assess_cli.py` |
+| The budget is optional. A worker has an allocation only when the session has a limit | `budget.py` (`create_worker`), `session_cli.py` |
+| `finish` is refused once per coverage record that is `partial` or `gap`; recording it again with the obstacle settles it | `agent.py` (`_shallow_block`) |
+| Past 300,000 characters the conversation is rebuilt from the briefing, the records and the last 6 turns | `agent.py` (`_renew_context`) |
+| In the dashboard the run stays open after the work ends, with the session still `running` (`agent.idle`, `agent.resumed`). A message to the root continues its conversation; one to an ended worker starts a new worker on the same task. This also lifts a pause | `agent.py` (`_standby`, `_answer_worker_notes`), `live.py`, `tui.py` |
+| `completed` sessions can move back to `running` with `session run` | `models.py`, `session_cli.py` |
+| `net.http` v2 takes request headers, bound to the approval. `Host`, framing and proxy headers and control characters are refused | `net_http.py` |
+
+**Known limits:** without a budget only the no-progress limit and the operator stop a run, so a model that keeps finding new things to read keeps spending. A message to a running worker is still read at its next step, and the root reads messages only after its running workers end. The basic Rich live view, used when Textual is missing, does not stay open.
+
+Tests: `tests/test_open_ended_runs.py`, `tests/test_net_http.py`. **Not tested:** a live model run and Windows.

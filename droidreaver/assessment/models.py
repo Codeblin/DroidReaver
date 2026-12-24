@@ -96,7 +96,8 @@ TERMINAL_STATUSES = frozenset(
     }
 )
 
-# Allowed lifecycle transitions (blueprint 06). Terminal states are final.
+# Allowed lifecycle transitions (blueprint 06). Terminal states are final, except that a
+# completed session can be run again.
 STATUS_TRANSITIONS: dict[SessionStatus, frozenset[SessionStatus]] = {
     SessionStatus.INITIALIZING: frozenset(
         {SessionStatus.RUNNING, SessionStatus.FAILED, SessionStatus.CANCELLED}
@@ -113,6 +114,7 @@ STATUS_TRANSITIONS: dict[SessionStatus, frozenset[SessionStatus]] = {
     SessionStatus.PAUSED: frozenset(
         {SessionStatus.RUNNING, SessionStatus.STOPPING, SessionStatus.CANCELLED}
     ),
+    SessionStatus.COMPLETED: frozenset({SessionStatus.RUNNING}),  # the operator asks for more work
     SessionStatus.STOPPING: frozenset(
         {SessionStatus.PARTIAL, SessionStatus.CANCELLED, SessionStatus.FAILED}
     ),

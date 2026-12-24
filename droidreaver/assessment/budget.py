@@ -300,7 +300,7 @@ class Ledger:
         areas: list[str],
         skills: list[str],
         context: list[str],
-        max_steps: int,
+        max_steps: int | None,
         share_pct: int,
         actor: str = "root",
         min_cost_micros: int | None = None,
@@ -317,11 +317,9 @@ class Ledger:
         """
         if not 1 <= share_pct <= 100:
             raise LedgerError("share must be between 1 and 100 percent")
-        if max_steps < 1:
+        if max_steps is not None and max_steps < 1:
             raise LedgerError("a worker needs at least one step")
-        limits = self.limits()
-        if limits.max_cost_micros is None and limits.max_tokens is None:
-            raise LedgerError("a worker needs a token or money limit on the session")
+        limits = self.limits()  # without a session limit the worker has no allocation either
         wid = new_id("w")
         with self.state._tx() as c:
             spent_cost, spent_tokens = self._committed(c)
@@ -357,7 +355,7 @@ class Ledger:
                     " status, max_steps, alloc_cost_micros, alloc_tokens, created_at)"
                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (wid, self._session_id, objective, json.dumps(areas), json.dumps(skills),
-                     json.dumps(context), WorkerStatus.QUEUED.value, max_steps, alloc_cost, alloc_tokens,
+                     json.dumps(context), WorkerStatus.QUEUED.value, max_steps or 0, alloc_cost, alloc_tokens,
                      utc_now()),
                 )
             self.state._append_event(

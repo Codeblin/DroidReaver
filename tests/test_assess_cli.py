@@ -9,6 +9,7 @@ import pytest
 from click.testing import CliRunner
 
 from droidreaver.assessment.models import SessionStatus
+from droidreaver.assessment.budget import Ledger
 from droidreaver.assessment.store import SessionStore
 from droidreaver.providers import ToolCall
 from droidreaver.providers.factory import build_provider
@@ -68,7 +69,9 @@ def _finish_script(script: list) -> None:
                      {"area": a, "status": "gap", "note": "overview only in this run"})
             for i, a in enumerate(_EXTENDED_AREAS)
         )),
+        # The first finish is sent back once, because every area was left as a gap.
         Reply(tool_calls=(ToolCall("c2", "finish", {"summary": "Looked at the package."}),)),
+        Reply(tool_calls=(ToolCall("c3", "finish", {"summary": "Looked at the package."}),)),
     ])
 
 
@@ -83,11 +86,33 @@ def test_the_old_run_commands_are_gone(env, command: str) -> None:
     assert store.list_ids() == []
 
 
-def test_engage_needs_a_budget(env) -> None:
-    store, apk, _ = env
-    r = _cli("engage", "-t", str(apk), "--authorized-by", "lab", "--yes")
-    assert r.exit_code == 2 and "no budget" in r.output
-    assert store.list_ids() == []
+def _saved_budget(store) -> None:
+    from droidreaver.config import load_config, save_config
+
+    cfg = load_config()
+    cfg["agent"]["default_budget_usd"] = "3"
+    save_config(cfg)
+
+
+@pytest.mark.parametrize("saved, flags, limit", [
+    (False, [], None),  # nothing set: no limit
+    (True, ["-b", "none"], None),  # the saved default is switched off for this run
+])
+def test_engage_runs_without_a_budget_when_none_is_set(env, tmp_path, monkeypatch, saved, flags, limit) -> None:
+    store, apk, script = env
+    monkeypatch.chdir(tmp_path)
+    if saved:
+        _saved_budget(store)
+    _finish_script(script)
+    r = _cli("engage", "-t", str(apk), "--authorized-by", "lab", "--yes", "--plain", "-o", "r.md", *flags)
+    assert r.exit_code == 0, r.output
+    assert "no limit (set one with -b)" in r.output and "as many workers as needed, up to 2 at a time" in r.output
+    [session_id] = store.list_ids()
+    with store.open(session_id) as st:
+        limits = Ledger(st).limits()
+        started = st.last_event("agent.started").data["limits"]
+        assert limits.max_cost_micros is limit and limits.max_tokens is None
+        assert started["max_steps"] is None and started["max_workers"] is None and started["worker_max_steps"] is None
 
 
 def test_engage_checks_the_provider_before_creating_a_session(env) -> None:

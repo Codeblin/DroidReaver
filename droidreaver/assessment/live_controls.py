@@ -17,6 +17,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from droidreaver.assessment.live import steps_text
 from droidreaver.assessment.models import APPROVAL_TTL_MINUTES, Event, OPERATOR_ACTOR, SessionStatus
 
 OPERATOR_INSTRUCTION = "operator.instruction"
@@ -233,7 +234,7 @@ class LiveController:
             t.add_column(col, no_wrap=True)
         for i, w in enumerate(items[:9]):
             t.add_row(self._marker(i), str(i + 1), Text(w["id"]), Text(w["status"]),
-                      Text(f"{w['steps']}/{w['max_steps']}"))
+                      Text(steps_text(w["steps"], w["max_steps"])))
         w = items[self.selected]
         detail = Text()
         detail.append("\nTask: ", style="bold")

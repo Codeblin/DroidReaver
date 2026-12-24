@@ -340,7 +340,7 @@ Analysis of an app you are authorized to test, by a model you configure: static 
 | `droidreaver session model-check [ID]` | Show the provider's capabilities, refuse (without sending) when they would stop a run, then send one fixed prompt to check the key and pricing |
 | `droidreaver engage -t <apk or package>` | The one run command: create a session, run the agent and write the report. Its flags decide the rest, see below |
 | `droidreaver session show / run / budget / report / stop [ID]` | Step-by-step control; without an ID they use the latest session |
-| `droidreaver session run [ID] --workers 3 --parallel 2` | Let the agent delegate tasks to up to 3 workers, at most 2 running at the same time |
+| `droidreaver session run [ID] --workers 3 --parallel 2` | Let the agent delegate tasks to up to 3 workers, at most 2 running at the same time. Without these flags the session's last settings are used |
 | `droidreaver session pause [ID]` | Pause a running session from another terminal; the agent and its workers stop at their next step |
 | `droidreaver session watch [ID]` | Watch a run live from another terminal: budget, steps, workers, findings, coverage, pending approvals and recent activity (`--once` prints one frame). Keys: `p` pause, `s` stop, `a` approvals (`y` approve / `n` deny, each asks first), `w` workers, `f` findings, `q` quit watching. `session run` shows the same view and keys in a terminal; `--plain` turns it off |
 | `droidreaver session report [ID] --format pdf -o report.pdf [--audience client]` | Client-grade PDF, printed by an Edge, Chrome or Chromium you already have (headless, offline); `--browser PATH` picks one. DroidReaver never installs a browser |
@@ -365,11 +365,14 @@ Analysis of an app you are authorized to test, by a model you configure: static 
 | `--lab-host HOST`, `--exclude HOST`, `--also-package ID` | Widen or limit the scope (repeatable); no network by default |
 | `-i "text"`, `-I rules.md` | Instructions for the agent and its workers (`-I` is repeatable) |
 | `--basic`, `--extended` (default), `--deep` | Depth |
-| `-b 0.50` or `--max-tokens N`, `--max-steps`, `-w`, `-p` | Budget, steps, workers and how many run at once |
+| `-b 0.50`, `-b none` or `--max-tokens N` | Budget, a hard limit. Without one (and without a default saved by `agent setup`) the run ends when the scope is exhausted; `-b none` ignores the saved default |
+| `-p 2`, `-w N`, `--max-steps N` | Workers that run at once (default 2). The number of workers and steps has no limit unless you set one; `-w 0` turns workers off |
 | `-o report.pdf` / `-o report.md` | Password-locked PDF (default) or plain Markdown |
 | `--plain -y --no-redact-report` | Unattended run: no live view, no questions |
 
 The agent links observations into findings (hypothesis, confirmed, inconclusive, rejected, duplicate). It may confirm a finding only when the cited evidence demonstrates it. It may suggest a severity, shown as an unverified suggestion, but never sets the final severity or a CVSS vector: take its suggestion over with `--use-suggested-severity`, replace it with `--severity`, or remove it with `--clear-suggestion`. Every finding stays unreviewed and the report stays a draft until a tester reviews it with `session review`. Each review is a new revision in the finding's history with your reason; if the agent revises a reviewed finding later, it is unreviewed again. CVSS vectors are syntax-checked and shown as written; DroidReaver does not compute scores.
+
+When the work ends, the dashboard stays open. Write to the orchestrator or to any worker to start again: the run continues with everything it already knows, and an ended worker is taken over by a new one that answers you. The report is written when you close the dashboard with Ctrl+Q. A completed session can also be continued later with `droidreaver session run <ID> -i "..."`.
 
 Instruction files: give the agent rules of engagement, credentials to use or leads to check with `-I rules.md` (repeatable, also with `-i "text"`) on `engage` or `session run`. The whole file reaches the agent and its workers, up to 20,000 characters in total, and is sent to the provider with every model call, so keep it short. It cannot widen the scope, approve actions or raise the budget. To redirect a paused session, edit the file and run `droidreaver session run <ID> -I rules.md` again.
 
