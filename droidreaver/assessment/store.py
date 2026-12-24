@@ -78,7 +78,7 @@ SESSION_ID_RE = re.compile(r"^s-\d{8}T\d{6}-[0-9a-f]{6}$")
 ARTIFACT_ID_RE = re.compile(r"^a-\d{8}T\d{6}-[0-9a-f]{6}$")
 DB_NAME = "state.db"
 ARTIFACTS_DIR = "artifacts"
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 OBSERVATION_ID_RE = re.compile(r"^o-\d{8}T\d{6}-[0-9a-f]{6}$")
 FINDING_ID_RE = re.compile(r"^f-\d{8}T\d{6}-[0-9a-f]{6}$")
 QUESTION_ID_RE = re.compile(r"^q-\d{8}T\d{6}-[0-9a-f]{6}$")
@@ -276,6 +276,10 @@ CREATE TABLE IF NOT EXISTS finding_revisions (
     suggested_severity_rationale TEXT NOT NULL DEFAULT '',
     impact TEXT NOT NULL DEFAULT '',
     remediation TEXT NOT NULL DEFAULT '',
+    agent_impact TEXT NOT NULL DEFAULT '',
+    agent_remediation TEXT NOT NULL DEFAULT '',
+    reproduction_json TEXT NOT NULL DEFAULT '[]',
+    code_refs_json TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (finding_id, rev)
 );
 CREATE TRIGGER IF NOT EXISTS finding_revisions_no_update BEFORE UPDATE ON finding_revisions
@@ -406,18 +410,30 @@ _V8_REVISION_COLUMNS = (
     # v11: the tester's impact and remediation text for the client report (M7).
     ("impact", "TEXT NOT NULL DEFAULT ''"),
     ("remediation", "TEXT NOT NULL DEFAULT ''"),
+    # v13: the agent's own write-up of a finding, kept apart from the tester's text.
+    ("agent_impact", "TEXT NOT NULL DEFAULT ''"),
+    ("agent_remediation", "TEXT NOT NULL DEFAULT ''"),
+    ("reproduction_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("code_refs_json", "TEXT NOT NULL DEFAULT '[]'"),
 )
 _REVISION_COLUMNS = (
     "finding_id", "rev", "actor", "state", "title", "claim", "component", "confidence", "validation",
     "observations_json", "supporting_json", "refuting_json", "duplicate_of", "reason", "created_at",
     "review", "severity", "severity_rationale", "cvss", "suggested_severity", "suggested_severity_rationale",
-    "impact", "remediation",
+    "impact", "remediation", "agent_impact", "agent_remediation", "reproduction_json", "code_refs_json",
 )
 MAX_REVIEW_TEXT = 2000
 _SUGGESTION_KEYS = ("suggested_severity", "suggested_severity_rationale")
 # Tester-written report text on a finding (M7). Kept across agent revisions, like severity.
 _WRITEUP_KEYS = ("impact", "remediation")
 MAX_WRITEUP_TEXT = 4000
+# The agent's write-up for the report (v13). Model-written, never mixed with the tester's text.
+_AGENT_WRITEUP_KEYS = ("agent_impact", "agent_remediation", "reproduction", "code_refs")
+MAX_REPRO_STEPS = 20
+MAX_REPRO_STEP = 1000
+MAX_CODE_REFS = 6
+MAX_CODE_REF_LINES = 60
+MAX_CODE_REF_NOTE = 300
 
 
 def _arg_preview(params: dict[str, Any], *, total: int = 140, each: int = 60) -> str:
@@ -453,6 +469,28 @@ def _suggestion(severity: str | None, rationale: str | None) -> dict[str, Any] |
     if len(text) > MAX_REVIEW_TEXT:
         raise StoreError(f"the suggested severity rationale is limited to {MAX_REVIEW_TEXT} characters")
     return {"suggested_severity": value, "suggested_severity_rationale": text}
+
+
+def _agent_writeup(impact: str | None, remediation: str | None, reproduction: list[str] | None,
+                   code_refs: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Validate the agent's write-up. Only the parts that were given (and not empty) are returned."""
+    out: dict[str, Any] = {}
+    for key, label, value in (("agent_impact", "impact", impact), ("agent_remediation", "remediation", remediation)):
+        text = (value or "").strip()
+        if len(text) > MAX_WRITEUP_TEXT:
+            raise StoreError(f"the {label} text is limited to {MAX_WRITEUP_TEXT} characters")
+        if text:
+            out[key] = text
+    steps = [str(x).strip() for x in reproduction or [] if str(x).strip()]
+    if len(steps) > MAX_REPRO_STEPS or any(len(x) > MAX_REPRO_STEP for x in steps):
+        raise StoreError(f"at most {MAX_REPRO_STEPS} reproduction steps of {MAX_REPRO_STEP} characters each")
+    if steps:
+        out["reproduction"] = steps
+    if code_refs:
+        if len(code_refs) > MAX_CODE_REFS:
+            raise StoreError(f"at most {MAX_CODE_REFS} code references")
+        out["code_refs"] = code_refs
+    return out
 
 
 def _clock() -> datetime:
@@ -1167,8 +1205,39 @@ class SessionState:
              json.dumps(rev["refuting"]), rev.get("duplicate_of"), rev["reason"], rev["created_at"],
              rev.get("review", Review.UNREVIEWED.value), rev.get("severity"),
              rev.get("severity_rationale", ""), rev.get("cvss"), rev.get("suggested_severity"),
-             rev.get("suggested_severity_rationale", ""), rev.get("impact", ""), rev.get("remediation", "")),
+             rev.get("suggested_severity_rationale", ""), rev.get("impact", ""), rev.get("remediation", ""),
+             rev.get("agent_impact", ""), rev.get("agent_remediation", ""),
+             json.dumps(rev.get("reproduction") or []), json.dumps(rev.get("code_refs") or [])),
         )
+
+    def code_ref_problem(self, ref: Any) -> str | None:
+        """Why ``ref`` cannot be shown as a code excerpt, or None.
+
+        A code reference is ``{evidence, start, end, note}``: lines that a successful ``code.read``
+        call of this session returned. The report takes the text from that record, not from the model.
+        """
+        if not isinstance(ref, dict):
+            return "a code reference is an object with evidence, start and end"
+        inv = self.invocation(str(ref.get("evidence") or ""))
+        if inv is None or inv["tool"] != "code.read" or inv["status"] != "ok":
+            return "evidence must be the ID (i-...) of a successful code_read call"
+        start, end = ref.get("start"), ref.get("end")
+        if type(start) is not int or type(end) is not int or start > end:
+            return "start and end must be line numbers, start first"
+        if end - start + 1 > MAX_CODE_REF_LINES:
+            return f"at most {MAX_CODE_REF_LINES} lines"
+        got = inv.get("data") or {}
+        if start < got.get("start", 1) or end > got.get("end", 0):
+            return f"lines {start}-{end} are outside what that call read ({got.get('start')}-{got.get('end')})"
+        if not isinstance(ref.get("note", ""), str) or len(ref.get("note", "")) > MAX_CODE_REF_NOTE:
+            return f"the note is text of at most {MAX_CODE_REF_NOTE} characters"
+        return None
+
+    def _check_code_refs(self, refs: list[dict[str, Any]]) -> None:
+        for ref in refs:
+            problem = self.code_ref_problem(ref)
+            if problem:
+                raise StoreError(f"code reference: {problem}")
 
     def propose_finding(
         self,
@@ -1184,15 +1253,23 @@ class SessionState:
         supporting: list[str] | None = None,
         suggested_severity: str | None = None,
         suggested_severity_rationale: str | None = None,
+        impact: str | None = None,
+        remediation: str | None = None,
+        reproduction: list[str] | None = None,
+        code_refs: list[dict[str, Any]] | None = None,
     ) -> str:
         """Record a new finding as a hypothesis linked to observations.
 
         The agent may attach a suggested severity (D13); it is kept apart from the
-        operator's severity and never counts as one.
+        operator's severity and never counts as one. ``impact``, ``remediation``,
+        ``reproduction`` and ``code_refs`` are the agent's write-up for the report, stored
+        apart from the operator's impact and remediation.
         """
         if not title.strip() or not claim.strip():
             raise StoreError("title and claim are required")
         suggestion = _suggestion(suggested_severity, suggested_severity_rationale)
+        writeup = _agent_writeup(impact, remediation, reproduction, code_refs)
+        self._check_code_refs(writeup.get("code_refs", []))
         try:
             conf = Confidence(confidence)
         except ValueError:
@@ -1205,6 +1282,7 @@ class SessionState:
             "observations": list(dict.fromkeys(observations or [])),
             "supporting": list(dict.fromkeys(supporting or [])), "refuting": [],
             "duplicate_of": None, "reason": "proposed", "created_at": now, **(suggestion or {}),
+            **writeup,
         }
         with self._tx() as c:
             problem = self._check_finding_rules(rev)
@@ -1237,6 +1315,10 @@ class SessionState:
         duplicate_of: str | None = None,
         suggested_severity: str | None = None,
         suggested_severity_rationale: str | None = None,
+        impact: str | None = None,
+        remediation: str | None = None,
+        reproduction: list[str] | None = None,
+        code_refs: list[dict[str, Any]] | None = None,
     ) -> int:
         """Append a revision. Returns its number.
 
@@ -1247,6 +1329,8 @@ class SessionState:
         if not reason.strip():
             raise StoreError("a reason is required for every finding change")
         suggestion = _suggestion(suggested_severity, suggested_severity_rationale)
+        writeup = _agent_writeup(impact, remediation, reproduction, code_refs)
+        self._check_code_refs(writeup.get("code_refs", []))
         with self._tx() as c:
             current = self.finding(finding_id) if FINDING_ID_RE.match(finding_id or "") else None
             if current is None:
@@ -1280,12 +1364,15 @@ class SessionState:
                 "review": Review.UNREVIEWED.value,
                 **{k: current[k] for k in ("severity", "severity_rationale", "cvss", *_WRITEUP_KEYS)},
                 **(suggestion or {k: current[k] for k in _SUGGESTION_KEYS}),
+                **{k: current[k] for k in _AGENT_WRITEUP_KEYS},
+                **writeup,
             }
             if new_state is FindingState.DUPLICATE and not duplicate_of and old_state is FindingState.DUPLICATE:
                 rev["duplicate_of"] = current["duplicate_of"]
             added = any(len(rev[k]) > len(current[k]) for k in ("observations", "supporting", "refuting"))
             changed = added or any(rev[k] != current[k] for k in
-                                   ("state", "claim", "confidence", "duplicate_of", *_SUGGESTION_KEYS))
+                                   ("state", "claim", "confidence", "duplicate_of", *_SUGGESTION_KEYS,
+                                    *_AGENT_WRITEUP_KEYS))
             if not changed:
                 raise StoreError("the revision changes nothing")
             if old_state is not FindingState.HYPOTHESIS and new_state is FindingState.HYPOTHESIS and not added:
@@ -1417,7 +1504,7 @@ class SessionState:
     def _revision_from_row(r: sqlite3.Row) -> dict[str, Any]:
         out = dict(r)
         out["id"] = out.pop("finding_id")
-        for key in ("observations", "supporting", "refuting"):
+        for key in ("observations", "supporting", "refuting", "reproduction", "code_refs"):
             out[key] = json.loads(out.pop(f"{key}_json"))
         return out
 

@@ -13,6 +13,7 @@ from typing import Any
 from droidreaver.assessment.adapters.device_tools import latest_probes
 from droidreaver.assessment.budget import Ledger
 from droidreaver.assessment.depth import AREAS, profile_for
+from droidreaver.assessment.report_evidence import excerpts, live_runs
 from droidreaver.assessment.models import (
     LIVE_EVIDENCE_TOOLS,
     ExploitState,
@@ -26,7 +27,7 @@ from droidreaver.assessment.models import (
 )
 from droidreaver.assessment.store import SessionState
 
-REPORT_FORMAT_VERSION = "13"
+REPORT_FORMAT_VERSION = "14"
 
 BASE_LIMITATIONS = (
     "Static analysis of the APK only: no device, runtime or network testing was performed.",
@@ -78,7 +79,8 @@ class _Evidence:
         if inv is not None:
             outputs = [state.artifact(a) for a in inv.get("artifacts", [])]
             return {"id": ref, "type": "invocation", "tool": inv["tool"], "tool_version": inv["tool_version"],
-                    "status": inv["status"], "artifacts": inv.get("artifacts", []),
+                    "status": inv["status"], "summary": str(inv.get("summary") or "")[:300],
+                    "artifacts": inv.get("artifacts", []),
                     # A tool's recorded outputs must still be on disk with their hash.
                     "intact": all(a is not None and self.intact(a) for a in outputs)}
         art = state.artifact(ref)
@@ -125,7 +127,8 @@ def _exploits(ev: _Evidence) -> list[dict[str, Any]]:
     out = []
     for x in ev.state.exploits():
         problem = ev.problem(x["evidence"], ev.state.exploit_evidence_problem(x))
-        out.append({**x, "evidence": [ev.resolve(r) for r in x["evidence"]], "current": x["superseded_by"] is None,
+        out.append({**x, "evidence_ids": x["evidence"], "evidence": [ev.resolve(r) for r in x["evidence"]],
+                    "current": x["superseded_by"] is None,
                     "evidence_problem": problem, "evidence_valid": problem is None})
     return out
 
@@ -150,6 +153,10 @@ def _poc_status(pocs: list[dict[str, Any]]) -> str:
 def _findings(ev: _Evidence) -> list[dict[str, Any]]:
     state = ev.state
     out = []
+    invocations = {r["invocation_id"]: r for r in state.invocations()}
+    params = state.invocation_params()
+    observations = {o["id"]: o for o in state.observations()}
+    package = state.session().scope.package_name
     exploits = _exploits(ev)
     outcomes = state.exploit_outcomes()
     for f in state.findings():
@@ -163,8 +170,13 @@ def _findings(ev: _Evidence) -> list[dict[str, Any]]:
         for h in history:
             if h["review"] != previous:
                 last_review, previous = h, h["review"]
+        cited = f["supporting"] + f["refuting"] + [r for x in demos for r in x["evidence_ids"]]
+        cited += [r for o in f["observations"] if o in observations for r in observations[o]["evidence"]]
         out.append({
             **f,
+            # Recorded facts for the report: the cited code and the live commands, copied from the tool runs.
+            "excerpts": excerpts(f, invocations, observations),
+            "live_runs": live_runs(state, cited, invocations, params, package),
             "supporting": [ev.resolve(r) for r in f["supporting"]],
             "refuting": [ev.resolve(r) for r in f["refuting"]],
             "evidence_problem": ev.problem(f["supporting"] + f["refuting"], state.finding_evidence_problem(f)),
@@ -315,10 +327,12 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
 
     by_status: dict[str, int] = {}
     tools_used: dict[str, str] = {}
+    by_tool: dict[str, int] = {}
     for r in invocations:
         by_status[r["status"]] = by_status.get(r["status"], 0) + 1
         if r["status"] == ToolStatus.OK.value:
             tools_used[r["tool"]] = r["tool_version"]
+            by_tool[r["tool"]] = by_tool.get(r["tool"], 0) + 1
 
     limitations = list(BASE_LIMITATIONS)
     all_pocs = [p for f in findings for p in f["pocs"]]
@@ -438,7 +452,8 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
         limitations.append("CVSS vectors were entered by the operator and are shown as written; "
                            "DroidReaver does not compute CVSS scores.")
     findings.sort(key=lambda f: ([k for k, _ in FINDING_SECTIONS].index(f["section"]),
-                                 SEVERITY_ORDER.get(f["severity"] or "", len(SEVERITY_ORDER))))
+                                 SEVERITY_ORDER.get(f["severity"] or "", len(SEVERITY_ORDER)),
+                                 SEVERITY_ORDER.get(f["suggested_severity"] or "", len(SEVERITY_ORDER))))
     bad_findings = [f["id"] for f in findings if not f["evidence_valid"]]
     if bad_findings:
         limitations.append(f"{len(bad_findings)} finding(s) cite evidence that no longer resolves: "
@@ -538,6 +553,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
             "resolved_questions": len(questions) - len(open_q),
             "tool_invocations": len(invocations),
             "tool_invocations_by_status": dict(sorted(by_status.items())),
+            "successful_runs_by_tool": dict(sorted(by_tool.items(), key=lambda kv: (-kv[1], kv[0]))),
             "agent_runs": len(runs),
             "workers": len(workers),
             "coverage_expected": len(profile_for(s.depth).areas),
@@ -872,6 +888,10 @@ def render_markdown(report: dict[str, Any]) -> str:
                 w(f"Impact *(tester)*: {_md_escape(f['impact'])}")
             if f["remediation"]:
                 w(f"Remediation *(tester)*: {_md_escape(f['remediation'])}")
+            if f["agent_impact"]:
+                w(f"Impact *(model-written)*: {_md_escape(f['agent_impact'])}")
+            if f["agent_remediation"]:
+                w(f"Remediation *(model-written)*: {_md_escape(f['agent_remediation'])}")
             w("")
             w("*Model-written claim:*")
             w("")
@@ -880,6 +900,26 @@ def render_markdown(report: dict[str, Any]) -> str:
             w("")
             if f["validation"]:
                 w(f"How to validate *(model-written)*: {_md_escape(f['validation'])}")
+                w("")
+            if f["reproduction"]:
+                w("How to reproduce *(model-written)*:")
+                w("")
+                for i, step in enumerate(f["reproduction"], 1):
+                    w(f"{i}. {_md_escape(step)}")
+                w("")
+            for x in f["excerpts"]:
+                w(f"Code from `{x['file']}`, lines {x['start']}-{x['end']} (`{x['evidence_id']}`)"
+                  + (", chosen automatically from the cited code" if x["auto"] else "")
+                  + (f". *Model-written:* {_md_escape(x['note'])}" if x["note"] else "") + ":")
+                w("")
+                for line in x["code"].split("\n"):
+                    w("    " + line)
+                w("")
+            for x in f["live_runs"]:
+                w(f"Live run `{x['evidence_id']}` ({x['tool']}, {x['ran_at']}):")
+                w("")
+                for line in x["command"].split("\n"):
+                    w("    " + line)
                 w("")
             w(f"Observations: {', '.join(f'`{o}`' for o in f['observations'])}")
             for label, refs in (("Supporting evidence", f["supporting"]), ("Refuting evidence", f["refuting"])):

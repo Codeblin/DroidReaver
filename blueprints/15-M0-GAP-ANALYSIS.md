@@ -1149,7 +1149,23 @@ Tests: `tests/test_worker_handoff.py`. **Not tested:** a live model run and Wind
 
 Tests: `tests/test_finding_outcomes.py`. **Not tested:** a live model run and Windows.
 
-## 49. Web dashboard, M9.7 (on `feat/web-dashboard`, not merged)
+## 49. Reports a developer can act on (#87)
+
+**What went wrong.** The PDF was plain text and tables: no figures, no code, columns too narrow to read, near-empty pages. Every finding said "Not described" and "Not provided" for impact and remediation, because only the tester could write them.
+
+| Area | What changed |
+|---|---|
+| `propose_finding` and `update_finding` take `impact`, `remediation`, `reproduction` and `code_refs`. A reference must point at lines a recorded `code.read` returned; a bad one is dropped and reported, the finding is kept. Schema 13 | `store.py`, `agent.py` |
+| Code excerpts and repeatable commands, built from the recorded tool runs | `report_evidence.py`, `report.py` (format 14) |
+| General guidance per weakness class, used only when nobody wrote a fix | `guidance.py` |
+| New layout for HTML and PDF; the same blocks go to Word, with tables for the figures | `client_report.py`, `report_html.py`, `pdf.py` |
+| `render_html` and `render_docx` take `pictures`, for the screenshot evidence feature. Client and redacted reports show only pictures marked `client_ok` | `client_report.py`, `report_html.py` |
+
+**Known limits:** the agent's impact, fix and steps are model-written and not checked. Guidance is matched on the finding's title and can pick the wrong class. Excerpts for older findings are chosen from their text and can miss the best lines. Page numbers need Chrome or Edge 131 or later.
+
+Tests: `tests/test_report_layout.py`. **Not tested:** a live model run, Windows, and Microsoft Word (the DOCX was opened in LibreOffice).
+
+## 50. Web dashboard, M9.7 (#88, not merged)
 
 The browser view of a run, after sst's reference image (`design/web-dashboard-reference.png` in the project files) and blueprint 16 §3.11.
 
@@ -1160,7 +1176,7 @@ The browser view of a run, after sst's reference image (`design/web-dashboard-re
 | Pages: Dashboard, Agents (each agent's messages, or the full log), Findings, Reports, Device, Settings (read-only), dark and light | `webui/` |
 | Conversation entries are classified by the terminal view's own code, so both views agree | `web.py`, `tui.py` (`_classify`) |
 | `--web/--no-web` and `--web-port` on `engage` and `session run`; `session dashboard`; `Ctrl+O` in the terminal view; `engage --demo` | `session_cli.py`, `assess_cli.py`, `tui.py` |
-| Findings page shows the report's own finding records, so the two cannot differ. It also shows the fields the PDF redesign adds (`agent_impact`, `agent_remediation`, `reproduction`, `excerpts`, `live_runs`) once that is merged; until then, steps to reproduce appear only where a proof of concept was recorded | `web.py` (`details`), `webui/app.js` (`findingBody`) |
+| Findings page shows the report's own finding records, so the two cannot differ. This includes the agent's write-up from §49 (`agent_impact`, `agent_remediation`, `reproduction`, `excerpts`, `live_runs`); findings from older sessions have no steps unless a proof of concept was recorded | `web.py` (`details`), `webui/app.js` (`findingBody`) |
 | Reports: download, password with a copy button, list of earlier reports. Email is a draft file (`.eml`, `X-Unsent`) or the system share window; DroidReaver has no mail account and sends nothing | `web.py` (`email_draft`, `stored_report`) |
 | The address in the terminal view is a line of its own; clicking it opens the page. A run does not open the browser by itself (sst's choice); `session dashboard` does, unless `--no-open` | `tui.py` (`WebLink`) |
 
