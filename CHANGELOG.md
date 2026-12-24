@@ -14,6 +14,10 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 
 ### Fixed
 
+- Messages take effect at once. A message interrupts an agent that is thinking, and it reads the message first (the interrupted model call is still paid for). During a tool call the agent answers straight away and acts when the tool ends. The orchestrator no longer stands still while its workers run, so it can start another agent for you, even when `-p` is used up. A message to a worker that has ended starts its replacement at once, and the answer is also shown where you wrote.
+- Workers no longer get a slice of the budget each, which stopped one as `budget-exhausted` while the session had plenty left. All agents spend from the session budget until it is used up.
+- Workers are told the ID of the APK. Without it their APK and code tools were denied, unless the orchestrator happened to mention it.
+- An answer that hits the output limit is continued with a higher limit (up to 32,768 tokens, or the provider's limit). It used to end mid-sentence without its tool call, and three of those stopped the agent with `no-progress`.
 - Parallel workers can no longer draw the same record ID in the same second, which crashed the second one.
 - A worker that started just after an approved tool install could be handed the old "not installed" failure and be refused the retry, and then stop with `no-progress`. A call that failed before a tool it needs was installed can now be made again by any agent, and an agent always gets the newest result of a shared call.
 - The `engage` dashboard shows everything the agents say. Messages were cut at 600 characters, and when a turn had both thinking and a spoken message only the thinking was shown. The dashboard also shows the budget limit next to the spend, labels steps as steps, scales its meters to the sidebar (one at 75 % looked full) and says why an agent ended ("Step limit", "Budget") instead of "Stopped" or "Done".

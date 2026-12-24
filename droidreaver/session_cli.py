@@ -869,7 +869,7 @@ def session_run(session_id: str | None, max_steps: int | None, max_workers: int 
     to any agent restarts the work after it ended. A completed session can be run again.
 
     With --workers, the agent may hand bounded tasks to workers. Each worker gets
-    a share of the remaining budget, the same read-only tools and no delegation.
+    the same read-only tools and no delegation, and spends from the session budget.
     With --parallel N, up to N workers run at the same time. `session pause` or
     `session stop` from another terminal, or Ctrl+C, also stops running workers.
 
@@ -1000,7 +1000,8 @@ def session_run(session_id: str | None, max_steps: int | None, max_workers: int 
             model = AccountedModel(state, provider, pricing=settings.pricing, mask_provider=mask_provider)
             agent = SupervisedAgent(state, model, cancel=cancel, skills=skills, limits=AgentLimits(
                 max_steps=max_steps, max_workers=max_workers, max_parallel_workers=max_parallel,
-                max_finish_nudges=3, max_gather_streak=12, enforce_delegation=True, exhaust_scope=True))
+                max_finish_nudges=3, max_gather_streak=12, enforce_delegation=True, exhaust_scope=True,
+                worker_max_share_pct=None))
             from droidreaver.assessment import tui
 
             # In a live view the operator can approve in place: let the agent wait for a decision and

@@ -301,7 +301,7 @@ class Ledger:
         skills: list[str],
         context: list[str],
         max_steps: int | None,
-        share_pct: int,
+        share_pct: int | None,
         actor: str = "root",
         min_cost_micros: int | None = None,
         min_tokens: int | None = None,
@@ -311,11 +311,14 @@ class Ledger:
         The allocation is computed and stored in one transaction, so it can only
         come out of budget nobody else has committed or earmarked.
 
+        With ``share_pct`` None the worker has no allocation of its own: it spends from the session
+        budget like every other agent, until that is used up.
+
         ``min_cost_micros`` / ``min_tokens`` are a floor: a share smaller than the
         floor is raised to it when that much is free, and the worker is refused
         when it is not, instead of creating a worker that cannot make a call.
         """
-        if not 1 <= share_pct <= 100:
+        if share_pct is not None and not 1 <= share_pct <= 100:
             raise LedgerError("share must be between 1 and 100 percent")
         if max_steps is not None and max_steps < 1:
             raise LedgerError("a worker needs at least one step")
@@ -329,7 +332,7 @@ class Ledger:
             problem = None
             if limits.max_cost_micros is not None:
                 free = max(limits.max_cost_micros * (100 - keep) // 100 - spent_cost - held_cost, 0)
-                alloc_cost = free * share_pct // 100
+                alloc_cost = free * (100 if share_pct is None else share_pct) // 100
                 if min_cost_micros and alloc_cost < min_cost_micros:
                     if free >= min_cost_micros:
                         alloc_cost = min_cost_micros
@@ -340,7 +343,7 @@ class Ledger:
                     problem = "no work budget (cost) left to allocate"
             if problem is None and limits.max_tokens is not None:
                 free = max(limits.max_tokens * (100 - keep) // 100 - spent_tokens - held_tokens, 0)
-                alloc_tokens = free * share_pct // 100
+                alloc_tokens = free * (100 if share_pct is None else share_pct) // 100
                 if min_tokens and alloc_tokens < min_tokens:
                     if free >= min_tokens:
                         alloc_tokens = min_tokens
@@ -349,6 +352,8 @@ class Ledger:
                                    f"a worker needs at least {min_tokens:,}")
                 if problem is None and alloc_tokens <= 0:
                     problem = "no work budget (tokens) left to allocate"
+            if share_pct is None:
+                alloc_cost = alloc_tokens = None
             if problem is None:
                 c.execute(
                     "INSERT INTO workers(id, session_id, objective, areas_json, skills_json, context_json,"

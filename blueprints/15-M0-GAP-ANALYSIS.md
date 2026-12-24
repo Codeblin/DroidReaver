@@ -1204,7 +1204,7 @@ The report layout of §49 draws them. No change to the database schema.
 
 Tests: `tests/test_screenshots.py`. **Not tested:** a real device, a live model run and Windows.
 
-## 52. Runs end when the work ends (#89, not merged)
+## 52. Runs end when the work ends (#89)
 
 **What went wrong.** In a live extended run (2026-12-24, GLM-4.6, $0.96 of the budget, 3 workers) the root stopped with `no-progress` after 12 steps, all 3 workers were incomplete, and no finding was tried live. Refusing `finish` counted as an idle turn, so three refusals from the gates of §46 to §48 ended the run (reproduced with the mock provider). `net.http` could not send the app's API key header, so API findings could not be tested. sst's decision: no step limits; only a budget, if one is set, and an exhausted scope end a run, and the agents can be restarted afterwards.
 
@@ -1212,13 +1212,32 @@ Tests: `tests/test_screenshots.py`. **Not tested:** a real device, a live model 
 |---|---|
 | A refused `finish` is not an idle turn. The gates are bounded, so this cannot keep a run alive | `agent.py` (`_loop`) |
 | No step limit for the root and workers, no limit on the number of workers. `--max-steps` and `-w` are opt-in | `agent.py` (`AgentLimits`), `session_cli.py`, `assess_cli.py` |
-| The budget is optional. A worker has an allocation only when the session has a limit | `budget.py` (`create_worker`), `session_cli.py` |
+| The budget is optional. A worker has an allocation only when the session has a limit (removed in §53) | `budget.py` (`create_worker`), `session_cli.py` |
 | `finish` is refused once per coverage record that is `partial` or `gap`; recording it again with the obstacle settles it | `agent.py` (`_shallow_block`) |
 | Past 300,000 characters the conversation is rebuilt from the briefing, the records and the last 6 turns | `agent.py` (`_renew_context`) |
 | In the terminal view and the web page the run stays open after the work ends, with the session still `running` (`agent.idle`, `agent.resumed`). A message to the root continues its conversation; one to an ended worker starts a new worker on the same task. This also lifts a pause | `agent.py` (`_standby`, `_answer_worker_notes`), `live.py`, `tui.py`, `session_cli.py` |
 | `completed` sessions can move back to `running` with `session run` | `models.py`, `session_cli.py` |
 | `net.http` v2 takes request headers, bound to the approval. `Host`, framing and proxy headers and control characters are refused | `net_http.py` |
 
-**Known limits:** without a budget only the no-progress limit and the operator stop a run, so a model that keeps finding new things to read keeps spending. A message to a running worker is still read at its next step, and the root reads messages only after its running workers end. The basic Rich live view (used when Textual is missing) and `--plain` stay open only with the web page, until Ctrl+C.
+**Known limits:** without a budget only the no-progress limit and the operator stop a run, so a model that keeps finding new things to read keeps spending. A message to a running agent is read as described in §53. The basic Rich live view (used when Textual is missing) and `--plain` stay open only with the web page, until Ctrl+C.
 
 Tests: `tests/test_open_ended_runs.py`, `tests/test_net_http.py`. **Not tested:** a live model run and Windows.
+
+## 53. Messages take effect at once (on `feat/faster-replies`, not merged)
+
+**What went wrong.** In a live run (2026-12-24) sst wrote "continue trying" to a worker that had stopped, and asked the orchestrator to start an agent; nothing happened for 20 minutes. The root was blocked until its other worker ended, and only the root restarts or starts workers. The stopped worker had ended with `no-progress` after 6 steps: its briefing did not contain the APK's artifact ID, so its APK and code tools were denied, and its last text ended mid-sentence without a tool call. Another worker was out of budget with $1.70 of the session spent, because each got 25 % of what was left. sst's decision: messages go through when they are sent, and only the session budget limits spending.
+
+| Area | What changed |
+|---|---|
+| With an open dashboard `delegate` returns at once. The root goes on while its workers run and gets each result as a message; it can call `wait_for_workers`, and `finish` waits for them. Without one, the root waits for the workers of a turn as before | `agent.py` (`_collect_ended`, `_wait_for_change`, `_drain`) |
+| A message interrupts the model call of the agent it is for. The provider may bill the abandoned call, so its reservation is settled when the answer arrives, or at its maximum when the agent ends first | `agent.py` (`_called_away`), `llm.py` (`_send`, `settle_interrupted`) |
+| Tools run on a thread of their own. During one, a message is answered by a separate model call on a copy of the conversation, and the agent acts on it when the tool ends; the remaining tool calls of that turn are skipped | `agent.py` (`_invoke`, `_answer_now`) |
+| Workers the operator asked for, and replacements for ended ones, do not queue behind `--parallel` (at most 8 at a time) | `agent.py` (`_launch`) |
+| The replacement's answer is also filed under the agent the operator wrote to | `live.py` (`_agents_and_timelines`) |
+| Workers have no allocation in CLI runs (`worker_max_share_pct=None`). They still need room for two calls to start, and the closing reserve still pays for recording results | `budget.py` (`create_worker`), `session_cli.py` |
+| An answer cut off at the output limit (4,096 tokens, thinking included) is continued with four times the room, up to 32,768. Up to 3 in a row are not a lack of progress | `agent.py` (`_cut_off`) |
+| The worker briefing names the APK artifact, and a denied `apk` argument names it too | `agent.py` (`WorkerAgent._briefing`), `gateway.py` |
+
+**Known limits:** a running tool is not stopped by a message, and neither is an approved action the system runs between steps, which is also not answered during. Each interruption costs the abandoned call. More workers on one device at the same time can disturb each other. One worker can now use most of the session budget.
+
+Tests: `tests/test_operator_replies.py`. **Not tested:** a live model run and Windows.

@@ -45,6 +45,7 @@ _FEED_ACTIONS = frozenset({
     "agent.reasoning",
     "agent.started", "agent.stopped", "agent.error", "agent.recovered", "agent.tool_refused",
     "agent.consolidation_nudge", "agent.consolidation_cadence", "agent.waiting", "agent.idle",
+    "agent.cut_off", "operator.handed_over", "operator.reply_failed",
     "agent.resumed", "devices.probed",
     "tool.invoked", "tool.denied",
     "observation.recorded", "finding.proposed", "finding.revised", "finding.reviewed",
@@ -131,6 +132,12 @@ def _feed_line(e) -> str:
         return f"waiting for the operator to decide {len(d.get('approvals') or [])} request(s)"
     if a == "agent.idle":
         return f"the work ended ({stop_text(e.result)}); waiting for a message"
+    if a == "agent.cut_off":
+        return "an answer was cut off at the length limit; the agent goes on"
+    if a == "operator.handed_over":
+        return f"{d.get('to', '?')} answers your message to {d.get('worker', '?')}, which has ended"
+    if a == "operator.reply_failed":
+        return "could not answer your message yet; it is read again when the workers are done"
     if a == "agent.resumed":
         return "restarted by the operator"
     if a == "session.status":
@@ -253,6 +260,10 @@ def _timeline_line(e) -> dict[str, Any] | None:
         return {"kind": "tell", "text": f"operator: {_full(d.get('text'))}"}
     if a == "operator.instruction_received":
         return {"kind": "mark", "text": "received your message"}
+    if a == "agent.cut_off":
+        return {"kind": "mark", "text": "the answer was cut off at the length limit; going on"}
+    if a == "operator.reply_failed":
+        return {"kind": "mark", "text": "could not answer yet; reads your message again when the workers are done"}
     if a == "operator.reply":
         return {"kind": "tell", "text": f"replies: {_full(d.get('text'))}"}
     return None
@@ -265,13 +276,23 @@ _TIMELINE_ACTIONS = frozenset({
     "question.opened", "coverage.recorded", "skill.loaded", "approval.requested", "approval.executed",
     "agent.consolidation_nudge", "agent.consolidation_cadence",
     OPERATOR_INSTRUCTION, "operator.instruction_received", "operator.reply",
+    "operator.reply_failed", "agent.cut_off",
 })
 
 
 def _agents_and_timelines(events, workers, run, awaiting=()):
     """The agent roster (root first, then workers) and each agent's recent timeline."""
     timelines: dict[str, list[dict[str, Any]]] = {}
+    answers_for: dict[str, list[str]] = {}  # worker that answers -> the ended ones the operator wrote to
     for e in events:
+        if e.action == "operator.handed_over":
+            # Shown where the operator wrote, together with the answer below.
+            asked = answers_for[str(e.data.get("to"))] = list(e.data.get("asked") or [])
+            for t in asked:
+                timelines.setdefault(t, []).append({
+                    "kind": "mark", "ts": e.ts, "seq": e.seq,
+                    "text": "received your message; this agent had ended, so a new one continues its task"})
+            continue
         if e.action not in _TIMELINE_ACTIONS:
             continue
         line = _timeline_line(e)
@@ -289,6 +310,9 @@ def _agents_and_timelines(events, workers, run, awaiting=()):
                 timelines.setdefault(t, []).append(dict(line))
             continue
         timelines.setdefault(e.actor, []).append(line)
+        if e.action == "operator.reply":
+            for t in answers_for.pop(e.actor, []):
+                timelines.setdefault(t, []).append(dict(line))
 
     agents = [{
         "id": "root", "label": "Orchestrator", "role": "Coordinator", "status": "running" if run and run.get(

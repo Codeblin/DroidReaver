@@ -20,6 +20,7 @@ rebuilds the full request.
 from __future__ import annotations
 
 import json
+import threading
 import time
 from dataclasses import replace
 from typing import Any, Callable
@@ -47,8 +48,19 @@ from droidreaver.providers.base import (
 )
 
 
+INTERRUPT_POLL_S = 0.25
+
+
 class SessionInactive(RuntimeError):
     """The session is paused, stopping or finished; no new model calls."""
+
+
+class CallInterrupted(RuntimeError):
+    """The caller stopped waiting for the answer. The call may still be billed; see ``settle_interrupted``."""
+
+    def __init__(self, box: list[tuple[ModelResponse | None, BaseException | None]], done: threading.Event) -> None:
+        super().__init__("interrupted")
+        self.box, self.done = box, done
 
 
 class AccountedModel:
@@ -80,6 +92,7 @@ class AccountedModel:
         # reasons over the raw tool output, which is what finds many issues. Turning it on
         # trades some of that signal for keeping secrets off the third-party provider.
         self.mask_provider = mask_provider
+        self._interrupted: list[tuple[Any, CallInterrupted]] = []  # (reservation, call) not yet accounted
         self._last_sent: list[dict[str, Any]] = []
         self._last_transcript: str | None = None
         self.ledger = Ledger(state)
@@ -115,7 +128,11 @@ class AccountedModel:
         *,
         cancel: CancelToken | None = None,
         purpose: Purpose = Purpose.WORK,
+        interrupt: Callable[[], bool] | None = None,
     ) -> ModelResponse:
+        """One accounted call. ``interrupt`` is asked while waiting; when it is true the answer is
+        abandoned with ``CallInterrupted``, and its cost is recorded once the provider reports it."""
+        self.settle_interrupted()
         caps = self.provider.capabilities()
         if request.max_output_tokens < 1:
             raise ProviderError(ErrorKind.BAD_REQUEST, "max_output_tokens must be >= 1", sent=False)
@@ -154,7 +171,11 @@ class AccountedModel:
             )  # BudgetExhausted propagates: a normal stop condition
 
             try:
-                response = self.provider.complete(request, cancel)
+                response = self._send(request, cancel, interrupt)
+            except CallInterrupted as e:
+                self._interrupted.append((res, e))
+                self._event("model.interrupted", "ok", res.id)
+                raise
             except ProviderError as e:
                 self.ledger.fail(res, error=f"{e.kind.value}: {e}", sent=e.sent, usage=e.usage)
                 transcript = self._transcript(res.id, request, None, f"{e.kind.value}: {e}") if e.sent else None
@@ -193,6 +214,55 @@ class AccountedModel:
                 # Paid for, but the caller asked to stop: don't act on it.
                 raise ProviderError(ErrorKind.CANCELLED, f"cancelled: {cancel.reason}", sent=True)
             return response
+
+    def _send(self, request: ModelRequest, cancel: CancelToken | None,
+              interrupt: Callable[[], bool] | None) -> ModelResponse:
+        if interrupt is None:
+            return self.provider.complete(request, cancel)
+        box: list[tuple[ModelResponse | None, BaseException | None]] = []
+        done = threading.Event()
+
+        def call() -> None:
+            try:
+                box.append((self.provider.complete(request, cancel), None))
+            except BaseException as e:  # noqa: BLE001 - raised again on the caller's thread
+                box.append((None, e))
+            finally:
+                done.set()
+
+        threading.Thread(target=call, name="droidreaver-model", daemon=True).start()
+        while not done.wait(INTERRUPT_POLL_S):
+            if interrupt():
+                raise CallInterrupted(box, done)
+        response, error = box[0]
+        if error is not None:
+            raise error
+        assert response is not None
+        return response
+
+    def settle_interrupted(self, wait_s: float | None = None) -> None:
+        """Account for interrupted calls that have ended by now.
+
+        With ``wait_s`` (the agent ends) the rest gets that long, and is then charged at its reserved
+        maximum, because the provider may still bill it.
+        """
+        deadline = time.monotonic() + (wait_s or 0)
+        left = []
+        for res, call in self._interrupted:
+            if not call.done.wait(max(deadline - time.monotonic(), 0) if wait_s else 0):
+                if wait_s is None:
+                    left.append((res, call))
+                else:
+                    self.ledger.fail(res, error="interrupted by the operator", sent=True)
+                continue
+            response, error = call.box[0]
+            if response is not None:
+                self.ledger.settle(res, response.usage)
+            elif isinstance(error, ProviderError):
+                self.ledger.fail(res, error=f"{error.kind.value}: {error}", sent=error.sent, usage=error.usage)
+            else:
+                self.ledger.fail(res, error=f"internal: {type(error).__name__}", sent=True)
+        self._interrupted = left
 
     def _transcript(
         self, reservation_id: str, request: ModelRequest, response: ModelResponse | None, error: str | None

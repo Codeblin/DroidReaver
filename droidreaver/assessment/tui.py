@@ -86,7 +86,10 @@ class RealSource:
 
         self.state.add_event(Event(session_id=self.state.session().id, actor=OPERATOR_ACTOR,
                                    action=OPERATOR_INSTRUCTION, result=target_id, data={"text": text}))
-        return f"sent to {target_id}: it arrives at its next step"
+        worker = self.state.worker(target_id)
+        if worker is not None and worker["ended_at"]:
+            return f"sent to {target_id}: it has ended, so a new worker takes over and answers here"
+        return f"sent to {target_id}: it reads this now, or answers now and acts when its running tool ends"
 
     def approve(self, approval_id: str) -> str:
         from droidreaver.assessment.models import OPERATOR_ACTOR
