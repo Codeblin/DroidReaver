@@ -167,8 +167,13 @@ def command_line(tool: str, params: dict[str, Any], package: str) -> str | None:
             method = str(params.get("method") or "GET").upper()
             url = f"{str(params.get('scheme') or 'https').lower()}://{params['host']}{params.get('path') or '/'}"
             how = "-I" if method == "HEAD" else f"-i -X {method}"
-            body = str(params.get("body") or "")
-            return f'curl {how} "{url}"' + (" --data @body.txt\n\n# body.txt\n" + body[:SCRIPT_CHARS] if body else "")
+            command, files = f'curl {how} "{url}"', ""
+            # Kept in files, so no value has to be quoted for the reader's shell.
+            for name, flag in (("headers", "-H"), ("body", "--data")):
+                if text := str(params.get(name) or "").strip():
+                    command += f" {flag} @{name}.txt"
+                    files += f"\n\n# {name}.txt\n{text[:SCRIPT_CHARS]}"
+            return command + files
         if tool == "arsenal.run_dynamic":
             args = _fill(str(params.get("args") or ""),
                          {"package": package, "device": device, "script": "script.js", "out": "out"})

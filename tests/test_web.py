@@ -7,6 +7,7 @@ import http.client
 import json
 import re
 import socket
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -18,6 +19,8 @@ from droidreaver.assessment.demo import DemoWorld, _Agent, _Approval
 from droidreaver.assessment.live import snapshot
 from droidreaver.assessment.models import Event, SessionStatus
 from droidreaver.assessment.web import Dashboard, DemoFeed, SessionFeed, build_view
+from droidreaver.providers import ToolCall
+from droidreaver.providers.mock import Reply
 from tests.test_agent import _agent, _apk, _happy_script, sid, state, store  # noqa: F401 (fixtures)
 from tests.test_assess_cli import _cli, _finish_script, cfg_path, env  # noqa: F401 (fixtures)
 
@@ -382,6 +385,52 @@ def _engage(apk: Path, out: Path, *extra: str):
                 "--plain", "-o", str(out), "--no-redact-report", *extra)
 
 
+def _operator(*steps):
+    """A dashboard whose operator takes the next step each time the run waits for a message."""
+    class Operated(Dashboard):
+        def __init__(self, *args, **kw) -> None:
+            super().__init__(*args, **kw)
+            threading.Thread(target=self._operate, daemon=True).start()
+
+        def _operate(self) -> None:
+            client, todo, calls = Client(self), list(steps), 0
+            for m in client.stream():
+                view = m.get("view") or {}
+                # A restart can be over between two reads, so go by the model calls made since.
+                if view.get("idle") and view["run"]["root_calls"] > calls and todo:
+                    calls = view["run"]["root_calls"]
+                    todo.pop(0)(client)
+
+    return Operated
+
+
+def test_a_message_on_the_page_restarts_a_plain_run(env, tmp_path, monkeypatch) -> None:
+    """The real run and the real page: idle, no budget and no step limit reach the browser."""
+    store, apk, script = env
+    seen: list = []
+
+    def write(client: Client) -> None:
+        first = next(client.stream())["view"]
+        seen.append((first["idle"], first["run"]["max_steps"], first["budget"]))
+        script.append(Reply(tool_calls=(ToolCall("again", "finish", {"summary": "Checked storage too."}),)))
+        seen.append(client.post("message", {"target": "root", "text": "look at storage"}))
+
+    _finish_script(script)
+    monkeypatch.setattr(web, "Dashboard", _operator(write, lambda c: c.post("stop")))
+    out = tmp_path / "r.md"
+    r = _cli("engage", "-t", str(apk), "--basic", "-b", "none", "--authorized-by", "lab", "-y", "--plain", "--web",
+             "-o", str(out), "--no-redact-report")
+    assert r.exit_code == 0 and out.exists(), r.output
+    assert "Press Ctrl+C here to end it" in r.output
+    (idle, max_steps, budget), (status, answer) = seen
+    assert idle and max_steps is None and budget["limit_usd"] is None
+    assert status == 200 and "warning" not in answer
+    [sid_] = store.list_ids()
+    with store.open(sid_) as st:
+        actions = [e.action for e in st.events()]
+    assert actions.count("agent.idle") == 2 and actions.count("agent.resumed") == 1
+
+
 def test_an_unattended_run_serves_nothing_unless_asked(env, tmp_path, monkeypatch) -> None:
     store, apk, script = env
     opened: list[str] = []
@@ -390,6 +439,7 @@ def test_an_unattended_run_serves_nothing_unless_asked(env, tmp_path, monkeypatc
     r = _engage(apk, tmp_path / "a.md")
     assert r.exit_code == 0 and "Web dashboard" not in r.output and not opened
     _finish_script(script)
+    monkeypatch.setattr(web, "Dashboard", _operator(lambda c: c.post("stop")))
     r = _engage(apk, tmp_path / "b.md", "--web")
     assert r.exit_code == 0, r.output
     # The link is printed; the browser stays closed until the operator opens it.

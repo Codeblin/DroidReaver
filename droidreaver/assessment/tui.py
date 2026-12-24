@@ -961,6 +961,16 @@ if HAVE_TEXTUAL:
             from rich.text import Text
 
             active = bool(snap.get("active"))
+            if snap.get("idle") and not self._worker_done:
+                from droidreaver.assessment.live import stop_text
+
+                reason = (snap.get("run") or {}).get("idle")
+                extra = (" - raise it from another terminal with `droidreaver session budget --usd N`"
+                         if reason == "budget" else "")
+                line.update(Text(f"  {stop_text(reason)}{extra}. Write to any agent to start again, or press "
+                                 "Ctrl+Q to close and write the report", style=f"bold {YELLOW}"))
+                line.display = True
+                return
             if active and not self._worker_done:
                 dots = "." * (1 + self._tick_count % 3)
                 idle = int(time.monotonic() - self._last_activity_mono)
@@ -1210,7 +1220,11 @@ if HAVE_TEXTUAL:
             # The note is read by the agent before its next model call; say so when that
             # call will not come (agent done, or the run is over), instead of a silent wait.
             status = agent.get("status") or ""
-            if not self._last_snap.get("active", True) or status in _ENDED_STATUSES:
+            alive = self._worker_running and self._worker is not None
+            if alive and target not in ("root", "ROOT") and status in _ENDED_STATUSES:
+                self.notify(f"{agent.get('label', target)} had ended: a new worker takes over its task with your "
+                            "message", timeout=6)
+            elif not alive and (not self._last_snap.get("active", True) or status in _ENDED_STATUSES):
                 self.notify(f"{agent.get('label', target)} is not running, so it will not read this message",
                             severity="warning", timeout=6)
             # Show it at once rather than on the next poll.

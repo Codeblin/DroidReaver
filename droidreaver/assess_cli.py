@@ -25,7 +25,14 @@ from droidreaver.assessment.instructions import (
     load_instructions,
     store_instructions,
 )
-from droidreaver.session_cli import console, session_init, session_run, web_dashboard
+from droidreaver.session_cli import (
+    NO_WORKER_LIMIT,
+    agents_text,
+    console,
+    session_init,
+    session_run,
+    web_dashboard,
+)
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -140,12 +147,16 @@ def _resolve_devices(devices: tuple[str, ...]) -> tuple[str, ...]:
               help="Who authorized this test (default: saved by `agent setup`)")
 @click.option("--note", default="", help="Authorization reference, e.g. a ticket (kept in the scope and report)")
 @click.option("--budget-usd", "-b", "-budget-usd", "budget_usd", default=None,
-              help="USD budget (default: saved by `agent setup`)")
+              help="USD budget, a hard limit; 'none' for no limit (default: the one saved by `agent setup`, "
+                   "otherwise no limit)")
 @click.option("--max-tokens", "-max-tokens", "max_tokens", type=click.IntRange(min=1), default=None,
               help="Token budget instead of USD")
-@click.option("--workers", "-w", "-workers", "max_workers", type=click.IntRange(0, 8), default=3, show_default=True)
-@click.option("--parallel", "-p", "-parallel", "max_parallel", type=click.IntRange(1, 4), default=2, show_default=True)
-@click.option("--max-steps", "-max-steps", "max_steps", type=click.IntRange(1, 200), default=40, show_default=True)
+@click.option("--workers", "-w", "-workers", "max_workers", type=click.IntRange(min=0), default=None,
+              help="Most workers the run may start; 0 turns them off (default: no limit)")
+@click.option("--parallel", "-p", "-parallel", "max_parallel", type=click.IntRange(1, 4), default=2, show_default=True,
+              help="Workers that run at the same time")
+@click.option("--max-steps", "-max-steps", "max_steps", type=click.IntRange(min=1), default=None,
+              help="Stop the main agent after this many model calls (default: no limit)")
 @click.option("--no-lab", "-no-lab", "no_lab", is_flag=True, help="Keep per-action approvals even on a device")
 @click.option("--allow-tool-install", "allow_tool_install", is_flag=True, default=False,
               help="Let the agent install registry-vetted analysis/decoder tools (approve each live in "
@@ -189,9 +200,9 @@ def engage(
     note: str,
     budget_usd: str | None,
     max_tokens: int | None,
-    max_workers: int,
+    max_workers: int | None,
     max_parallel: int,
-    max_steps: int,
+    max_steps: int | None,
     no_lab: bool,
     allow_tool_install: bool,
     screenshots: bool,
@@ -225,12 +236,14 @@ def engage(
     prompt) unless --no-lab is given. Provider, model, budget and authorizer come
     from `droidreaver agent setup`; engage errors if the model is not set.
 
+    The run ends when the scope is exhausted or a budget you set is used up. In
+    the dashboard you can then write to any agent to start it again; the report
+    is written when you close it. A run that stops early still gets a
+    report; resume it with `droidreaver session run`.
+
     With the live view the run can also be followed in the browser, on this machine
     only, with the same controls and report downloads. Click the link in the view or
     press Ctrl+O to open it (--no-web turns it off).
-
-    A run that stops early (budget, steps, Ctrl+C) still gets a report; resume it
-    with `droidreaver session run`.
     """
     import tempfile
 
@@ -305,11 +318,12 @@ def engage(
         else:
             raise click.UsageError("no authorizer: pass -authorized-by, or save one with `droidreaver agent setup`")
 
+    if max_workers is None:
+        max_workers = NO_WORKER_LIMIT
     if budget_usd is None and max_tokens is None:
         budget_usd = agent_cfg.get("default_budget_usd")
-        if budget_usd is None:
-            raise click.UsageError("no budget: pass -budget-usd or -max-tokens, or save a default with "
-                                   "`droidreaver agent setup`")
+    elif budget_usd is not None and budget_usd.strip().lower() == "none":
+        budget_usd = None
     if budget_usd is not None:
         budget_usd = str(budget_usd)
     _provider_ready(budget_usd)
@@ -521,7 +535,9 @@ def _engage_summary(target, apk_path, package_name, version, authorized_by, devi
     agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
     provider = agent_cfg.get("provider", "?")
     model = agent_cfg.get("model", "?")
-    budget = f"${budget_usd}" if budget_usd is not None else (f"{max_tokens:,} tokens" if max_tokens else "no limit")
+    budget = "[yellow]no limit[/] (set one with -b)"
+    if budget_usd is not None or max_tokens:
+        budget = f"${budget_usd}" if budget_usd is not None else f"{max_tokens:,} tokens"
     rows = [
         f"[bold]Target[/]         {escape(package_name)}" + (f"  v{escape(version)}" if version else ""),
         f"[bold]Source[/]         {escape(str(apk_path))}",
@@ -529,8 +545,8 @@ def _engage_summary(target, apk_path, package_name, version, authorized_by, devi
         f"[bold]Provider[/]       {escape(provider)} / {escape(model)}",
         f"[bold]Depth[/]          {depth}",
         f"[bold]Budget[/]         {budget}",
-        f"[bold]Agents[/]         root + up to {max_workers} worker(s), {min(max_parallel, max_workers)} at a time"
-        if max_workers else f"[bold]Agents[/]         root only",
+        f"[bold]Agents[/]         {agents_text(max_workers, max_parallel)}"
+        + (f"; the root stops after {max_steps} model calls" if max_steps else ""),
     ]
     if devices:
         rows.append(f"[bold]Device[/]         {', '.join(devices)}"
@@ -725,7 +741,7 @@ def agent_setup(
 
     default_budget = default_budget_usd if default_budget_usd is not None else existing_section.get("default_budget_usd")
     if default_budget is None and interactive:
-        default_budget = click.prompt("Default engage budget in USD (empty to set one each run)",
+        default_budget = click.prompt("Default engage budget in USD (empty for no limit)",
                                       default=str(existing_section.get("default_budget_usd", "")),
                                       show_default=False) or None
     if default_budget:

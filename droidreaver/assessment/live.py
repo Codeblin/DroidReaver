@@ -44,7 +44,8 @@ SNAPSHOT_TAIL = 600
 _FEED_ACTIONS = frozenset({
     "agent.reasoning",
     "agent.started", "agent.stopped", "agent.error", "agent.recovered", "agent.tool_refused",
-    "agent.consolidation_nudge", "agent.consolidation_cadence", "agent.waiting", "devices.probed",
+    "agent.consolidation_nudge", "agent.consolidation_cadence", "agent.waiting", "agent.idle",
+    "agent.resumed", "devices.probed",
     "tool.invoked", "tool.denied",
     "observation.recorded", "finding.proposed", "finding.revised", "finding.reviewed",
     "exploit.recorded", "exploit.blocked", "coverage.recorded", "question.opened", "question.resolved", "skill.loaded",
@@ -128,6 +129,10 @@ def _feed_line(e) -> str:
         return f"agent run stopped: {e.result}" + _why(e.result)
     if a == "agent.waiting":
         return f"waiting for the operator to decide {len(d.get('approvals') or [])} request(s)"
+    if a == "agent.idle":
+        return f"the work ended ({stop_text(e.result)}); waiting for a message"
+    if a == "agent.resumed":
+        return "restarted by the operator"
     if a == "session.status":
         return f"session {d.get('from', '?')} -> {e.result}"
     if a == "skill.loaded":
@@ -135,6 +140,11 @@ def _feed_line(e) -> str:
     if a == "question.opened":
         return f"question: {_cap(d.get('text') or e.correlation_id)}"
     return f"{a}: {e.result}"
+
+
+def steps_text(steps: Any, limit: Any) -> str:
+    """``12/40``, or just ``12`` when there is no step limit."""
+    return f"{steps}/{limit}" if limit else f"{steps}"
 
 
 # Why a run stopped, in plain words (agent.StopReason values).
@@ -282,8 +292,8 @@ def _agents_and_timelines(events, workers, run, awaiting=()):
 
     agents = [{
         "id": "root", "label": "Orchestrator", "role": "Coordinator", "status": "running" if run and run.get(
-            "stopped_at") is None else "done",
-        "stop_reason": (run or {}).get("reason") or "",
+            "stopped_at") is None and not run.get("idle") else "done",
+        "stop_reason": (run or {}).get("idle") or (run or {}).get("reason") or "",
         "steps": (run or {}).get("root_calls", 0), "max_steps": (run or {}).get("max_steps"),
         "timeline": timelines.get("root", [])[-AGENT_TIMELINE:],
     }]
@@ -362,9 +372,13 @@ def snapshot(
             model_calls = state.count_events("model.call", since_seq=start_seq)
             root_calls = state.count_events("model.call", since_seq=start_seq, actor="root")
             stopped = state.last_event("agent.stopped", since_seq=start_seq)
+            idle = state.last_event("agent.idle", since_seq=start_seq)
+            resumed = state.last_event("agent.resumed", since_seq=start_seq)
+            if stopped is not None or (idle and resumed and (resumed.seq or 0) > (idle.seq or 0)):
+                idle = None
         else:
             model_calls = root_calls = 0
-            stopped = None
+            stopped = idle = None
         usage = Ledger(state).summary()
         workers = state.workers()
         findings = state.findings()
@@ -382,12 +396,15 @@ def snapshot(
         run = {"started_at": started.ts, "stopped_at": stopped.ts if stopped is not None else None,
                "reason": stopped.result if stopped is not None else None, "provider": d.get("provider"),
                "model": d.get("model"), "max_steps": (d.get("limits") or {}).get("max_steps"),
-               "root_calls": root_calls, "model_calls": model_calls, "start_seq": started.seq}
+               "root_calls": root_calls, "model_calls": model_calls, "start_seq": started.seq,
+               # The work ended but the dashboard is open: a message restarts it.
+               "idle": idle.result if idle is not None else None}
     active = bool(run and run["stopped_at"] is None and s.status is SessionStatus.RUNNING)
     elapsed = None
     if run:
         start = _parse_ts(run["started_at"])
-        end = _parse_ts(run["stopped_at"]) if run["stopped_at"] else now
+        ended = run["stopped_at"] or (idle.ts if idle is not None else None)
+        end = _parse_ts(ended) if ended else now
         if start and end:
             elapsed = max(int((end - start).total_seconds()), 0)
 
@@ -431,6 +448,7 @@ def snapshot(
                     "devices": list(s.scope.permitted_devices)},
         "run": None if run is None else {k: v for k, v in run.items() if k != "start_seq"},
         "active": active,
+        "idle": bool(run and run["idle"]),
         "elapsed_s": elapsed,
         "budget": {
             "spent_usd": usage["settled_cost_usd"], "reserved_usd": usage["reserved_cost_usd"],
@@ -511,7 +529,8 @@ def render(snap: dict[str, Any], *, pane: Any = None, footer: Any = None):
         head.append(f" | {run['provider']}/{run['model']}")
     head.append(f" | {_clock(snap['elapsed_s'])}")
     status_style = "green" if snap["active"] else "yellow"
-    head.append(f" | {s['status']}" + (" (running)" if snap["active"] else ""), style=status_style)
+    doing = " (waiting for your message)" if snap.get("idle") else " (running)" if snap["active"] else ""
+    head.append(f" | {s['status']}{doing}", style=status_style)
 
     line2 = Text(f"Target: {s['package']}  Session: {s['id']}")
     if s["devices"]:
@@ -560,7 +579,7 @@ def render(snap: dict[str, Any], *, pane: Any = None, footer: Any = None):
         for w in snap["workers"]:
             style = "green" if w["status"] == WorkerStatus.RUNNING.value else (
                 "dim" if w["status"] == WorkerStatus.QUEUED.value else "")
-            wt.add_row(Text(w["id"]), Text(w["status"], style=style), Text(f"{w['steps']}/{w['max_steps']}"),
+            wt.add_row(Text(w["id"]), Text(w["status"], style=style), Text(steps_text(w["steps"], w["max_steps"])),
                        Text(w["objective"]))
         parts.append(wt)
 

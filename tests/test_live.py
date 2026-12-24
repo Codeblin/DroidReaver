@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import io
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 from rich.console import Console
 
 from droidreaver.assessment.live import LiveObserver, render, snapshot
+from droidreaver.assessment.store import SessionState
 from droidreaver.providers.mock import Reply
 from tests.test_agent import _agent, _apk, _call, _happy_script, sid, state, store  # noqa: F401 (fixtures)
 from tests.test_assess_cli import PKG, _cli, _finish_script, cfg_path, env  # noqa: F401 (fixtures)
@@ -138,7 +141,8 @@ def test_run_in_a_terminal_uses_the_live_view(env, monkeypatch) -> None:
     # and never emit \x1b[?1049h, which is what we assert on here.
     monkeypatch.setattr(session_cli, "console", Console(file=buf, force_terminal=True, width=140,
                                                         color_system=None, legacy_windows=False))
-    r = _cli("session", "run", sid_, "--yes")
+    # Without a page to write in, this view ends with the work.
+    r = _cli("session", "run", sid_, "--yes", "--no-web")
     assert r.exit_code == 0, r.output
     out = buf.getvalue()
     assert "\x1b[?1049h" in out and "Run ended: finished" in out
@@ -162,7 +166,14 @@ def test_run_uses_the_textual_view_when_the_ui_extra_is_available(env, monkeypat
     def fake_run_session(session_dir, *, worker, cancel=None, web=None):
         calls["n"] += 1
         assert web is not None and web.address.startswith("http://127.0.0.1:")  # served next to the view
-        return worker()  # run the agent inline and return its result
+        with ThreadPoolExecutor(1) as pool, SessionState(session_dir) as view:
+            run = pool.submit(worker)
+            # The run waits for the operator after the work ended; close the dashboard then.
+            deadline = time.monotonic() + 20
+            while not run.done() and not snapshot(view)["idle"] and time.monotonic() < deadline:
+                time.sleep(0.02)
+            cancel.cancel("operator quit (live view)")
+            return run.result()
 
     monkeypatch.setattr(tui, "available", lambda: True)
     monkeypatch.setattr(tui, "run_session", fake_run_session)

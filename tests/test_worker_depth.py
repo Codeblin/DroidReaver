@@ -8,7 +8,6 @@ import pytest
 
 from droidreaver.assessment.agent import AgentLimits, StopReason, SupervisedAgent
 from droidreaver.assessment.budget import BudgetExhausted, Ledger, Purpose
-from droidreaver.assessment.depth import profile_for
 from droidreaver.assessment.llm import AccountedModel
 from droidreaver.assessment.models import Depth, Scope
 from droidreaver.assessment.store import SessionStore, sha256_file
@@ -54,10 +53,6 @@ def _run(state, worker_script, *, steps: int, nudges: int = 3):
 
 def _text(request) -> str:
     return "\n".join(m.content or "" for m in request.messages)
-
-
-def test_deeper_profiles_give_workers_more_steps() -> None:
-    assert [profile_for(d).worker_steps for d in (Depth.BASIC, Depth.EXTENDED, Depth.DEEP)] == [20, 40, 60]
 
 
 def test_worker_is_warned_once_before_its_steps_run_out(state) -> None:

@@ -1,5 +1,5 @@
 id = "api-probing"
-version = "1.0.0"
+version = "1.1.0"
 title = "Backend/API probing: find the server-side bug the app reaches"
 summary = "Most mobile-bounty payouts are server-side (IDOR, broken auth, injection) reached through the app. How to inventory the app's endpoints, then probe them in-scope with net.http: tamper IDs, drop auth, replay, run nuclei."
 when = "When the target talks to a backend and that backend is in the authorized program scope: capture or recover its endpoints and test them for server-side bugs."
@@ -33,7 +33,9 @@ guidance = """
      code.read.
 2. Confirm scope. Every host you will touch must be in the program scope or net.http refuses it. Note any
    out-of-scope host and leave it.
-3. Pick the highest-value test per endpoint, and run it with net.http (one request at a time):
+3. Pick the highest-value test per endpoint, and run it with net.http (one request at a time).
+   Pass what the endpoint needs in `headers`, one 'Name: value' per line: the app's static API key, the
+   Content-Type of a body, or a session token captured from the app:
    - IDOR / broken object level auth: change an ID (your resource -> another's). A 200 with someone else's
      data is the bug.
    - Broken auth: drop or alter the token/cookie. A protected action that still succeeds is the bug.

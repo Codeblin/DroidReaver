@@ -13,6 +13,7 @@ from typing import Any
 from droidreaver.assessment.adapters.device_tools import latest_probes
 from droidreaver.assessment.budget import Ledger
 from droidreaver.assessment.depth import AREAS, profile_for
+from droidreaver.assessment.live import steps_text
 from droidreaver.assessment.report_evidence import excerpts, live_runs
 from droidreaver.assessment.models import (
     LIVE_EVIDENCE_TOOLS,
@@ -873,7 +874,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         for wk in report["workers"]:
             w(f"| `{wk['id']}` | {_md_escape(wk['objective'])} | {wk['status']}"
               + (f" ({wk['stop_reason']})" if wk["stop_reason"] and wk["status"] != "completed" else "")
-              + f" | {wk['steps']}/{wk['max_steps']} | {wk['tokens']:,} | {wk['tool_runs']} | {wk['observations']} | "
+              + f" | {steps_text(wk['steps'], wk['max_steps'])} | {wk['tokens']:,} | {wk['tool_runs']} | {wk['observations']} | "
               f"{wk['coverage_records']} | {wk['questions']} |")
         w("")
         ups = [(wk["id"], f) for wk in report["workers"] for f in wk["follow_ups"]]

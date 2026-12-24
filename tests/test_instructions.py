@@ -121,7 +121,7 @@ def test_a_bad_file_stops_the_command_before_a_session_exists(env, tmp_path: Pat
     assert sessions.list_ids() == []
 
 
-def test_session_run_takes_a_file_but_not_on_a_finished_session(env, tmp_path: Path, monkeypatch) -> None:  # noqa: F811
+def test_session_run_takes_a_file_but_not_on_a_stopped_session(env, tmp_path: Path, monkeypatch) -> None:  # noqa: F811
     from droidreaver.assessment.agent import _operator_instructions
 
     sessions, apk, script = env
@@ -138,6 +138,9 @@ def test_session_run_takes_a_file_but_not_on_a_finished_session(env, tmp_path: P
     with sessions.open(session_id) as st:
         assert st.session().status is SessionStatus.COMPLETED
         assert _operator_instructions(st, "root") == ["[file: rules.md]\nfocus on storage"]
+    with sessions.open(session_id) as st:  # a completed session may continue, a stopped one may not
+        st.set_status(SessionStatus.RUNNING)
+        st.set_status(SessionStatus.PARTIAL)
     r = _cli("session", "run", session_id, "-i", "more", "-y")
     assert r.exit_code == 2 and "cannot be run" in r.output
     with sessions.open(session_id) as st:

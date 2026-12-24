@@ -232,9 +232,9 @@ def test_workers_cannot_spawn_workers(state) -> None:
 
 
 def test_worker_limit_per_run(state) -> None:
-    script = [Reply(tool_calls=(_call("delegate", 1, objective="A", max_steps=1),)),
+    script = [Reply(tool_calls=(_call("delegate", 1, objective="A"),)),
               Reply(tool_calls=(_call("finish", 2, summary="a"),)),
-              Reply(tool_calls=(_call("delegate", 3, objective="B", max_steps=1),)),
+              Reply(tool_calls=(_call("delegate", 3, objective="B"),)),
               Reply(tool_calls=(_call("finish", 4, summary="done"),))]  # root again: B never ran
     agent, _ = _agent(state, script, workers=1)
     agent.run()
@@ -247,9 +247,8 @@ def test_worker_limit_per_run(state) -> None:
     ({"objective": "x", "areas": ["no-such-area"]}, "areas"),
     ({"objective": "x", "skills": ["no-such-skill"]}, "skills"),
     ({"objective": "x", "context": ["a-20260101T000000-abcdef"]}, "not an invocation"),
-    ({"objective": "x", "max_steps": 99}, "max_steps"),
     ({"objective": "x", "budget_share_pct": 90}, "budget_share_pct"),
-    ({"objective": "x", "max_steps": "many"}, "integers"),
+    ({"objective": "x", "budget_share_pct": "many"}, "integer"),
 ])
 def test_invalid_delegations_are_rejected(state, args, error) -> None:
     seen: dict = {}
@@ -547,8 +546,9 @@ def test_cli_run_with_workers(monkeypatch, tmp_path: Path) -> None:
     [sid] = store.list_ids()
     assert cli("budget", sid, "--tokens", "1000000", "--yes").exit_code == 0
     script = [
-        Reply(tool_calls=(_call("delegate", 1, objective="Look at the package layout.", max_steps=1),)),
-        Reply(tool_calls=(_call("finish", 2, summary="w", follow_ups=["Decompile the app."]),)),
+        Reply(tool_calls=(_call("delegate", 1, objective="Look at the package layout."),)),
+        # The worker is sent back to its own lead up to 3 times before it may hand it over.
+        *[Reply(tool_calls=(_call("finish", 10 + i, summary="w", follow_ups=["Decompile the app."]),)) for i in range(4)],
         Reply(tool_calls=(_call("finish", 3, summary="done"),)),
     ]
     monkeypatch.setattr(factory, "build_provider", lambda settings, env=None: MockProvider(script))
@@ -557,4 +557,4 @@ def test_cli_run_with_workers(monkeypatch, tmp_path: Path) -> None:
     assert "up to 2 worker(s)" in r.output and "workers: 1" in r.output
     r = cli("show", sid)
     assert r.exit_code == 0 and "Workers" in r.output and "Decompile" in r.output
-    assert cli("run", sid, "--yes", "--workers", "9").exit_code == 2
+    assert cli("run", sid, "--yes", "--workers", "-1").exit_code == 2

@@ -26,7 +26,7 @@ PKG = "com.example.app"
 # -- handler (direct; ctx is unused by the handler) ------------------------------------
 
 def test_handler_reports_status_and_stores_body(monkeypatch) -> None:
-    monkeypatch.setattr(N, "_do_request", lambda m, u, b: {
+    monkeypatch.setattr(N, "_do_request", lambda m, u, b, h=None: {
         "status": 200, "reason": "OK", "content_type": "application/json",
         "location": "", "bytes": 4, "truncated": False, "body": b'{}\n ',
     })
@@ -37,7 +37,7 @@ def test_handler_reports_status_and_stores_body(monkeypatch) -> None:
 
 
 def test_handler_does_not_follow_redirects_but_reports_them(monkeypatch) -> None:
-    monkeypatch.setattr(N, "_do_request", lambda m, u, b: {
+    monkeypatch.setattr(N, "_do_request", lambda m, u, b, h=None: {
         "status": 302, "reason": "Found", "content_type": "", "location": "https://evil.com/",
         "bytes": 0, "truncated": False, "body": b"",
     })
@@ -124,7 +124,7 @@ def test_discovered_host_is_queued_not_denied(disc_state) -> None:
 def test_approving_a_discovered_host_runs_it_and_records_the_host(disc_state, monkeypatch) -> None:
     from droidreaver.assessment.adapters import net_http as N
     from droidreaver.assessment.models import ApprovalStatus, OPERATOR_ACTOR
-    monkeypatch.setattr(N, "_do_request", lambda m, u, b: {
+    monkeypatch.setattr(N, "_do_request", lambda m, u, b, h=None: {
         "status": 200, "reason": "OK", "content_type": "application/json",
         "location": "", "bytes": 2, "truncated": False, "body": b"{}",
     })
@@ -152,3 +152,48 @@ def test_discretionary_read_only_host_tool_still_denies_out_of_scope(disc_state,
     r = ToolGateway(disc_state, prereq_check=lambda n: True).invoke(
         "test.read_host", {"host": "evil.com"}, actor="root")
     assert r.status is ToolStatus.DENIED and r.error_category is ErrorCategory.OUT_OF_SCOPE
+
+
+# -- request headers -------------------------------------------------------------------
+
+
+def test_headers_are_sent_recorded_and_shown_to_the_operator(monkeypatch) -> None:
+    sent: dict = {}
+
+    def fake(method, url, body, headers=None):
+        sent.update(headers)
+        return {"status": 200, "reason": "OK", "content_type": "", "location": "", "bytes": 0, "truncated": False,
+                "body": b""}
+
+    monkeypatch.setattr(N, "_do_request", fake)
+    params = {"host": "api.example.com", "headers": "x-protect: abc:1\nAccept: application/json\n"}
+    out = N._handler(None, params)
+    assert sent == {"x-protect": "abc:1", "Accept": "application/json"}
+    assert b'"x-protect": "abc:1"' in next(f.payload for f in out.files if f.kind == "http-meta")
+    assert "with x-protect: abc:1; Accept: application/json" in N.SPEC.preview(params)
+
+
+@pytest.mark.parametrize("headers", [
+    "Host: internal.example.net", "host : x", "Content-Length: 5", "Transfer-Encoding: chunked", "Proxy-Authorization: x",
+    "Connection: upgrade", "no colon", "bad name: x", ": x", "X-A: 1\rHost: evil.com", "X-A: 1\nX-a: 2",
+    "X-A: \x00", "\n".join(f"X-{i}: 1" for i in range(31)),
+])
+def test_headers_that_could_leave_the_scope_or_break_the_request_are_refused(headers) -> None:
+    with pytest.raises(ToolFailure):
+        N._handler(None, {"host": "api.example.com", "headers": headers})
+
+
+def test_the_generic_user_agent_stays_unless_the_agent_sets_one(monkeypatch) -> None:
+    import requests
+
+    seen: list = []
+
+    def fake(method, url, **kw):
+        seen.append(kw["headers"])
+        raise requests.Timeout()
+
+    monkeypatch.setattr(requests, "request", fake)
+    for headers in ({}, {"user-agent": "okhttp/4"}):
+        with pytest.raises(ToolFailure):
+            N._do_request("GET", "https://api.example.com/", "", headers)
+    assert seen == [{"User-Agent": b"DroidReaver"}, {"user-agent": b"okhttp/4"}]

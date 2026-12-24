@@ -38,6 +38,7 @@ from droidreaver.assessment.instructions import (
     load_instructions,
     store_instructions,
 )
+from droidreaver.assessment.live import steps_text
 from droidreaver.assessment.models import (
     TERMINAL_STATUSES,
     APPROVAL_TTL_MINUTES,
@@ -51,6 +52,7 @@ from droidreaver.assessment.models import (
     Review,
     Scope,
     ScopeError,
+    SessionStatus,
     Severity,
     ToolStatus,
     utc_now,
@@ -88,6 +90,17 @@ def _parse_usd(value: str | None) -> int | None:
         return usd_to_micros(value)
     except (ArithmeticError, ValueError):
         raise click.BadParameter(f"not a valid non-negative amount: {value!r}", param_hint="--budget-usd")
+
+
+NO_WORKER_LIMIT = -1  # engage's default for session_run: as many workers as the work needs
+
+
+def agents_text(max_workers: int | None, max_parallel: int) -> str:
+    if max_workers == 0:
+        return "root only"
+    at_once = max_parallel if max_workers in (None, NO_WORKER_LIMIT) else min(max_parallel, max_workers)
+    count = "as many workers as needed" if max_workers in (None, NO_WORKER_LIMIT) else f"up to {max_workers} worker(s)"
+    return f"root + {count}, up to {at_once} at a time"
 
 
 def _limits_text(limits: BudgetLimits) -> str:
@@ -360,7 +373,7 @@ def session_show(session_id: str | None, n_events: int) -> None:
             for w in workers:
                 t.add_row(w["id"], escape(w["objective"][:160]),
                           w["status"] + (f" ({w['stop_reason']})" if w["stop_reason"] and w["status"] != "completed" else ""),
-                          f"{w['steps']}/{w['max_steps']}",
+                          steps_text(w["steps"], w["max_steps"]),
                           escape("; ".join(w["result"].get("follow_ups", []))[:200]) or "-")
             console.print(t)
 
@@ -816,12 +829,14 @@ def _agent_tools(state) -> list[str]:
 
 @session_group.command("run")
 @click.argument("session_id", required=False)
-@click.option("--max-steps", type=click.IntRange(1, 200), default=40, show_default=True,
-              help="Maximum model calls in this run")
-@click.option("--workers", "max_workers", type=click.IntRange(0, 8), default=0, show_default=True,
-              help="Workers the agent may delegate tasks to in this run; 0 disables delegation")
-@click.option("--parallel", "max_parallel", type=click.IntRange(1, 4), default=1, show_default=True,
-              help="Workers that may run at the same time (with --workers); 1 runs them one after another")
+@click.option("--max-steps", type=click.IntRange(min=1), default=None,
+              help="Stop the agent after this many model calls (default: no limit)")
+@click.option("--workers", "max_workers", type=click.IntRange(min=0), default=None,
+              help="Most workers the agent may start in this run; 0 disables delegation (default: as in the "
+                   "session's last run, off in a new session)")
+@click.option("--parallel", "max_parallel", type=click.IntRange(1, 4), default=None,
+              help="Workers that may run at the same time; 1 runs them one after another (default: as in the "
+                   "session's last run, otherwise 1)")
 @click.option("--instruction", "-i", "instruction", default=None,
               help="A free-text instruction for the agent and its workers (e.g. \"ignore intents\")")
 @click.option("--instructions", "-I", "instructions_files", multiple=True,
@@ -837,8 +852,8 @@ def _agent_tools(state) -> list[str]:
                    "(default: on with the live view, off with --plain)")
 @click.option("--web-port", type=click.IntRange(1, 65535), default=None,
               help="Port for the web dashboard (default: 8765, or a free one when it is taken)")
-def session_run(session_id: str | None, max_steps: int, max_workers: int, assume_yes: bool,
-                max_parallel: int, plain: bool = False, quiet: bool = False,
+def session_run(session_id: str | None, max_steps: int | None, max_workers: int | None, assume_yes: bool,
+                max_parallel: int | None, plain: bool = False, quiet: bool = False,
                 mask_provider: bool = False, web: bool | None = None, web_port: int | None = None,
                 instruction: str | None = None, instructions_files: tuple[Path, ...] = ()) -> None:
     """Run the supervised analysis agent on a session (read-only tools).
@@ -849,8 +864,9 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
 
     Tool results about the APK are sent to the configured model provider as-is;
     pass --mask-provider to mask secrets and personal data out of them first. The
-    run stops at the step limit, the budget, Ctrl+C or when the agent finishes; a
-    stopped run pauses the session and can be resumed.
+    run stops at the budget (if one is set), on Ctrl+C or when the agent finishes; a
+    stopped run pauses the session and can be resumed. In the dashboard, a message
+    to any agent restarts the work after it ended. A completed session can be run again.
 
     With --workers, the agent may hand bounded tasks to workers. Each worker gets
     a share of the remaining budget, the same read-only tools and no delegation.
@@ -903,13 +919,14 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
 
     with _open(store, session_id) as state:
         limits = Ledger(state).limits()
-        if limits.max_cost_micros is None and limits.max_tokens is None:
-            console.print(
-                "[red]This session has no budget.[/] Set one first, e.g. "
-                f"[cyan]droidreaver session budget {session_id} --usd 1.00[/] or [cyan]--tokens 200000[/]"
-            )
-            sys.exit(2)
-        if instructions and state.session().status in TERMINAL_STATUSES:
+        last_run = state.last_event("agent.started")
+        last = (last_run.data.get("limits") or {}) if last_run is not None else {}
+        if max_workers is None:
+            max_workers = last.get("max_workers", 0)  # None there means the last run had no limit
+        elif max_workers == NO_WORKER_LIMIT:
+            max_workers = None
+        max_parallel = max_parallel or last.get("max_parallel_workers") or 1
+        if state.session().status in TERMINAL_STATUSES - {SessionStatus.COMPLETED}:
             console.print(f"[red]Session {session_id} is {state.session().status.value}; it cannot be run.[/]")
             sys.exit(2)
         given = {i.path for i in instructions if i.path}
@@ -924,11 +941,8 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
                 f"[bold]Provider[/]  {settings.provider} / {settings.model}"
                 + (f"  [dim]{settings.base_url}[/]" if settings.base_url else ""),
                 f"[bold]Budget[/]    {_limits_text(limits)}",
-                f"[bold]Steps[/]     at most {max_steps} model calls"
-                + (f" by the agent, plus up to {max_workers} worker(s), "
-                   + ("one at a time" if min(max_parallel, max_workers) <= 1
-                      else f"up to {min(max_parallel, max_workers)} at a time")
-                   + ", each within its own step limit and budget share" if max_workers else ""),
+                "[bold]Agents[/]    " + agents_text(max_workers, max_parallel)
+                + (f"; the agent stops after {max_steps} model calls" if max_steps else "; no step limit"),
                 f"[bold]Depth[/]     {state.session().depth.value} "
                 f"({len(profile_for(state.session().depth).areas)} coverage areas expected)",
                 "[bold]Sent[/]      tool results about this APK (manifest, resources, inventory, decompiled code "
@@ -986,8 +1000,7 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             model = AccountedModel(state, provider, pricing=settings.pricing, mask_provider=mask_provider)
             agent = SupervisedAgent(state, model, cancel=cancel, skills=skills, limits=AgentLimits(
                 max_steps=max_steps, max_workers=max_workers, max_parallel_workers=max_parallel,
-                worker_max_steps=profile_for(state.session().depth).worker_steps,
-                max_finish_nudges=3, max_gather_streak=12, enforce_delegation=True))
+                max_finish_nudges=3, max_gather_streak=12, enforce_delegation=True, exhaust_scope=True))
             from droidreaver.assessment import tui
 
             # In a live view the operator can approve in place: let the agent wait for a decision and
@@ -995,10 +1008,16 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             interactive = not plain and console.is_terminal
             with web_dashboard(state.dir, enabled=interactive if web is None else web, port=web_port) as dash:
                 agent.wait_for_approvals = interactive or dash is not None
+                # After the work ends, a message to any agent restarts it. That needs a view to write in.
+                full_view = interactive and tui.available()
+                agent.stay_open = full_view or dash is not None
+                if agent.stay_open and not full_view:
+                    console.print("When the work ends, the run stays open for messages from the page. "
+                                  "Press Ctrl+C here to end it.", soft_wrap=True)
                 if not interactive:
                     with console.status("[cyan]Agent working…[/]"):
                         result = agent.run()
-                elif tui.available():
+                elif full_view:
                     # The full-screen Textual view; the agent runs on a worker thread.
                     result = tui.run_session(state.dir, worker=agent.run, cancel=cancel, web=dash)
                 else:

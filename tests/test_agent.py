@@ -654,9 +654,6 @@ def test_cli_run_stop_report(cli_env, monkeypatch, tmp_path: Path) -> None:
     assert _cli("init", str(apk), "--package", PKG, "--authorized-by", "lab", "--yes").exit_code == 0
     [sid] = store.list_ids()
 
-    r = _cli("run", sid, "--yes")
-    assert r.exit_code == 2 and "no budget" in r.output
-
     assert _cli("budget", sid, "--tokens", "1000000", "--yes").exit_code == 0
     r = _cli("run", sid)
     assert r.exit_code == 2 and "must be confirmed" in r.output

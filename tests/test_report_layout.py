@@ -132,6 +132,9 @@ def test_no_excerpt_is_guessed_when_nothing_points_at_a_line(state) -> None:  # 
      "adb -s d shell \"content query --uri 'content://x/y'\""),
     ("net.http", {"host": "api.example.com", "path": "/v1", "method": "get"},
      'curl -i -X GET "https://api.example.com/v1"'),
+    ("net.http", {"host": "api.example.com", "path": "/v1", "method": "POST", "body": "a=1", "headers": "X-Key: k\n"},
+     'curl -i -X POST "https://api.example.com/v1" -H @headers.txt --data @body.txt'
+     "\n\n# headers.txt\nX-Key: k\n\n# body.txt\na=1"),
     ("arsenal.run_dynamic", {"tool": "frida", "device": "d", "args": "-U -f {package} -l {script}"},
      f"frida -U -f {PKG} -l script.js"),
     ("device.start_activity", {"device": "d", "component": "not a class"}, None),
