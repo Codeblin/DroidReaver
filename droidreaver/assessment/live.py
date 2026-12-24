@@ -460,7 +460,8 @@ def snapshot(
         "approved_not_run": [{"id": a["id"], "tool": a.get("tool", "?")} for a in approved],
         "pending_approvals": [{"id": a["id"], "tool": a.get("tool", "?"), "device": a.get("device") or "",
                                "preview": _cap(a.get("preview"), 300)} for a in pending],
-        "recent": [{"ts": e.ts, "actor": e.actor, "text": _feed_line(e)} for e in feed[-recent:]],
+        "recent": [{"ts": e.ts, "actor": e.actor, "text": _feed_line(e), "seq": e.seq, "action": e.action}
+                   for e in feed[-recent:]],
         "agents": agents,
         "in_flight": in_flight,
     }

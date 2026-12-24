@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DroidReaver</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%2334d67a' d='M4 16a8 8 0 0 1 16 0v3H4z'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<nav id="side" aria-label="Pages">
+  <a class="brand" href="#/dashboard"><span data-icon="logo"></span><span><b>DroidReaver</b><small>Android pentest agent</small></span></a>
+  <a class="nav" href="#/dashboard" data-page="dashboard"><span data-icon="home"></span><span>Dashboard</span></a>
+  <a class="nav" href="#/agents" data-page="agents"><span data-icon="agents"></span><span>Agents</span></a>
+  <a class="nav" href="#/findings" data-page="findings"><span data-icon="bug"></span><span>Findings</span></a>
+  <a class="nav" href="#/reports" data-page="reports"><span data-icon="doc"></span><span>Reports</span></a>
+  <a class="nav" href="#/device" data-page="device"><span data-icon="phone"></span><span>Device</span></a>
+  <a class="nav" href="#/settings" data-page="settings"><span data-icon="gear"></span><span>Settings</span></a>
+  <div id="server" role="status"><span class="dot"></span><div><b id="server-state">Connecting</b><small id="server-url"></small></div></div>
+</nav>
+
+<div id="shell">
+  <header id="top">
+    <div class="chip"><span class="dot" id="session-dot"></span><div><b id="session-status">Loading</b><small id="session-id"></small></div></div>
+    <div class="chip"><span data-icon="target"></span><div><b>Target</b><small id="target"></small></div></div>
+    <div class="chip"><span data-icon="phone"></span><div><b>Device</b><small id="device"></small></div></div>
+    <div class="chip"><span data-icon="chip"></span><div><b>Model</b><small id="model"></small></div></div>
+    <div class="actions">
+      <a class="button primary" href="#/reports"><span data-icon="doc"></span>Get report</a>
+      <button id="pause" type="button"><span data-icon="pause"></span>Pause</button>
+      <button id="stop" type="button" class="danger"><span data-icon="stop"></span>Stop</button>
+      <button id="theme" type="button" class="icon" aria-label="Switch between dark and light"><span data-icon="sun"></span></button>
+    </div>
+  </header>
+
+  <div id="notices" aria-live="polite"></div>
+  <div id="approvals" aria-live="assertive"></div>
+
+  <main>
+    <section id="page-dashboard" class="page">
+      <div class="tiles">
+        <div class="tile good"><span class="badge" data-icon="check"></span><div class="grow"><small>Coverage</small><strong id="t-coverage">0 of 0</strong><div class="meter"><i id="t-coverage-bar"></i></div></div></div>
+        <div class="tile bad"><span class="badge" data-icon="bug"></span><div class="grow"><small>Findings</small><strong id="t-findings">0</strong><em id="t-findings-sub"></em></div><svg class="spark" id="s-findings" aria-hidden="true"></svg></div>
+        <div class="tile info"><span class="badge" data-icon="clock"></span><div class="grow"><small>Elapsed time</small><strong id="t-elapsed">0s</strong><em id="t-elapsed-sub"></em></div></div>
+        <div class="tile violet"><span class="badge" data-icon="stack"></span><div class="grow"><small>Tokens used</small><strong id="t-tokens">0</strong><em id="t-tokens-sub"></em></div><svg class="spark" id="s-tokens" aria-hidden="true"></svg></div>
+      </div>
+      <div class="cols">
+        <section class="card activity"><h2><span data-icon="pulse"></span>Live activity<a href="#/agents/everyone">View full log</a></h2><div id="inflight"></div><ol id="feed"></ol></section>
+        <section class="card"><h2><span data-icon="agents"></span>Agents overview<a href="#/agents">View all</a></h2><div id="overview" class="scroll"></div></section>
+        <section class="card metrics"><h2><span data-icon="bars"></span>Progress and metrics</h2>
+          <div class="metrics-body">
+            <div class="ring"><svg id="ring" viewBox="0 0 120 120" role="img"></svg><small>Coverage</small></div>
+            <figure><figcaption id="chart-title">Spend over time</figcaption><div id="chart"></div></figure>
+            <dl id="facts"></dl>
+          </div>
+          <div id="areas"></div>
+        </section>
+        <section class="card"><h2><span data-icon="bug"></span>Latest findings<a href="#/findings">View all</a></h2><div id="latest" class="scroll"></div></section>
+      </div>
+    </section>
+
+    <section id="page-agents" class="page split" hidden>
+      <div class="card"><h2><span data-icon="agents"></span>Agents</h2><div id="roster" class="scroll"></div></div>
+      <div class="card"><h2 id="conv-title"></h2><div id="conv-about"></div><div id="conversation" tabindex="0" aria-label="Conversation"></div></div>
+    </section>
+
+    <section id="page-findings" class="page" hidden><h1>Findings</h1><p class="lead" id="findings-lead"></p><div id="finding-list"></div><h1>Observations</h1><p class="lead">Facts the agents recorded from tool output. They are not confirmed vulnerabilities.</p><div id="observation-list"></div></section>
+
+    <section id="page-reports" class="page" hidden><h1>Reports</h1><p class="lead" id="report-lead"></p>
+      <label class="check"><input type="checkbox" id="redact"> Mask secrets and personal data in the report</label>
+      <div id="formats"></div><div id="report-result" aria-live="polite"></div><div id="earlier"></div></section>
+
+    <section id="page-device" class="page" hidden><h1>Device</h1><div id="devices"></div></section>
+
+    <section id="page-settings" class="page" hidden><h1>Settings</h1><p class="lead">What this session runs with. These are fixed when the session starts; budget changes are made in the terminal.</p><div id="settings"></div></section>
+  </main>
+
+  <form id="composer">
+    <label><span class="sr">Send to</span><select id="to"></select></label>
+    <textarea id="message" rows="1" placeholder="Message the agent. Enter sends, Shift+Enter adds a line." aria-label="Message"></textarea>
+    <button type="submit" class="primary"><span data-icon="send"></span>Send</button>
+  </form>
+</div>
+
+<div id="toast" role="status"></div>
+<dialog id="mail" aria-label="Email the report">
+  <h1>Email the report</h1><p id="mail-file"></p>
+  <label>To<input id="mail-to" type="text" inputmode="email" autocomplete="email" placeholder="name@example.com"></label>
+  <label>Subject<input id="mail-subject" type="text" maxlength="200"></label>
+  <p id="mail-note" role="status"></p>
+  <div><button type="button" id="mail-cancel">Cancel</button><button type="button" id="mail-share" hidden>Share</button><button type="button" id="mail-draft" class="primary">Create email draft</button></div>
+</dialog>
+<dialog id="confirm"><p>Stop this run? It ends after the current step. Everything recorded so far is kept.</p><div><button type="button" id="stop-no">Keep running</button><button type="button" id="stop-yes" class="danger">Stop the run</button></div></dialog>
+</body>
+</html>

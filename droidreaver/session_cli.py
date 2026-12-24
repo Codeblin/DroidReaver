@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import sys
+import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import click
 from rich.console import Console
@@ -420,8 +422,6 @@ def session_watch(session_id: str | None, interval: float, once: bool) -> None:
     `session pause/stop/approve/deny`: the agent sees a pause or stop before its
     next step, and an approved action runs once at that point too (or on resume).
     """
-    import time
-
     from droidreaver.assessment.live import LiveObserver, render, snapshot
 
     store, _ = _store()
@@ -456,6 +456,65 @@ def session_watch(session_id: str | None, interval: float, once: bool) -> None:
     run = (observer.last or {}).get("run") or {}
     console.print(f"Run ended: {run.get('reason') or 'stopped'}. "
                   f"Report: [cyan]droidreaver session report {session_id}[/]")
+
+
+@contextmanager
+def web_dashboard(source: Any, *, enabled: bool, port: int | None = None, open_it: bool = False) -> Iterator[Any]:
+    """Serve ``source`` (a session folder or a feed) in the browser; yields None when off.
+
+    A dashboard on the default port that cannot start never stops a run; a port the
+    operator named must work. A browser opens only with ``open_it``; a run prints the link.
+    """
+    if not enabled:
+        yield None
+        return
+    from droidreaver.assessment.web import Dashboard, SessionFeed, open_browser
+
+    feed = SessionFeed(source) if isinstance(source, Path) else source
+    try:
+        dash = Dashboard(feed, port=port)
+    except OSError as e:
+        feed.close()
+        if port is not None:
+            raise click.UsageError(f"cannot serve the web dashboard on port {port}: {e}") from None
+        console.print(f"[yellow]Web dashboard not started: {escape(str(e))}[/]")
+        yield None
+        return
+    with dash:
+        console.print(f"Web dashboard: [link={dash.url}]{dash.url}[/link]  "
+                      "[dim](this machine only; the link carries the key, so do not share it)[/]", soft_wrap=True)
+        if open_it:
+            open_browser(dash.url)
+        yield dash
+
+
+@session_group.command("dashboard")
+@click.argument("session_id", required=False)
+@click.option("--port", type=click.IntRange(1, 65535), default=None,
+              help="Port on 127.0.0.1 (default: 8765, or a free one when it is taken)")
+@click.option("--no-open", is_flag=True, help="Only print the link; do not open a browser")
+def session_dashboard(session_id: str | None, port: int | None, no_open: bool) -> None:
+    """Open a session in the web dashboard, during or after its run.
+
+    Shows what the terminal view shows: activity, agents and their messages,
+    findings, coverage, budget and approvals, plus report downloads. You can
+    message agents, decide approvals, pause and stop from it. It is served on
+    127.0.0.1 only, for the browser that opened the printed link, until Ctrl+C.
+    Closing it never stops a run.
+    """
+    store, _ = _store()
+    session_id = _resolve(store, session_id)
+    with _open(store, session_id) as state:
+        session_dir = state.dir
+    with web_dashboard(Path(session_dir), enabled=True, port=port, open_it=not no_open) as dash:
+        if dash is None:
+            sys.exit(1)
+        console.print("[dim]Press Ctrl+C to close it.[/]")
+        try:
+            while True:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            console.print("Dashboard closed.")
 
 
 @session_group.command("tools")
@@ -763,9 +822,14 @@ def _agent_tools(state) -> list[str]:
 @click.option("--mask-provider", is_flag=True,
               help="Mask secrets and personal data out of everything sent to the model provider (and the stored "
                    "transcript). Off by default: the agent reasons over the raw tool output.")
+@click.option("--web/--no-web", "web", default=None,
+              help="Serve the web dashboard for this run on 127.0.0.1 and print its link "
+                   "(default: on with the live view, off with --plain)")
+@click.option("--web-port", type=click.IntRange(1, 65535), default=None,
+              help="Port for the web dashboard (default: 8765, or a free one when it is taken)")
 def session_run(session_id: str | None, max_steps: int, max_workers: int, assume_yes: bool,
                 max_parallel: int, plain: bool = False, quiet: bool = False,
-                mask_provider: bool = False,
+                mask_provider: bool = False, web: bool | None = None, web_port: int | None = None,
                 instruction: str | None = None, instructions_files: tuple[Path, ...] = ()) -> None:
     """Run the supervised analysis agent on a session (read-only tools).
 
@@ -787,6 +851,10 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
     coverage, recent activity) with keys: p pause, s stop, a approvals, w
     workers, f findings (see `session watch --help`). `session watch` shows the
     same view from another terminal. Use --plain for a spinner only.
+
+    The same run can be followed in the browser, with the same controls, on a page
+    served on this machine only. Click the printed link or press Ctrl+O to open it
+    (--no-web turns it off; `session dashboard` opens any session, also after the run).
 
     Instructions given with -i or -I are kept in the session for the agent and
     its workers, on this run and later ones. A file given again after a change
@@ -915,26 +983,26 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
             # In a live view the operator can approve in place: let the agent wait for a decision and
             # carry through (install + continue) instead of pausing for a separate `session run`.
             interactive = not plain and console.is_terminal
-            agent.wait_for_approvals = interactive
+            with web_dashboard(state.dir, enabled=interactive if web is None else web, port=web_port) as dash:
+                agent.wait_for_approvals = interactive or dash is not None
+                if not interactive:
+                    with console.status("[cyan]Agent working…[/]"):
+                        result = agent.run()
+                elif tui.available():
+                    # The full-screen Textual view; the agent runs on a worker thread.
+                    result = tui.run_session(state.dir, worker=agent.run, cancel=cancel, web=dash)
+                else:
+                    # Fallback when the `ui` extra is not installed: the rich live view.
+                    from rich.live import Live
 
-            if plain or not console.is_terminal:
-                with console.status("[cyan]Agent working…[/]"):
-                    result = agent.run()
-            elif tui.available():
-                # The full-screen Textual view; the agent runs on a worker thread.
-                result = tui.run_session(state.dir, worker=agent.run, cancel=cancel)
-            else:
-                # Fallback when the `ui` extra is not installed: the rich live view.
-                from rich.live import Live
+                    from droidreaver.assessment.live import LiveObserver
+                    from droidreaver.assessment.live_controls import LiveController
+                    from droidreaver.keys import KeyReader
 
-                from droidreaver.assessment.live import LiveObserver
-                from droidreaver.assessment.live_controls import LiveController
-                from droidreaver.keys import KeyReader
-
-                with KeyReader() as keys, \
-                        Live(console=console, auto_refresh=False, screen=True) as live, \
-                        LiveObserver(state.dir, live, controller=LiveController(), keys=keys, dashboard=True):
-                    result = agent.run()
+                    with KeyReader() as keys, \
+                            Live(console=console, auto_refresh=False, screen=True) as live, \
+                            LiveObserver(state.dir, live, controller=LiveController(), keys=keys, dashboard=True):
+                        result = agent.run()
         except RunnerBusy as e:
             console.print(f"[red]{escape(str(e))}[/]")
             sys.exit(1)
@@ -964,6 +1032,7 @@ def session_run(session_id: str | None, max_steps: int, max_workers: int, assume
         console.print(f"Resume with [cyan]droidreaver session run {session_id}[/] or end it with "
                       f"[cyan]droidreaver session stop {session_id}[/].")
     console.print(f"Report: [cyan]droidreaver session report {session_id}[/]")
+    console.print(f"Browse the whole run: [cyan]droidreaver session dashboard {session_id}[/]")
 
 
 @session_group.command("pause")

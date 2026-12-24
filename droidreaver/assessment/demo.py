@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from droidreaver.assessment.models import SessionStatus
+from droidreaver.assessment.models import SessionStatus, utc_now
 
 
 @dataclass
@@ -39,7 +39,7 @@ class _Agent:
         # A global, monotonically increasing seq lets the view merge every agent's
         # timeline into one ordered conversation (same contract as live.snapshot).
         seq = self.world._next_seq() if self.world is not None else len(self.timeline)
-        self.timeline.append({"kind": kind, "text": text, "seq": seq})
+        self.timeline.append({"kind": kind, "text": text, "seq": seq, "ts": utc_now()})
 
 
 @dataclass

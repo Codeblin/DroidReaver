@@ -159,8 +159,9 @@ def test_run_uses_the_textual_view_when_the_ui_extra_is_available(env, monkeypat
 
     calls = {"n": 0}
 
-    def fake_run_session(session_dir, *, worker, cancel=None):
+    def fake_run_session(session_dir, *, worker, cancel=None, web=None):
         calls["n"] += 1
+        assert web is not None and web.address.startswith("http://127.0.0.1:")  # served next to the view
         return worker()  # run the agent inline and return its result
 
     monkeypatch.setattr(tui, "available", lambda: True)
