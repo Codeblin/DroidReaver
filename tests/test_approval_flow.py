@@ -176,6 +176,38 @@ def test_workers_run_approved_actions_and_all_agents_can_retry(world, parallel) 
     assert world.runs("code.decompile") == ["error", "ok"]  # and the retry is shared
 
 
+def test_a_worker_that_starts_after_the_install_can_make_the_failed_call(world) -> None:
+    """It never hears of the install, so the root's old failure must not be handed to it or block it."""
+    decompile = {"apk": world.apk}
+    root, _ = world.agent([], max_workers=2)
+    assert root._dispatch(call("code_decompile", **decompile), closing=False)[0]["status"] == "error"
+    root._dispatch(install(), closing=False)
+    world.decide()
+    assert root._run_approved() and world.installs == ["jadx"]  # and no agent has cleared the failure yet
+    ledger = Ledger(world.state)
+    late, other = (agent_mod.WorkerAgent(root, ledger.create_worker(
+        objective=o, areas=[], skills=[], context=[], max_steps=5, share_pct=10)) for o in ("late", "other"))
+    payload, made = late._dispatch(call("code_decompile", **decompile), closing=False)
+    assert payload["status"] == "ok" and made
+    shared, _ = other._dispatch(call("code_decompile", **decompile), closing=False)
+    assert shared["reused"] and shared["invocation_id"] == payload["invocation_id"]
+    assert world.runs("code.decompile") == ["error", "ok"]
+
+
+def test_an_agent_gets_a_newer_result_than_the_failure_it_has_seen(world) -> None:
+    decompile = {"apk": world.apk}
+    root, _ = world.agent([], max_workers=2)
+    ledger = Ledger(world.state)
+    one, two = (agent_mod.WorkerAgent(root, ledger.create_worker(
+        objective=o, areas=[], skills=[], context=[], max_steps=5, share_pct=10)) for o in ("one", "two"))
+    assert one._dispatch(call("code_decompile", **decompile), closing=False)[0]["status"] == "error"
+    world.have.add("jadx")
+    root._calls.drop(next(iter(root._calls.snapshot())))  # what an agent that heard of the install does
+    assert two._dispatch(call("code_decompile", **decompile), closing=False)[0]["status"] == "ok"
+    again, made = one._dispatch(call("code_decompile", **decompile), closing=False)
+    assert again["status"] == "ok" and again["reused"] and made
+
+
 def test_running_out_of_other_work_waits_for_the_operator(world) -> None:
     a, _ = world.agent([turn(install()), Reply("hm"), Reply("hm"),
                         turn(call("code_decompile", apk=world.apk)), turn(finish())])
