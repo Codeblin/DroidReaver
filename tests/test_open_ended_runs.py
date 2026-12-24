@@ -57,6 +57,25 @@ def _write(st: SessionState, target: str, text: str) -> None:
                        data={"text": text}))
 
 
+class _ByAgent(MockProvider):
+    """Workers run next to the root, so each kind of request gets its own script."""
+
+    def __init__(self, root: list, side: list, workers: dict[str, list]) -> None:
+        super().__init__(())
+        self.root, self.side, self.workers = root, side, workers
+        self.lock = threading.Lock()
+
+    def complete(self, request, cancel=None):
+        text = _text(request)
+        with self.lock:
+            key = next((k for k in self.workers if f"from the root agent:\n{k}" in text), None)
+            script = self.workers[key] if key else self.side if "Text only." in text else self.root
+            step = script.pop(0)
+            self.requests.append(request)
+        reply = step(request) if callable(step) else step
+        return MockProvider([reply]).complete(request)
+
+
 class _Dashboard:
     """Runs the agent on a thread like the dashboard does, with its own database connection."""
 
@@ -182,10 +201,13 @@ def test_a_message_to_the_orchestrator_restarts_the_run(state) -> None:
 
 
 def test_a_message_to_an_ended_worker_restarts_its_task(state) -> None:
-    agent, provider = _agent(state, [
-        _call("delegate", 1, objective="Read the storage code"), _finish(2, follow_ups=["check the cache"]), _finish(3),
-        Reply(content="Checking the cache now.", tool_calls=(ToolCall("c4", "add_question", {"question": "cache?"}),)),
-        _finish(5), _finish(6)], max_workers=None)
+    provider = _ByAgent(
+        [_call("delegate", 1, objective="Read the storage code"), _call("wait_for_workers", 2), _finish(3), _finish(6)], [],
+        {"Read the storage code": [_finish(2, follow_ups=["check the cache"])],
+         "The operator wrote to you": [Reply(content="Checking the cache now.", tool_calls=(
+             ToolCall("c4", "add_question", {"question": "cache?"}),)), _finish(5)]})
+    agent, _ = _agent(state, [], max_workers=None)
+    agent.model.provider = provider
     with _Dashboard(agent) as d:
         d.wait_idle()
         [first] = d.view.workers()
@@ -193,12 +215,12 @@ def test_a_message_to_an_ended_worker_restarts_its_task(state) -> None:
         d.wait_idle(2)
         _first, second = d.view.workers()
         assert second["context"] == [first["id"]] and second["status"] == "completed"
-        briefing = _text(provider.requests[3])
+        briefing = next(t for t in map(_text, provider.requests) if "Your task" in t and "The operator wrote" in t)
         assert "Did you check the cache?" in briefing and "You take over from worker" in briefing
         [reply] = [e for e in d.view.events() if e.action == "operator.reply"]
         assert (reply.actor, reply.data["text"]) == (second["id"], "Checking the cache now.")
         # The orchestrator learns the result and decides what follows.
-        assert f"The operator wrote to worker {first['id']}" in _text(provider.requests[5])
+        assert f"The operator wrote to worker {first['id']}" in _text(provider.requests[-1])
 
 
 def test_a_paused_run_continues_with_a_message(state) -> None:
@@ -252,9 +274,12 @@ def test_the_open_dashboard_says_how_to_continue_and_restarts_a_worker(state) ->
     from droidreaver.assessment import tui
     from droidreaver.providers import CancelToken
 
-    provider = MockProvider([_call("delegate", 1, objective="Read the storage code", areas=["data-storage"]), _finish(2),
-                             _finish(3), Reply(content="Checking now.", tool_calls=(
-                                 ToolCall("c4", "finish", {"summary": "cache is clean"}),)), _finish(5)])
+    provider = _ByAgent(
+        [_call("delegate", 1, objective="Read the storage code", areas=["data-storage"]), _call("wait_for_workers", 2),
+         _finish(3), _finish(5)], [],
+        {"Read the storage code": [_finish(2)],
+         "The operator wrote to you": [Reply(content="Checking now.", tool_calls=(
+             ToolCall("c4", "finish", {"summary": "cache is clean"}),))]})
     cancel = CancelToken()
     path = state.dir
 

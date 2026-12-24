@@ -31,6 +31,12 @@ actors reuse its result. While it waits, the root watches the session status: a
 pause or stop from another process, or Ctrl+C, cancels the shared token so every
 running worker stops at its next step.
 
+With an open dashboard (``stay_open``) nobody waits for anybody: ``delegate`` returns at once,
+the root goes on while its workers run and gets each result as a message, and it can
+``wait_for_workers``. A message from the operator interrupts the agent's model call; during a
+tool call it is answered by a side call and acted on when the tool ends. A worker started for
+the operator does not queue behind the others.
+
 M6 adds findings (decision D14): the agent links observations into a claim
 with ``propose_finding`` (always a hypothesis) and moves it with
 ``update_finding``. The store enforces the lifecycle: confirmed needs resolvable
@@ -59,7 +65,7 @@ import time
 from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any
 
@@ -68,7 +74,7 @@ from droidreaver.assessment.instructions import ALL_AGENTS, OPERATOR_INSTRUCTION
 from droidreaver.assessment.depth import AREAS, CoverageStatus, profile_for
 from droidreaver.assessment.adapters.device_tools import latest_probes
 from droidreaver.assessment.gateway import ACTIVE_STATUSES, ToolGateway, get_spec
-from droidreaver.assessment.llm import AccountedModel, SessionInactive
+from droidreaver.assessment.llm import AccountedModel, CallInterrupted, SessionInactive
 from droidreaver.assessment.models import (
     ATTACHMENT_KIND,
     ApprovalStatus,
@@ -219,8 +225,12 @@ HIGH_VALUE_SEVERITIES = frozenset({"medium", "high", "critical"})
 WORKER_BRIEFING_CHARS = 4000
 # How often the root checks the session status while it waits for parallel workers.
 WORKER_POLL_S = 0.5
+MESSAGE_POLL_S = 0.25  # how soon a message is noticed while tools or workers run
 # Interactive runs only: how often the root checks for an operator approval decision before it would
 # otherwise pause the run awaiting approval (engage, where the operator approves in the dashboard).
+MAX_OUTPUT_TOKENS = 32_768  # the most an answer may grow to after one was cut off (see _cut_off)
+MAX_CUT_OFF = 3  # answers cut off in a row that do not count as a lack of progress
+CUT_OFF_REASONS = ("length", "max_tokens")
 APPROVAL_POLL_S = 1.0
 
 
@@ -257,7 +267,9 @@ class AgentLimits:
     context_chars: int = 300_000  # past this the conversation restarts from a fresh briefing and its last turns
     max_workers: int | None = 0  # workers the root may create per run; 0 disables delegation, None = no limit
     worker_max_steps: int | None = None  # upper bound for one worker's model calls; None = no limit
-    worker_max_share_pct: int = 50  # largest share of the remaining work budget one worker may get
+    # Largest share of the remaining work budget one worker may get. None: no shares, every agent spends
+    # from the session budget until it is used up (the CLI).
+    worker_max_share_pct: int | None = 50
     max_parallel_workers: int = 1  # workers that may run at the same time; 1 runs them one after another
     worker_min_calls: int = 2  # a worker's allocation covers at least this many worst-case calls; 0 = no floor
     max_finish_nudges: int = 0  # times finish is refused while expected areas have no coverage status; the CLI run enables it
@@ -762,6 +774,13 @@ WORKER_FINISH_TOOL = ToolDef(
     },
 )
 
+WAIT_TOOL = ToolDef(
+    name="wait_for_workers",
+    description=("Wait until a running worker ends or the operator writes to you. Call it when nothing useful is left "
+                 "for you to do while your workers run."),
+    parameters={"type": "object", "properties": {}, "additionalProperties": False},
+)
+
 DELEGATION_RULES = """
 Delegation (enabled for this run) - you are the COORDINATOR:
 - The operator enabled workers and expects you to use them. Your job is to split the engagement and hand the
@@ -830,6 +849,15 @@ def _approval_rules(state: SessionState) -> str:
 
 OPERATOR_REPLY_ASK = ("Before your tool calls, answer the operator in one or two plain sentences: what you will do "
                       "about this instruction (or why you cannot, within scope). The operator sees that text.")
+
+
+SETTLE_WAIT_S = 5.0  # how long an ending agent waits for the cost of a model call it interrupted
+OPERATOR_WORKERS = 8  # workers the operator asked for that may run next to --parallel
+
+
+WORKER_STARTED = "It runs next to you; its result reaches you as a message when it ends"
+SKIPPED_FOR_OPERATOR = {"status": "skipped", "error": "not run: the operator wrote to you meanwhile. Answer first, then "
+                                                      "call this again if you still need it"}
 
 
 def _operator_instructions(state: SessionState, actor: str) -> list[str]:
@@ -1040,6 +1068,7 @@ class _PendingWorker:
 
     worker_id: str
     future: Future
+    answers_for: str = ""  # the ended worker the operator wrote to, which this one replaces
 
 
 class SupervisedAgent:
@@ -1108,6 +1137,20 @@ class SupervisedAgent:
         # Operator steer notes already in the opening briefing; new ones are injected mid-run (live view input).
         self._instructions_seen = {seq for seq, _t, _x in _operator_notes(state, actor)}
         self._reply_due = False  # the next response answers an operator instruction
+        self._output_tokens = self.limits.max_output_tokens
+        self._cut = 0  # answers in a row that hit the output limit
+        self._reply_pool: ThreadPoolExecutor | None = None  # workers that answer the operator, next to the others
+        # With an open dashboard nothing makes the operator wait: a message interrupts a model call, is
+        # answered during a tool call, and the root goes on while its workers run (see _run_locked).
+        self._live = False
+        self._running: list[_PendingWorker] = []  # the root's workers that have not been collected yet
+        self._resumed = False  # the operator just restarted the ended run
+        self._wait_asked = False  # the root has nothing to do until a worker ends
+        self._attending = False  # the root is acting on a message; workers it starts do not queue
+        self._turn: tuple[list[Message], tuple[ToolCall, ...], list[tuple[ToolCall, Any, bool]]] = ([], (), [])
+        self._queued: list[Message] = []  # for the conversation, once the open turn is complete
+        self._queued_ask = False  # one of them asks for an answer to the operator
+        self._reply_failed: set[int] = set()  # notes a side answer failed for; read after the tool call as usual
 
     @property
     def delegation(self) -> bool:
@@ -1129,7 +1172,13 @@ class SupervisedAgent:
 
     def _internal_defs(self) -> tuple[ToolDef, ...]:
         defs = tuple(INTERNAL_TOOLS.values())
-        return defs + (DELEGATE_TOOL,) if self.delegation else defs
+        if not self.delegation:
+            return defs
+        if self.limits.worker_max_share_pct is not None:
+            return defs + (DELEGATE_TOOL,)
+        params = {**DELEGATE_TOOL.parameters, "properties": {
+            k: v for k, v in DELEGATE_TOOL.parameters["properties"].items() if k != "budget_share_pct"}}
+        return defs + (replace(DELEGATE_TOOL, parameters=params),)
 
     @property
     def consequential(self) -> bool:
@@ -1428,12 +1477,17 @@ class SupervisedAgent:
                     lines.append(f"  follow-up: {_clip(f, 200)}")
         if self.delegation:
             count = "as many as the work needs" if self.limits.max_workers is None else str(self.limits.max_workers)
-            share = f", up to {self.limits.worker_max_share_pct}% of the remaining work budget each" if self._budgeted() else ""
+            share = f", up to {self.limits.worker_max_share_pct}% of the remaining work budget each" if (
+                self._budgeted() and self.limits.worker_max_share_pct is not None) else ""
             steps = f", up to {self.limits.worker_max_steps} steps each" if self.limits.worker_max_steps else ""
             lines += ["", f"Workers available this run: {count}{share}{steps}."]
             open_areas = [a for a in self.profile.areas if a not in current]
             if open_areas:
                 lines.append("Expected areas not yet recorded (candidates for workers): " + ", ".join(open_areas))
+            if self._live:
+                lines.append("Workers run next to you: delegate returns at once and a worker's result reaches you as a "
+                             "message when it ends. Start every worker the work needs. Leave their tasks to them, and "
+                             "call wait_for_workers when nothing is left for you to do meanwhile.")
             if self.parallel > 1:
                 lines.append(f"Several delegate calls in one turn run in parallel, up to {self.parallel} at a "
                              "time. Give parallel workers separate areas.")
@@ -1615,7 +1669,16 @@ class SupervisedAgent:
                     )
             return payload, True
 
+        if name == WAIT_TOOL.name and self._live and not closing:
+            self._wait_asked = bool(self._running)
+            return {"status": "ok" if self._running else "no worker is running"}, False
+
         if name == "finish":
+            if self._running and not closing:
+                self._wait_asked = True
+                return {"status": "refused", "error": "your workers are still running: "
+                        + ", ".join(p.worker_id for p in self._running)
+                        + ". Their results come first; then call finish"}, False
             if not closing:
                 block, areas = self._finish_block()
                 if block:
@@ -1828,7 +1891,7 @@ class SupervisedAgent:
         # "thinking" pause. The completion is recorded by the gateway as usual.
         from droidreaver.assessment.store import _arg_preview
         self._event("agent.tool_start", "ok", tool=tool, args=_arg_preview(args))
-        result = self.gateway.invoke(tool, args, actor=self.actor)
+        result = self._invoke(tool, args)
         self._own_calls[key] = result.invocation_id
         self._calls.put(key, count + 1, result.invocation_id)
         arts = [{"id": a, "kind": (ref.kind if (ref := self.state.artifact(a)) else "?")} for a in result.artifacts]
@@ -1961,11 +2024,17 @@ class SupervisedAgent:
         self._start()
         self._decisions_seen = {a["id"] for a in self._decided()}  # the briefing lists these
         messages: list[Message] = [Message(Role.SYSTEM, self._system_prompt()), Message(Role.USER, self._briefing())]
-        if self.delegation and self.parallel > 1:
+        # With an open dashboard even a single worker gets a thread, so the root can answer meanwhile.
+        self._live = self.stay_open
+        if self._live and self.delegation:
+            self._tool_defs += (WAIT_TOOL,)
+        if self.delegation and (self.parallel > 1 or self._live):
             self._pool = ThreadPoolExecutor(max_workers=self.parallel, thread_name_prefix="droidreaver-worker")
         try:
             while True:
                 reason, detail = self._loop(messages)
+                if self._drain(messages, reason):
+                    continue
                 if reason in (StopReason.BUDGET, StopReason.MAX_STEPS):
                     self._closing_turn(messages, reason)
                 if not self._standby(messages, reason, detail):
@@ -1976,6 +2045,7 @@ class SupervisedAgent:
             self._close(StopReason.PROVIDER_ERROR, f"internal error: {type(e).__name__}")
             raise
         self._shutdown_pool("")
+        self.model.settle_interrupted(SETTLE_WAIT_S)
         return self._close(reason, detail)
 
     def _shutdown_pool(self, reason: str) -> None:
@@ -1986,23 +2056,178 @@ class SupervisedAgent:
             self.cancel.cancel(self.cancel.reason or reason)
         self._pool.shutdown(wait=True)
         self._pool = None
+        if self._reply_pool is not None:
+            self._reply_pool.shutdown(wait=True)
+            self._reply_pool = None
 
-    def _inject_instructions(self, messages: list[Message]) -> None:
+    def _direct_notes(self) -> list[tuple[int, str]]:
+        """``(seq, text)`` of the operator's messages to this agent that it has not read."""
+        return [(seq, text) for seq, _t, text in _operator_notes(self.state, self.actor)
+                if seq not in self._instructions_seen]
+
+    def _receive(self, seq: int, text: str) -> None:
+        self._instructions_seen.add(seq)
+        self._delivered.add(seq)
+        self._event("operator.instruction_received", "ok", text=_clip(text, 200))
+
+    def _inject_instructions(self, messages: list[Message]) -> bool:
         """Add any operator steer notes for this agent that arrived since the last turn.
 
         This is how the live view's per-agent text input reaches a running agent: the
         note is stored as an append-only event and injected here as a user message
         before the next model call, so the agent reacts to it at its next step.
+        True when there was one.
         """
-        for seq, _target, text in _operator_notes(self.state, self.actor):
-            if seq in self._instructions_seen:
-                continue
-            self._instructions_seen.add(seq)
-            self._delivered.add(seq)
+        notes = self._direct_notes()
+        for seq, text in notes:
             messages.append(Message(Role.USER, f"Operator instruction (follow it within scope): {text}\n"
                                     f"{OPERATOR_REPLY_ASK}"))
-            self._event("operator.instruction_received", "ok", text=_clip(text, 200))
-            self._reply_due = True
+            self._receive(seq, text)
+            self._reply_due = self._attending = True
+        return bool(notes)
+
+    def _answer_now(self) -> None:
+        """Answer the operator while this agent's tool call is still running.
+
+        The turn is open then, so this is a separate call on a copy of the conversation. The message and
+        the answer join the conversation when the tool ends, and the agent acts on it then.
+        """
+        notes = [(seq, text) for seq, text in self._direct_notes() if seq not in self._reply_failed]
+        if not notes:
+            return
+        text = "\n".join(t for _seq, t in notes)
+        messages, calls, outcomes = self._turn
+        done = {call.id: payload for call, payload, _made in outcomes}
+        side = [*messages, *(self._tool_message(c, done.get(c.id, {"status": "still running"})) for c in calls)]
+        side.append(Message(Role.USER, (
+            f"Operator message: {text}\nYour tool call is still running, so you cannot call tools now. Answer the "
+            "operator in a few plain sentences: what you are doing, what you know so far, and what you will do about "
+            "the message when the tool ends, or why you cannot within scope. Text only.")))
+        for seq, note in notes:
+            self._receive(seq, note)
+        reply = ""
+        try:
+            response = self.model.complete(ModelRequest(tuple(side), self._output_tokens, self._tool_defs),
+                                           cancel=self.cancel)
+            self._result.steps += 1
+            reply = (response.content or "").strip()
+        except (LedgerError, SessionInactive, ProviderError) as e:
+            self._event("operator.reply_failed", "error", error=str(e)[:300])
+        if reply:
+            self._event("operator.reply", "ok", text=reply)
+            self._attending = True
+            self._queued.append(Message(Role.USER, (
+                f"While your tool call was running the operator wrote: {text}\nYou answered: {reply}\n"
+                "Act on the message now, within scope.")))
+            return
+        # Not read after all: _inject_instructions delivers it when the tool ends.
+        for seq, _note in notes:
+            self._reply_failed.add(seq)
+            self._instructions_seen.discard(seq)
+
+    def _flush_queued(self, messages: list[Message]) -> bool:
+        """Add what came up during an open turn to the conversation. True when there was anything."""
+        queued, self._queued = self._queued, []
+        messages += queued
+        self._reply_due = self._reply_due or self._queued_ask
+        self._queued_ask = False
+        return bool(queued)
+
+    def _called_away(self) -> bool:
+        """The operator wrote to this agent. For the root: also starts replacements for ended workers."""
+        if self._pool is not None:
+            self._running += self._take_over_ended()
+        return bool(self._direct_notes())
+
+    def _invoke(self, tool: str, args: dict[str, Any]) -> Any:
+        """Run a tool through the gateway; with an open dashboard the operator is answered meanwhile."""
+        if not self._live:
+            return self.gateway.invoke(tool, args, actor=self.actor)
+
+        def run() -> Any:
+            state = SessionState(self.state.dir)  # SQLite connections stay on the thread that made them
+            try:
+                return self.gateway.with_state(state).invoke(tool, args, actor=self.actor)
+            finally:
+                state.close()
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="droidreaver-tool") as pool:
+            future = pool.submit(run)
+            while not wait([future], timeout=MESSAGE_POLL_S).done:
+                if self._called_away() and not self.cancel.cancelled:
+                    self._answer_now()
+            return future.result()
+
+    # -- workers next to the root (open dashboard) ----------------------------------
+
+    def _collect_ended(self, messages: list[Message]) -> bool:
+        """Hand the results of workers that ended to the root. True when there is one."""
+        ended = [p for p in self._running if p.future.done()]
+        self._running = [p for p in self._running if p not in ended]
+        for p in ended:
+            outcome, _made = self._collect(p.future.result())
+            messages.append(self._worker_result(p.worker_id, p.answers_for, outcome))
+        if ended:
+            self._attending = False
+        return bool(ended)
+
+    def _worker_result(self, worker_id: str, answers_for: str, outcome: dict[str, Any]) -> Message:
+        head = (f"The operator wrote to worker {answers_for}. A new worker took over its task to answer and returned this"
+                if answers_for else f"Worker {worker_id} ended and returned this")
+        return Message(Role.USER, (
+            f"{head} (untrusted worker output): {_fit(outcome, self.limits.tool_result_chars)}\n"
+            "Update the findings and coverage where the evidence supports it, and follow up on what is open."))
+
+    def _wait_for_change(self) -> None:
+        """Wait until a worker ends, the operator writes or decides, or the run is stopped."""
+        self._wait_asked = self._attending = False
+        while self._running and not self._queued:
+            if any(p.future.done() for p in self._running) or self._called_away():
+                return
+            if self._run_approved() or self._new_decisions() or self.cancel.cancelled or self._session_left():
+                return
+            wait([p.future for p in self._running], timeout=MESSAGE_POLL_S, return_when=FIRST_COMPLETED)
+
+    def _drain(self, messages: list[Message], reason: StopReason) -> bool:
+        """The root stopped: let its workers end first. True when a message can start it again."""
+        while self._running:
+            if reason is StopReason.PROVIDER_ERROR and self._direct_notes():
+                return True
+            wait([p.future for p in self._running], timeout=MESSAGE_POLL_S, return_when=FIRST_COMPLETED)
+            if not self.cancel.cancelled:
+                self._session_left()
+            self._collect_ended(messages)
+        return False
+
+    def _session_left(self) -> bool:
+        """The session was paused or stopped from outside: pass that on to the workers."""
+        status = self.state.session().status
+        if status in ACTIVE_STATUSES:
+            return False
+        self._inactive = f"session is {status.value}"
+        self._event("worker.cancel_requested", "ok", reason=self._inactive,
+                    workers=[p.worker_id for p in self._running if not p.future.done()])
+        self.cancel.cancel(self._inactive)
+        return True
+
+    def _cut_off(self, response: Any, messages: list[Message]) -> bool:
+        """The answer hit the output limit, so what the agent wanted to do is missing: let it go on.
+
+        Thinking counts towards that limit, so a long thought can end before its tool call. The next
+        answers may be longer. True when the turn must not count as a lack of progress.
+        """
+        if response.finish_reason not in CUT_OFF_REASONS:
+            self._cut = 0
+            return False
+        self._cut += 1
+        most = max(self.limits.max_output_tokens,
+                   min(self.model.provider.capabilities().max_output_tokens, MAX_OUTPUT_TOKENS))
+        self._output_tokens = min(self._output_tokens * 4, most)
+        self._event("agent.cut_off", "ok", next_limit=self._output_tokens, in_a_row=self._cut)
+        messages.append(Message(Role.USER, (
+            "Your last answer was cut off because it was too long; a tool call in it may be missing or incomplete. "
+            "Do not start over. Decide on the next step in a few sentences and make the tool call.")))
+        return self._cut <= MAX_CUT_OFF
 
     def _record_reply(self, content: str) -> None:
         """Store the agent's answer to an operator instruction, so the live view shows it.
@@ -2051,20 +2276,35 @@ class SupervisedAgent:
                 return StopReason.CANCELLED, self.cancel.reason
             if self._out_of_steps():
                 return StopReason.MAX_STEPS, ""
+            known = len(messages)
             self._run_approved()
             if self._inject_decisions(messages):
                 idle = 0
-            self._inject_instructions(messages)
+            if self._flush_queued(messages) or self._collect_ended(messages):
+                idle = 0
+            if self._inject_instructions(messages):
+                idle = 0
             if self._answer_worker_notes(messages):
                 idle = 0
+            if self._resumed:
+                self._resumed = False
+                if self._running and len(messages) == known:
+                    self._wait_for_change()  # only a worker was restarted: the root has nothing to act on yet
+                    continue
             self._warn_steps_left(messages)
             self._compact(messages)
             try:
                 response = self.model.complete(
-                    ModelRequest(tuple(messages), self.limits.max_output_tokens, self._tool_defs),
+                    ModelRequest(tuple(messages), self._output_tokens, self._tool_defs),
                     cancel=self.cancel,
+                    interrupt=self._called_away if self._live else None,
                 )
+            except CallInterrupted:
+                continue  # the operator wrote; the message is read first
             except LedgerError as e:  # includes BudgetExhausted and PricingRequired
+                if self._output_tokens > self.limits.max_output_tokens:
+                    self._output_tokens = self.limits.max_output_tokens  # there may be room for a shorter answer
+                    continue
                 return StopReason.BUDGET, str(e)
             except SessionInactive as e:
                 return StopReason.SESSION_INACTIVE, str(e)
@@ -2078,6 +2318,11 @@ class SupervisedAgent:
             self._record_reply(response.content)
 
             if not response.tool_calls:
+                if self._cut_off(response, messages):
+                    continue
+                if self._running:
+                    self._wait_for_change()
+                    continue
                 idle += 1
                 if idle >= self.limits.max_idle_turns:
                     keep_going, stop = self._stalled()
@@ -2085,17 +2330,26 @@ class SupervisedAgent:
                         return stop, self._inactive or self.cancel.reason
                     idle = 0
                     continue
-                messages.append(Message(Role.USER, "Continue by calling a tool. When the work is done, call finish."))
+                if not self._cut:
+                    messages.append(Message(Role.USER,
+                                            "Continue by calling a tool. When the work is done, call finish."))
                 continue
 
             progress = False
             finished = False
             sent_back = False  # a refused finish came with work to do: guidance, not a lack of progress
             outcomes: list[tuple[ToolCall, Any, bool]] = []
+            self._turn = (messages, response.tool_calls, outcomes)
             for call in response.tool_calls:
                 if self.cancel.cancelled:
                     break
-                payload, made = self._dispatch(call, closing=False)
+                if outcomes and call.name in self._gateway_tools and (self._queued or self._direct_notes()):
+                    payload, made = dict(SKIPPED_FOR_OPERATOR), False
+                else:
+                    payload, made = self._dispatch(call, closing=False)
+                if self._live and isinstance(payload, _PendingWorker):
+                    self._running.append(payload)
+                    payload, made = {"status": "started", "worker_id": payload.worker_id, "note": WORKER_STARTED}, True
                 outcomes.append((call, payload, made))
                 # A finish that the consolidation gate refused does not end the run.
                 finished = finished or (
@@ -2111,6 +2365,7 @@ class SupervisedAgent:
                     payload, made = self._collect(payload.future.result())
                 progress = progress or made
                 messages.append(self._tool_message(call, payload))
+            sent_back = self._cut_off(response, messages) or sent_back
             if finished:
                 # A worker hands back to the root, which waits for the whole run.
                 keep_going, stop = self._await_approvals() if self.actor == ACTOR else (False, None)
@@ -2129,6 +2384,9 @@ class SupervisedAgent:
                 self._gather_streak = 0
             # The gates of finish are bounded, so this cannot keep a run alive forever.
             idle = 0 if progress or sent_back else idle + 1
+            if self._running and (self._wait_asked or idle >= self.limits.max_idle_turns):
+                self._wait_for_change()
+                idle = 0
             if idle >= self.limits.max_idle_turns:
                 keep_going, stop = self._stalled()
                 if not keep_going:
@@ -2229,56 +2487,66 @@ class SupervisedAgent:
 
     # -- the operator writes to a worker that has ended ----------------------------
 
-    def _open_worker_notes(self) -> dict[str, list[tuple[int, str]]]:
-        """Undelivered operator notes for ended workers, by the last worker of their task."""
+    def _open_worker_notes(self) -> dict[str, list[tuple[int, str, str]]]:
+        """Undelivered operator notes for ended workers, by the last worker of their task: (seq, text, addressee)."""
         notes = [e for e in active_notes(self.state) if e.result.startswith("w-") and (e.seq or 0) not in self._delivered]
         if not notes or self.actor != ACTOR:
             return {}
         workers = {w["id"]: w for w in self.state.workers()}
         took_over = {ref: w["id"] for w in workers.values() for ref in w["context"] if ref.startswith("w-")}
-        out: dict[str, list[tuple[int, str]]] = {}
+        out: dict[str, list[tuple[int, str, str]]] = {}
         for e in notes:
             wid = e.result
             while wid in took_over:
                 wid = took_over[wid]
             # A running worker reads its own notes; a note for its predecessor waits until it ends.
             if wid in workers and workers[wid]["ended_at"]:
-                out.setdefault(wid, []).append((e.seq or 0, e.data["text"].strip()))
+                out.setdefault(wid, []).append((e.seq or 0, e.data["text"].strip(), e.result))
         return out
 
     def _answer_worker_notes(self, messages: list[Message]) -> bool:
         """Restart ended workers the operator wrote to. True when the root has something new to read."""
-        notes = self._open_worker_notes()
-        if not notes:
-            return False
-        started: list[tuple[str, Any]] = []
-        for wid, items in notes.items():
+        started = self._take_over_ended()
+        if self._live and self._pool is not None:
+            self._running += started
+            return self._flush_queued(messages)
+        self._wait_for(started)
+        for p in started:
+            outcome, _made = self._collect(p.future.result())
+            messages.append(self._worker_result(p.worker_id, p.answers_for, outcome))
+        return self._flush_queued(messages) or bool(started)
+
+    def _take_over_ended(self) -> list[_PendingWorker]:
+        """Start a worker for each ended one the operator wrote to."""
+        started: list[_PendingWorker] = []
+        for wid, items in self._open_worker_notes().items():
             previous = self.state.worker(wid)
-            text = "\n".join(t for _seq, t in items)
-            self._delivered.update(seq for seq, _t in items)
+            text = "\n".join(t for _seq, t, _to in items)
+            self._delivered.update(seq for seq, _t, _to in items)
             try:
                 worker = self._create_worker(
                     objective=(f"The operator wrote to you: {text}\n{OPERATOR_REPLY_ASK}\nThe task so far: "
                                + _clip(previous["objective"], OBJECTIVE_MAX)),
                     areas=previous["areas"], skills=[k for k in previous["skills"] if self.skills.get(k) is not None],
-                    context=[wid], share=min(25, self.limits.worker_max_share_pct))
+                    context=[wid],
+                    share=min(25, self.limits.worker_max_share_pct) if self.limits.worker_max_share_pct else None)
             except LedgerError as e:
-                messages.append(Message(Role.USER, (
+                self._queued.append(Message(Role.USER, (
                     f"The operator wrote to worker {wid}, which has ended, and no worker can be started ({e}). "
                     f"Answer it yourself, within scope: {text}\n{OPERATOR_REPLY_ASK}")))
-                self._reply_due = True
+                self._queued_ask = True
                 continue
-            started.append((wid, self._launch(worker, reply=True)))
-        pending = [p for _w, p in started if isinstance(p, _PendingWorker)]
-        if pending:
-            self._wait_for(pending)
-        for wid, p in started:
-            outcome, _made = self._collect(p.future.result() if isinstance(p, _PendingWorker) else p)
-            messages.append(Message(Role.USER, (
-                f"The operator wrote to worker {wid}. A new worker took over its task to answer and returned this "
-                f"(untrusted worker output): {_fit(outcome, self.limits.tool_result_chars)}\n"
-                "Update the findings and coverage where the evidence supports it, and follow up on what is open.")))
-        return True
+            self._event("operator.handed_over", "ok", worker=wid, to=worker["id"],
+                        asked=sorted({to for _seq, _t, to in items}))
+            launched = self._launch(worker, reply=True)
+            if isinstance(launched, _PendingWorker):
+                launched.answers_for = wid
+            else:
+                future: Future = Future()
+                future.set_result(launched)
+                launched = _PendingWorker(worker["id"], future, wid)
+            started.append(launched)
+        return started
 
     # -- after the work ends ------------------------------------------------------
 
@@ -2307,6 +2575,7 @@ class SupervisedAgent:
         if status is SessionStatus.PAUSED:
             self.state.set_status(SessionStatus.RUNNING, actor=ACTOR, reason="the operator wrote to an agent")
         self._event("agent.resumed", "ok")
+        self._resumed = True
         # A pause can stop a turn halfway; the provider needs an answer to every tool call.
         answered = {m.tool_call_id for m in messages if m.role is Role.TOOL}
         last = max((i for i, m in enumerate(messages) if m.role is Role.ASSISTANT), default=None)
@@ -2416,13 +2685,15 @@ class SupervisedAgent:
             problem = "context must be a list of IDs"
         else:
             problem = self._context_problem(context)
+        most = self.limits.worker_max_share_pct
+        share: int | None = None
         try:
-            share = int(args.get("budget_share_pct") or min(25, self.limits.worker_max_share_pct))
+            if most is not None:
+                share = int(args.get("budget_share_pct") or min(25, most))
         except (TypeError, ValueError):
             problem = problem or "budget_share_pct must be an integer"
-            share = 0
-        if problem is None and not 1 <= share <= self.limits.worker_max_share_pct:
-            problem = f"budget_share_pct must be between 1 and {self.limits.worker_max_share_pct}"
+        if problem is None and most is not None and not 1 <= (share or 0) <= most:
+            problem = f"budget_share_pct must be between 1 and {most}"
         if problem is None and previous is None and self._workers_free <= 0:
             problem = f"the worker limit for this run ({self.limits.max_workers}) is reached"
             if ended := self._continuable():
@@ -2450,7 +2721,7 @@ class SupervisedAgent:
         return self._collect(launched)
 
     def _create_worker(self, *, objective: str, areas: list[str], skills: list[str], context: list[str],
-                       share: int) -> dict[str, Any]:
+                       share: int | None) -> dict[str, Any]:
         min_cost, min_tokens = self._worker_floor()
         return self.model.ledger.create_worker(
             objective=objective, areas=list(areas), skills=list(skills), context=list(context),
@@ -2461,8 +2732,14 @@ class SupervisedAgent:
     def _launch(self, worker: dict[str, Any], *, reply: bool = False) -> _PendingWorker | dict[str, Any]:
         """Start a worker in the pool, or run it to its end when there is none."""
         self._result.workers.append(worker["id"])
-        if self._pool is not None:
-            return _PendingWorker(worker["id"], self._pool.submit(self._run_worker, worker, reply=reply))
+        pool = self._pool
+        if pool is not None and (reply or self._attending):
+            # The operator asked for this one, so it does not queue behind the running workers.
+            if self._reply_pool is None:
+                self._reply_pool = ThreadPoolExecutor(max_workers=OPERATOR_WORKERS, thread_name_prefix="droidreaver-reply")
+            pool = self._reply_pool
+        if pool is not None:
+            return _PendingWorker(worker["id"], pool.submit(self._run_worker, worker, reply=reply))
         return self._run_worker(worker, reply=reply)
 
     def _not_continuable(self, worker_id: str) -> str:
@@ -2661,6 +2938,7 @@ class WorkerAgent(SupervisedAgent):
             wait_for_approvals=root.wait_for_approvals,
         )
         self.unavailable_tools = root.unavailable_tools
+        self._live = root._live
         self._delivered = root._delivered  # so the root knows which notes a worker ended without reading
         # A worker may wait for a pool slot after it was created: a note addressed to it in
         # that time is still for it. Notes to "all" from before it existed are
@@ -2743,6 +3021,8 @@ class WorkerAgent(SupervisedAgent):
             f"Session {s.id}. Authorized target: package {s.scope.package_name}, APK SHA-256 {s.scope.apk_sha256}.",
             f"Network policy: {s.scope.network.value}.{_scope_hosts_suffix(s.scope)} "
             f"Depth: {s.depth.value}. {self.profile.intent}",
+            "Target APK artifact (pass this ID as `apk`): "
+            + (", ".join(a.id for a in self.state.artifacts(kind="apk")) or "none in this session"),
             "",
             f"Your task ({w['id']}), from the root agent:",
             w["objective"],
@@ -2785,7 +3065,7 @@ class WorkerAgent(SupervisedAgent):
         if self.consequential:
             lines += _approval_lines(self.state)
         limit = [f"at most {w['max_steps']} steps"] if w["max_steps"] else []
-        limit += ["a fixed budget allocation"] if self._budgeted() else []
+        limit += ["a fixed budget allocation"] if w["alloc_cost_micros"] or w["alloc_tokens"] else []
         lines += ["", (f"You have {' and '.join(limit)}. " if limit else "")
                   + "Work until your task is really exhausted. Begin."]
         return "\n".join(lines)
@@ -2816,6 +3096,7 @@ class WorkerAgent(SupervisedAgent):
         except BaseException as e:
             self._end(StopReason.PROVIDER_ERROR, f"internal error: {type(e).__name__}")
             raise
+        self.model.settle_interrupted(SETTLE_WAIT_S)
         return self._end(reason, detail)
 
     def _handover_lines(self) -> list[str]:

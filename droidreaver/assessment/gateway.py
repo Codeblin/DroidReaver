@@ -410,9 +410,11 @@ class ToolGateway:
             if p.type == "artifact":
                 ref = self.state.artifact(value)
                 if ref is None:
+                    apk = ", ".join(a.id for a in self.state.artifacts(kind="apk"))
                     return deny(
                         ErrorCategory.OUT_OF_SCOPE,
-                        f"{pname}: artifact {value!r} does not belong to this session",
+                        f"{pname}: artifact {value!r} does not belong to this session"
+                        + (f"; the target APK is {apk}" if apk and pname == "apk" else ""),
                         v,
                     )
                 if ref.kind == ATTACHMENT_KIND:
