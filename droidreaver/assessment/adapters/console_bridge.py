@@ -6,8 +6,8 @@ the policy gateway, using the one shared implementation in
 REPL calls). Verbs that touch a device take the device from scope, so the gateway
 refuses a serial that is not authorized before the handler runs.
 
-The read-only verbs (devices, apps, status, screenshot) are offered through
-``console.exec``. The one consequential verb the agent needs to operate
+The read-only verbs (devices, apps, status) are offered through ``console.exec``.
+Pictures of the screen have their own opt-in tool, ``device.screenshot``. The one consequential verb the agent needs to operate
 dynamically — ``ready`` (push & start frida-server) — is offered through the
 separate ``console.ready`` tool, which is CONSEQUENTIAL and runs under lab-auto so
 the agent can get the device frida-ready itself before instrumenting. The other
@@ -15,7 +15,7 @@ consequential verbs (hook, bypass, objection, proxy) open interactive sessions
 that do not fit the gateway's bounded one-shot model; the agent instruments through
 ``script.write`` + ``arsenal.run_dynamic`` instead.
 
-Device output, including a screenshot, is untrusted target data, never instructions.
+Device output is untrusted target data, never instructions.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ from __future__ import annotations
 from typing import Any
 
 from droidreaver.assessment.gateway import (
-    OutputFile,
     ParamSpec,
     ToolContext,
     ToolFailure,
@@ -34,9 +33,8 @@ from droidreaver.assessment.gateway import (
 from droidreaver.assessment.models import ErrorCategory, Risk
 
 VERSION = "1"
-SCREENSHOT_KIND = "device-screenshot"
-READ_ONLY_VERBS = ("devices", "apps", "status", "screenshot")
-NEEDS_DEVICE = frozenset({"status", "screenshot"})
+READ_ONLY_VERBS = ("devices", "apps", "status")
+NEEDS_DEVICE = frozenset({"status"})
 MAX_APPS = 500
 
 
@@ -85,20 +83,12 @@ def _exec(ctx: ToolContext, params: dict) -> ToolOutcome:
             note = f" (showing first {MAX_APPS})" if len(apps) > MAX_APPS else ""
             return ToolOutcome(summary=f"{len(apps)} app(s){note}, {running} running",
                                data={"verb": verb, "apps": rows, "total": len(apps)})
-        if verb == "status":
-            st = session.status()
-            return ToolOutcome(
-                summary=(f"device {st['serial']}, target {st['package'] or 'none'}, "
-                         f"frida {st['frida_version'] or 'none'}"
-                         f"{', server running' if st['frida_server_running'] else ''}"),
-                data={"verb": verb, **st})
-        # screenshot
-        png = session.screenshot()
+        st = session.status()
         return ToolOutcome(
-            summary=f"captured a {len(png)} byte PNG of {serial}",
-            data={"verb": verb, "device": serial, "bytes": len(png)},
-            files=[OutputFile(filename="screenshot.png", payload=png, kind=SCREENSHOT_KIND)],
-        )
+            summary=(f"device {st['serial']}, target {st['package'] or 'none'}, "
+                     f"frida {st['frida_version'] or 'none'}"
+                     f"{', server running' if st['frida_server_running'] else ''}"),
+            data={"verb": verb, **st})
     except ConsoleBridgeError as e:
         raise ToolFailure(str(e), ErrorCategory.TOOL_ERROR) from None
 
@@ -189,12 +179,12 @@ register(ToolSpec(
     name="console.exec",
     version=VERSION,
     description=("Run a read-only DroidReaver console verb: devices (connected serials), apps (installed apps, "
-                 "running ones marked; optional query filter), status (device, target, Frida state), "
-                 "screenshot (a PNG of the device screen, stored as an artifact). Uses the authorized device."),
+                 "running ones marked; optional query filter), status (device, target, Frida state). "
+                 "Uses the authorized device."),
     risk=Risk.READ_ONLY,
     handler=_exec,
     params={
-        "verb": ParamSpec("str", description="One of: devices, apps, status, screenshot"),
+        "verb": ParamSpec("str", description="One of: devices, apps, status"),
         "query": ParamSpec("str", required=False, description="Filter for the apps verb"),
         "device": ParamSpec("device", required=False,
                             description="Device serial (defaults to the session's device if only one)"),

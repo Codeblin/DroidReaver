@@ -368,6 +368,7 @@ Analysis of an app you are authorized to test, by a model you configure: static 
 | `--basic`, `--extended` (default), `--deep` | Depth |
 | `-b 0.50` or `--max-tokens N`, `--max-steps`, `-w`, `-p` | Budget, steps, workers and how many run at once |
 | `-o report.pdf` / `-o report.md` | Password-locked PDF (default) or plain Markdown |
+| `--screenshots` | Let the agent take pictures of the target app as evidence (needs a `--device`; off by default) |
 | `--no-web`, `--web-port N` | No web dashboard, or a fixed port for it (default 8765, or a free one). With `--plain` it is off unless you pass `--web` |
 | `--plain -y --no-redact-report` | Unattended run: no live view, no questions |
 

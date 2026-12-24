@@ -34,6 +34,7 @@ from droidreaver.runtime import build_run_env
 from droidreaver.versions import get_active_frida_version
 
 SCREENSHOT_TIMEOUT_S = 30.0
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 class ConsoleBridgeError(RuntimeError):
@@ -143,4 +144,8 @@ class ConsoleSession:
         if res.returncode != 0 or not res.stdout:
             tail = (res.stderr or b"").decode("utf-8", "replace").strip()[-300:]
             raise ConsoleBridgeError(f"screencap failed (exit {res.returncode}): {tail}")
-        return res.stdout
+        # With several displays, some Android versions print a warning before the image.
+        start = res.stdout.find(PNG_SIGNATURE, 0, 4096)
+        if start < 0:
+            raise ConsoleBridgeError("screencap did not return a PNG image")
+        return res.stdout[start:]

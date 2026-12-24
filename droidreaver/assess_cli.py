@@ -150,6 +150,9 @@ def _resolve_devices(devices: tuple[str, ...]) -> tuple[str, ...]:
 @click.option("--allow-tool-install", "allow_tool_install", is_flag=True, default=False,
               help="Let the agent install registry-vetted analysis/decoder tools (approve each live in "
                    "the dashboard; never device-mutating tooling). Off by default.")
+@click.option("--screenshots", "screenshots", is_flag=True, default=False,
+              help="Let the agent take pictures of the target app's screen as evidence for the report. "
+                   "Needs a --device. Off by default.")
 @click.option("--output", "-o", "output", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Report file: .pdf (password-locked) or .md (Markdown, unlocked). "
                    "Default: <package>-<session>-report.pdf")
@@ -191,6 +194,7 @@ def engage(
     max_steps: int,
     no_lab: bool,
     allow_tool_install: bool,
+    screenshots: bool,
     output: Path | None,
     redact_report: bool | None,
     browser: str | None,
@@ -290,6 +294,8 @@ def engage(
         package_name = target
         _, version = _read_manifest_basics(apk_path)
 
+    if screenshots and not devices:
+        raise click.UsageError("--screenshots needs a --device to take pictures of")
     lab_auto = bool(devices) and not no_lab
 
     authorized_by = authorized_by or agent_cfg.get("authorized_by")
@@ -311,7 +317,8 @@ def engage(
     _engage_summary(target, apk_path, package_name, version, authorized_by, devices, lab_auto, depth,
                     budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instructions,
                     also_packages=also_packages, lab_hosts=lab_hosts, no_network=no_network,
-                    exclusions=exclusions, note=note, mask_provider=mask_provider)
+                    exclusions=exclusions, note=note, mask_provider=mask_provider,
+                    screenshots=screenshots)
     if not assume_yes:
         if not sys.stdin.isatty():
             console.print("[red]An engagement must be confirmed. Re-run interactively or pass -y.[/]")
@@ -324,7 +331,7 @@ def engage(
         session_init, apk=apk_path, package_name=package_name, authorized_by=authorized_by, note=note,
         also_packages=also_packages, devices=devices, lab_hosts=lab_hosts, no_network=no_network,
         exclusions=exclusions, depth=depth, budget_usd=budget_usd,
-        max_tokens=max_tokens, allow_tool_install=allow_tool_install,
+        max_tokens=max_tokens, allow_tool_install=allow_tool_install, screenshots=screenshots,
         assume_yes=True, lab_auto=lab_auto, quiet=True,
     )
     _store_instructions(sid, instructions)
@@ -377,7 +384,7 @@ def _engage_report(sid: str, package_name: str, output: Path | None, browser: st
     from droidreaver.assessment.client_report import for_audience, render_html
     from droidreaver.assessment.models import Event
     from droidreaver.assessment.pdf import PdfError, encrypt_pdf, find_browser, generate_password, html_to_pdf
-    from droidreaver.assessment.report import build_report, render_markdown
+    from droidreaver.assessment.report import build_report, choose_pictures, load_pictures, render_markdown
     from droidreaver.session_cli import _store
 
     stem = f"{_SAFE_NAME.sub('_', package_name)}-{sid}-report"
@@ -391,7 +398,10 @@ def _engage_report(sid: str, package_name: str, output: Path | None, browser: st
 
     store, _cfg = _store()
     with store.open(sid) as state:
-        report = for_audience(build_report(state), "internal", redact_secrets=redact_secrets)
+        report = build_report(state)
+        if left_out := choose_pictures(report, redacted=redact_secrets):
+            console.print(f"[yellow]{left_out} picture(s) left out, because pictures cannot be redacted.[/]")
+        report = for_audience(report, "internal", redact_secrets=redact_secrets)
 
         # Asked for with -o x.md, or no browser (or PDF printing failed): unlocked Markdown.
         def _write_markdown(reason: str | None) -> None:
@@ -413,7 +423,7 @@ def _engage_report(sid: str, package_name: str, output: Path | None, browser: st
 
         pdf_out = output if output else Path.cwd() / f"{stem}.pdf"
         try:
-            printed = html_to_pdf(render_html(report), browser_path)
+            printed = html_to_pdf(render_html(report, pictures=load_pictures(state, report)), browser_path)
             password = generate_password()
             locked = encrypt_pdf(printed.data, password)
         except PdfError as e:
@@ -507,7 +517,7 @@ def _instruction_rows(items: list[Instruction]) -> list[str]:
 def _engage_summary(target, apk_path, package_name, version, authorized_by, devices, lab_auto, depth,
                     budget_usd, max_tokens, max_steps, max_workers, max_parallel, cfg, instructions,
                     *, also_packages=(), lab_hosts=(), no_network=False, exclusions=(), note="",
-                    mask_provider=False) -> None:
+                    mask_provider=False, screenshots=False) -> None:
     agent_cfg = cfg.get("agent") if isinstance(cfg.get("agent"), dict) else {}
     provider = agent_cfg.get("provider", "?")
     model = agent_cfg.get("model", "?")
@@ -527,6 +537,9 @@ def _engage_summary(target, apk_path, package_name, version, authorized_by, devi
                     + ("  [yellow](lab auto mode: in-scope actions run without asking, each logged)[/]"
                        if lab_auto else "  (each device action waits for your approval)"))
         rows.append("[bold]Probe[/]          read-only capability probe of the device before the agent starts")
+        if screenshots:
+            rows.append("[bold]Screenshots[/]    the agent may take pictures of the target app for the report "
+                        "(stored in the session, never sent to the provider)")
     else:
         rows.append("[bold]Device[/]         none (static analysis only)")
     if also_packages:

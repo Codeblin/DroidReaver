@@ -115,6 +115,9 @@ def _scope_panel(scope: Scope, apk: Path, depth: Depth) -> Panel:
         + ("[yellow]enabled[/]: the agent may install registry-vetted analysis/decoder tools "
            "(each install waits for your approval; never device-mutating tooling)"
            if scope.allow_tool_install else "[dim]disabled[/]"),
+        "[bold]Screenshots[/]    "
+        + ("[yellow]enabled[/]: the agent may take pictures of the target app's screen as evidence"
+           if scope.screenshots else "[dim]disabled[/]"),
     ]
     if scope.lab_auto:
         rows.append("[bold]Approvals[/]      [yellow]lab auto mode[/]: device actions on the devices above (start "
@@ -158,6 +161,9 @@ def session_group(ctx: click.Context) -> None:
 @click.option("--allow-tool-install", "allow_tool_install", is_flag=True, default=False,
               help="Let the agent install registry-vetted analysis/decoder tools (operator-approved "
                    "per install; never device-mutating tooling). Off by default.")
+@click.option("--screenshots", "screenshots", is_flag=True, default=False,
+              help="Let the agent take pictures of the target app's screen as evidence for the report. "
+                   "Needs a --device. Off by default.")
 @click.option("--lab-auto/--no-lab-auto", "lab_auto", default=None,
               help="Lab auto mode: pre-approve the device actions on the permitted devices. "
                    "Default: on when a --device is in scope. --no-lab-auto queues every device action for approval.")
@@ -176,6 +182,7 @@ def session_init(
     max_tokens: int | None,
     assume_yes: bool,
     allow_tool_install: bool = False,
+    screenshots: bool = False,
     lab_auto: bool | None = None,
     also_packages: tuple[str, ...] = (),
     quiet: bool = False,
@@ -197,6 +204,8 @@ def session_init(
         lab_auto = bool(devices)  # on by default once a device is in scope
     if lab_auto and not devices:
         raise click.UsageError("lab auto mode needs at least one --device")
+    if screenshots and not devices:
+        raise click.UsageError("--screenshots needs at least one --device")
     if no_network and lab_hosts:
         raise click.UsageError("--no-network cannot be combined with --lab-host")
     if no_network:
@@ -220,6 +229,7 @@ def session_init(
         exclusions=tuple(exclusions),
         lab_auto=lab_auto,
         allow_tool_install=allow_tool_install,
+        screenshots=screenshots,
     )
     if not quiet:
         console.print(_scope_panel(draft, apk, depth_v))
@@ -1590,10 +1600,14 @@ def session_poc_show(poc_id: str, session_id: str | None) -> None:
               help="Classification shown on the cover and footer")
 @click.option("--include-observations", is_flag=True,
               help="With --audience client: also list the unverified observations in an appendix")
+@click.option("--pictures/--no-pictures", "pictures", default=None,
+              help="Show the pictures the agent took as evidence, or leave them out. Default: shown in an internal "
+                   "report, left out of a client report, because pictures cannot be redacted")
 @click.option("--output", "-o", type=click.Path(dir_okay=False, path_type=Path), default=None,
               help="Also write the report to this file")
 def session_report(session_id: str | None, fmt: str, audience: str, classification: str,
-                   include_observations: bool, output: Path | None, browser: str | None = None) -> None:
+                   include_observations: bool, output: Path | None, browser: str | None = None,
+                   pictures: bool | None = None) -> None:
     """Render a report from the session's records (no model involved).
 
     The report is stored in the session as an artifact and printed, or written
@@ -1606,7 +1620,7 @@ def session_report(session_id: str | None, fmt: str, audience: str, classificati
     """
     from droidreaver.assessment.client_report import ReportGateError, for_audience, render_docx, render_html
     from droidreaver.assessment.models import Event
-    from droidreaver.assessment.report import build_report, render_markdown
+    from droidreaver.assessment.report import build_report, choose_pictures, load_pictures, render_markdown
 
     if fmt in ("docx", "pdf") and output is None:
         raise click.UsageError(f"--format {fmt} writes a binary file: give --output report.{fmt}")
@@ -1634,22 +1648,28 @@ def session_report(session_id: str | None, fmt: str, audience: str, classificati
     session_id = _resolve(store, session_id)
     with _open(store, session_id) as state:
         try:
-            report = for_audience(build_report(state), audience, include_observations=include_observations,
+            report = build_report(state)
+            left_out = choose_pictures(report, redacted=audience == "client", wanted=pictures)
+            report = for_audience(report, audience, include_observations=include_observations,
                                   classification=classification)
         except ReportGateError as e:
             console.print(f"[red]Client report refused:[/] {escape(str(e))}")
             sys.exit(1)
+        if left_out and pictures is None:
+            err_console.print(f"[yellow]{left_out} picture(s) left out, because pictures cannot be redacted.[/] "
+                              "Check them, then add [cyan]--pictures[/] to include them.")
+        images = load_pictures(state, report) if fmt in ("html", "pdf", "docx") else {}
         if fmt == "md":
             data = render_markdown(report).encode("utf-8")
         elif fmt == "json":
             data = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
         elif fmt == "html":
-            data = render_html(report).encode("utf-8")
+            data = render_html(report, pictures=images).encode("utf-8")
         elif fmt == "pdf":
             from droidreaver.assessment.pdf import PdfError, html_to_pdf
 
             try:
-                printed = html_to_pdf(render_html(report), browser_path)
+                printed = html_to_pdf(render_html(report, pictures=images), browser_path)
                 data = printed.data
                 if not printed.sandboxed:
                     console.print(f"[yellow]{browser_path.name} could not start its sandbox here; the PDF was "
@@ -1658,7 +1678,7 @@ def session_report(session_id: str | None, fmt: str, audience: str, classificati
                 console.print(f"[red]PDF not written:[/] {escape(str(e))}")
                 sys.exit(1)
         else:
-            data = render_docx(report)
+            data = render_docx(report, pictures=images)
         ref = state.store_bytes(
             data,
             filename=f"report-{audience}.{fmt}" if audience != "internal" else f"report.{fmt}",

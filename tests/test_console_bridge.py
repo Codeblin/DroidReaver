@@ -111,15 +111,6 @@ def test_exec_status_uses_the_scope_device(state) -> None:
     assert r.status is ToolStatus.OK and r.data["serial"] == SERIAL and r.data["package"] == PKG
 
 
-def test_exec_screenshot_stores_a_png_artifact(state, monkeypatch) -> None:
-    monkeypatch.setattr(cs.subprocess, "run",
-                        lambda *a, **k: SimpleNamespace(returncode=0, stdout=PNG, stderr=b""))
-    r = ToolGateway(state, prereq_check=_ok_prereqs).invoke("console.exec", {"verb": "screenshot"})
-    assert r.status is ToolStatus.OK and r.data["bytes"] == len(PNG)
-    [art] = r.artifacts
-    assert state.artifact(art).kind == cb.SCREENSHOT_KIND
-
-
 def test_exec_rejects_unknown_verb(state) -> None:
     r = ToolGateway(state, prereq_check=_ok_prereqs).invoke("console.exec", {"verb": "hook"})
     assert r.status is ToolStatus.ERROR and r.error_category is ErrorCategory.INVALID_PARAMS
@@ -138,7 +129,7 @@ def test_exec_needs_a_device_when_none_in_scope(store, tmp_path, monkeypatch) ->
                      depth=Depth.BASIC, droidreaver_version="t")
     with store.open(s.id) as st:
         st.set_status(SessionStatus.RUNNING, actor="system")
-        r = ToolGateway(st, prereq_check=_ok_prereqs).invoke("console.exec", {"verb": "screenshot"})
+        r = ToolGateway(st, prereq_check=_ok_prereqs).invoke("console.exec", {"verb": "status"})
     assert r.status is ToolStatus.ERROR and r.error_category is ErrorCategory.INVALID_PARAMS
 
 

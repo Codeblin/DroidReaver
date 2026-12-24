@@ -275,12 +275,15 @@ def build_report_file(session_dir: Path, fmt: str, redact: bool) -> tuple[bytes,
     from droidreaver.assessment.client_report import for_audience, render_docx, render_html
     from droidreaver.assessment.models import Event
     from droidreaver.assessment.pdf import PdfError, encrypt_pdf, find_browser, generate_password, html_to_pdf
-    from droidreaver.assessment.report import build_report, render_markdown
+    from droidreaver.assessment.report import build_report, choose_pictures, load_pictures, render_markdown
     from droidreaver.assessment.store import SessionState
 
     password = None
     with SessionState(session_dir) as state:
-        report = for_audience(build_report(state), "internal", redact_secrets=redact)
+        report = build_report(state)
+        choose_pictures(report, redacted=redact)
+        report = for_audience(report, "internal", redact_secrets=redact)
+        pictures = load_pictures(state, report) if fmt not in ("md", "json") else {}
         sid = report["session"]["id"]
         ext = fmt.split("-")[0]
         name = f"{sid}-report.{ext}"
@@ -289,15 +292,15 @@ def build_report_file(session_dir: Path, fmt: str, redact: bool) -> tuple[bytes,
         elif fmt == "json":
             data = (json.dumps(report, indent=2, sort_keys=True) + "\n").encode("utf-8")
         elif fmt == "html":
-            data = render_html(report).encode("utf-8")
+            data = render_html(report, pictures=pictures).encode("utf-8")
         elif fmt == "docx":
-            data = render_docx(report)
+            data = render_docx(report, pictures=pictures)
         else:
             try:
                 browser = find_browser()
                 if browser is None:
                     raise WebError("No Edge, Chrome or Chromium was found to print the PDF. Use Word or HTML instead.")
-                data = html_to_pdf(render_html(report), browser).data
+                data = html_to_pdf(render_html(report, pictures=pictures), browser).data
                 if fmt == "pdf-locked":
                     password = generate_password()
                     data = encrypt_pdf(data, password)
