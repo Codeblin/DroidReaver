@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -49,10 +50,26 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+_id_lock = threading.Lock()
+_ids_this_second: tuple[str, set[str]] = ("", set())
+
+
 def new_id(prefix: str) -> str:
-    """Sortable, collision-resistant identifier, e.g. ``s-20261210T130501-3f9a1c``."""
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    return f"{prefix}-{stamp}-{uuid.uuid4().hex[:6]}"
+    """Sortable identifier, unique within this process, e.g. ``s-20261210T130501-3f9a1c``.
+
+    Six hex digits repeat by chance when parallel workers create many records in one second, so the
+    suffixes already used in the current second are drawn again.
+    """
+    global _ids_this_second
+    with _id_lock:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+        if _ids_this_second[0] != stamp:
+            _ids_this_second = (stamp, set())
+        used = _ids_this_second[1]
+        while (suffix := uuid.uuid4().hex[:6]) in used:
+            pass
+        used.add(suffix)
+    return f"{prefix}-{stamp}-{suffix}"
 
 
 class ScopeError(ValueError):
