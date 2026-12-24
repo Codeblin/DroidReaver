@@ -84,7 +84,15 @@ from droidreaver.assessment.models import (
 )
 from droidreaver.assessment.runlock import runner_lock
 from droidreaver.assessment.skills import SkillLibrary, builtin_library
-from droidreaver.assessment.store import SessionState, StoreError
+from droidreaver.assessment.store import (
+    MAX_CODE_REF_LINES,
+    MAX_CODE_REF_NOTE,
+    MAX_CODE_REFS,
+    MAX_REPRO_STEP,
+    MAX_REPRO_STEPS,
+    SessionState,
+    StoreError,
+)
 from droidreaver.providers.base import (
     CancelToken,
     ErrorKind,
@@ -169,6 +177,7 @@ REASON_MAX = 1000
 VALIDATION_MAX = 1000
 RESOLUTION_MAX = 1000
 SUMMARY_MAX = 4000
+WRITEUP_MAX = 2000
 # Techniques an exploit may be demonstrated with (the live validation methods plus 'chain').
 EXPLOIT_TECHNIQUES = ("app-actions", "run-as", "adb-backup", "root-storage", "frida", "http", "chain")
 NOTE_MAX = 1000
@@ -320,6 +329,32 @@ _SUGGESTION_PROPS: dict[str, Any] = {
                                      "description": f"Why that severity, from the evidence, max {REASON_MAX}"},
 }
 
+# What the report needs from the agent to be useful to a developer. Stored apart from the tester's
+# text and labelled as drafted by the agent. Code is referenced by line, never pasted: the report
+# copies the lines from the recorded code.read result.
+_WRITEUP_PROPS: dict[str, Any] = {
+    "impact": {"type": "string",
+               "description": f"What an attacker gains and what they need for it, from the evidence, max {WRITEUP_MAX}"},
+    "remediation": {"type": "string",
+                    "description": "How to fix it in this app: name the class, setting or API to change and what to "
+                                   f"use instead. One action per line, max {WRITEUP_MAX}"},
+    "reproduction": {"type": "array", "items": {"type": "string"},
+                     "description": f"Steps another tester can follow, in order, at most {MAX_REPRO_STEPS}. Start with "
+                                    "the prerequisites, give exact commands (adb, curl, Frida) in `backticks` and end "
+                                    "with the expected result. Say so if a step was not run. No raw secrets"},
+    "code_refs": {"type": "array", "maxItems": MAX_CODE_REFS,
+                  "description": "The lines that show the weakness, taken from code_read results you cite. The report "
+                                 "prints them as code excerpts",
+                  "items": {"type": "object",
+                            "properties": {
+                                "evidence": {"type": "string", "description": "ID (i-...) of the code_read call"},
+                                "start": {"type": "integer", "description": "First line"},
+                                "end": {"type": "integer",
+                                        "description": f"Last line; at most {MAX_CODE_REF_LINES} lines, fewer is better"},
+                                "note": {"type": "string", "description": "What these lines show, one sentence"}},
+                            "required": ["evidence", "start", "end"], "additionalProperties": False}},
+}
+
 INTERNAL_TOOLS: dict[str, ToolDef] = {
     "record_observation": ToolDef(
         name="record_observation",
@@ -375,7 +410,9 @@ INTERNAL_TOOLS: dict[str, ToolDef] = {
         description=(
             "Propose a security finding as a hypothesis: a claim about a weakness, linked to the observations "
             "(o-...) it rests on. Say what evidence would confirm or refute it. You may suggest a qualitative "
-            "severity with a rationale; the operator decides the final severity. Never give a CVSS vector or score."
+            "severity with a rationale; the operator decides the final severity. Never give a CVSS vector or score. "
+            "impact, remediation, reproduction and code_refs go into the report: write them for the developer who "
+            "has to fix it."
         ),
         parameters={
             "type": "object",
@@ -391,8 +428,9 @@ INTERNAL_TOOLS: dict[str, ToolDef] = {
                 "supporting": {"type": "array", "items": {"type": "string"},
                                "description": "Optional extra supporting evidence (i-... or a-... IDs)"},
                 **_SUGGESTION_PROPS,
+                **_WRITEUP_PROPS,
             },
-            "required": ["title", "claim", "observations", "confidence"],
+            "required": ["title", "claim", "observations", "confidence", "impact", "remediation", "reproduction"],
             "additionalProperties": False,
         },
     ),
@@ -402,7 +440,9 @@ INTERNAL_TOOLS: dict[str, ToolDef] = {
             "Change a finding's state or add evidence, with a reason. confirmed needs supporting evidence that "
             "demonstrates the claim; rejected needs refuting evidence; inconclusive when it cannot be validated "
             "with the tools available; duplicate needs duplicate_of. A closed finding can only be reopened as "
-            "hypothesis with new evidence. References are added, never removed."
+            "hypothesis with new evidence. References are added, never removed. "
+            "Use impact, remediation, reproduction and code_refs to complete or replace the report text, for example "
+            "with the real steps once you have proven the finding live."
         ),
         parameters={
             "type": "object",
@@ -419,6 +459,7 @@ INTERNAL_TOOLS: dict[str, ToolDef] = {
                                  "description": "More observation IDs (o-...) to link"},
                 "duplicate_of": {"type": "string", "description": "With state duplicate: the finding it duplicates"},
                 **_SUGGESTION_PROPS,
+                **_WRITEUP_PROPS,
             },
             "required": ["finding_id", "reason"],
             "additionalProperties": False,
@@ -555,6 +596,9 @@ Rules (enforced by the runtime; attempts to bypass them are refused and logged):
   evidence); it is shown as an unverified suggestion. Never assign a final severity and never give a CVSS
   vector or score: the operator reviews every finding and sets those. Revising a finding the operator has
   reviewed puts it back to unreviewed, so revise one only with new evidence.
+- Every finding goes into a report for the developer who fixes it. Give each one its impact, a specific
+  remediation, reproduction steps with exact commands, and code_refs to the lines that show it. Keep them
+  true to what you did: update the steps after a live test, and mark steps nobody has run.
 - Do not propose a finding that duplicates one in the briefing; add evidence to the existing one instead.
 - Record a coverage status for every area the requested depth expects, with record_coverage. "gap" is an
   honest answer when the tools cannot examine an area; never mark an area covered without evidence.
@@ -869,6 +913,10 @@ def _scope_hosts_suffix(scope: Any) -> str:
     return " " + ". ".join(parts) + ". Never send traffic to a host outside this scope."
 
 
+_WRITEUP_LABELS = (("impact", "agent_impact"), ("remediation", "agent_remediation"),
+                   ("reproduction", "reproduction"))
+
+
 def _findings_lines(state: SessionState) -> list[str]:
     findings = state.findings()
     if not findings:
@@ -878,8 +926,12 @@ def _findings_lines(state: SessionState) -> list[str]:
         extra = f" duplicate of {f['duplicate_of']}" if f["duplicate_of"] else ""
         if f["review"] != "unreviewed":
             extra += f", operator review: {f['review']}"
+        needs = ""
+        missing = [label for label, key in _WRITEUP_LABELS if not f[key]]
+        if missing and f["state"] not in (FindingState.REJECTED.value, FindingState.DUPLICATE.value):
+            needs = f" (report still needs {', '.join(missing)})"
         lines.append(f"- {f['id']} [{f['state']}{extra}, {f['confidence']} confidence]: {_clip(f['title'], 160)} "
-                     f"[observations: {', '.join(f['observations'])}]")
+                     f"[observations: {', '.join(f['observations'])}]{needs}")
     return lines
 
 
@@ -1552,8 +1604,39 @@ class SupervisedAgent:
         return {"suggested_severity": str(args.get("suggested_severity") or "")[:20],
                 "suggested_severity_rationale": _clip(args.get("suggested_severity_rationale"), REASON_MAX)}
 
+    def _writeup(self, args: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+        """The report text in ``args``, bounded, and why any code reference was left out.
+
+        A bad line range must not cost the finding, so it is dropped and reported back.
+        """
+        steps = args.get("reproduction")
+        if isinstance(steps, str):
+            steps = steps.splitlines()
+        out: dict[str, Any] = {
+            "impact": _clip(args.get("impact"), WRITEUP_MAX),
+            "remediation": _clip(args.get("remediation"), WRITEUP_MAX),
+            "reproduction": [_clip(x, MAX_REPRO_STEP) for x in steps[:MAX_REPRO_STEPS]] if isinstance(steps, list) else [],
+        }
+        refs, problems = [], []
+        given = args.get("code_refs")
+        for raw in given if isinstance(given, list) else []:
+            if len(refs) == MAX_CODE_REFS:
+                problems.append(f"only the first {MAX_CODE_REFS} code references were kept")
+                break
+            ref = {k: raw[k] for k in ("evidence", "start", "end") if k in raw} if isinstance(raw, dict) else raw
+            if isinstance(ref, dict):
+                ref["note"] = _clip(raw.get("note"), MAX_CODE_REF_NOTE)
+            problem = self.state.code_ref_problem(ref)
+            if problem:
+                problems.append(problem)
+            else:
+                refs.append(ref)
+        out["code_refs"] = refs
+        return out, problems
+
     def _finding_call(self, name: str, args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         """propose_finding / update_finding. The store enforces the lifecycle and evidence rules."""
+        writeup, ref_problems = self._writeup(args)
         try:
             if name == "propose_finding":
                 title = _clip(args.get("title"), TITLE_MAX)
@@ -1568,6 +1651,7 @@ class SupervisedAgent:
                     validation=_clip(args.get("validation"), VALIDATION_MAX),
                     supporting=self._id_list(args.get("supporting")),
                     **self._suggestion(args),
+                    **writeup,
                 )
                 payload = {"status": "recorded", "finding_id": fid, "state": FindingState.HYPOTHESIS.value}
             else:
@@ -1584,6 +1668,7 @@ class SupervisedAgent:
                     refuting=self._id_list(args.get("refuting")),
                     duplicate_of=str(dup)[:100] if dup else None,
                     **self._suggestion(args),
+                    **writeup,
                 )
                 current = self.state.finding(fid) or {}
                 payload = {"status": "recorded", "finding_id": fid, "revision": rev, "state": current.get("state")}
@@ -1591,6 +1676,12 @@ class SupervisedAgent:
             self._event("finding.rejected", "rejected", reason=str(e), tool=name,
                         finding=str(args.get("finding_id") or "")[:100])
             return {"status": "rejected", "error": str(e)}, False
+        current = self.state.finding(fid) or {}
+        missing = [label for label, key in _WRITEUP_LABELS if not current.get(key)]
+        if missing and current.get("state") not in (FindingState.REJECTED.value, FindingState.DUPLICATE.value):
+            payload["report_is_missing"] = f"{', '.join(missing)}: add with update_finding"
+        if ref_problems:
+            payload["code_refs_ignored"] = ref_problems
         if fid not in self._result.findings:
             self._result.findings.append(fid)
         return payload, True
