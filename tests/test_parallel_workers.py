@@ -229,6 +229,10 @@ def test_concurrency_limit_is_respected_and_extra_workers_wait_queued(state, sto
             running["now"] += 1
             running["max"] = max(running["max"], running["now"])
         with store.open(sid) as other:  # a separate connection, as another process would use
+            for _ in range(500):  # the first workers may run before the root has created the last one
+                if len(other.workers()) == 4:
+                    break
+                time.sleep(0.01)
             queued_seen.append(sum(w["status"] == "queued" for w in other.workers()))
         time.sleep(0.15)
         with lock:

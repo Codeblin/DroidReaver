@@ -966,7 +966,7 @@ class SupervisedAgent:
         # Shared with workers: an identical tool call is run once per session-run; another actor
         # gets the stored result instead of a second invocation.
         self._calls = calls if calls is not None else CallLog()
-        self._own_calls: set[str] = set()
+        self._own_calls: dict[str, str] = {}  # call key -> the invocation whose result this agent has
         self._decisions_seen: set[str] = set()  # approval outcomes this agent already knows about
         self._workers_run = 0
         self._finish_nudges = 0  # consolidation refusals of finish so far (D-synthesis)
@@ -1490,10 +1490,15 @@ class SupervisedAgent:
 
     def _run_tool(self, tool: str, args: dict[str, Any], key: str) -> tuple[dict[str, Any], bool]:
         count, previous = self._calls.get(key)
-        if previous and key not in self._own_calls:
+        if previous and self._failed_before_install(previous):
+            # A tool it needs was installed since, so it can be made again. An agent that started
+            # after the install is never told about it, so this cannot depend on _inject_decisions.
+            self._calls.drop(key)
+            count, previous = 0, ""
+        if previous and self._own_calls.get(key) != previous:
             # Another actor (root or an earlier worker) already ran this exact call: hand over its
             # stored result instead of running the tool again.
-            self._own_calls.add(key)
+            self._own_calls[key] = previous
             stored = self.state.invocation(previous)
             if stored is not None:
                 self._event("agent.tool_reused", "ok", tool=tool, invocation=previous)
@@ -1515,7 +1520,7 @@ class SupervisedAgent:
         from droidreaver.assessment.store import _arg_preview
         self._event("agent.tool_start", "ok", tool=tool, args=_arg_preview(args))
         result = self.gateway.invoke(tool, args, actor=self.actor)
-        self._own_calls.add(key)
+        self._own_calls[key] = result.invocation_id
         self._calls.put(key, count + 1, result.invocation_id)
         arts = [{"id": a, "kind": (ref.kind if (ref := self.state.artifact(a)) else "?")} for a in result.artifacts]
         payload = {
@@ -1530,6 +1535,20 @@ class SupervisedAgent:
         if result.error_category:
             payload["error_category"] = result.error_category.value
         return payload, result.ok
+
+    def _failed_before_install(self, invocation_id: str) -> bool:
+        """The call failed, and a tool it requires finished installing after it started."""
+        stored = self.state.invocation(invocation_id)
+        spec = get_spec((stored or {}).get("tool") or "")
+        if stored is None or spec is None or not spec.requires or stored.get("status") == ToolStatus.OK.value:
+            return False
+        installs = {r["invocation_id"]: r["finished_at"] for r in self.state.invocations()
+                    if r["tool"] == "arsenal.install" and r["status"] == ToolStatus.OK.value}
+        if not installs:
+            return False
+        params = self.state.invocation_params()
+        return any(params[i].get("tool") in spec.requires and stored["started_at"] < done
+                   for i, done in installs.items())
 
     def _clear_failed_dependents(self, installed: str | None, before: str | None = None) -> str | None:
         """After ``installed`` lands mid-run, let earlier calls that failed for lack of it run again.
@@ -1567,7 +1586,7 @@ class SupervisedAgent:
             retried = bool(before and stored and stored["started_at"] > before
                            and spec and installed in spec.requires)
             if not inv or retried:
-                self._own_calls.discard(key)
+                self._own_calls.pop(key, None)
         if not cleared:
             return None
         total = sum(cleared.values())

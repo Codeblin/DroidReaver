@@ -947,7 +947,7 @@ def test_install_unblocks_failed_dependent_calls(state) -> None:
         "code.native", {"apk": _apk(state), "lib": "lib/arm64-v8a/libil2cpp.so"}, actor="root")
     assert res.status.value != "ok"  # failed for lack of radare2
     agent._calls.put("k", 1, res.invocation_id)
-    agent._own_calls.add("k")
+    agent._own_calls["k"] = "i-old"
 
     # Installing an unrelated tool clears nothing.
     assert agent._clear_failed_dependents("il2cppdumper") is None
