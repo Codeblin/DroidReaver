@@ -1,8 +1,9 @@
 """Depth profiles and coverage areas (milestone M4, blueprint 05).
 
 A depth profile is an intent setting: it tells the agent how thorough to be
-and which coverage areas the operator expects an answer for. It never changes
-scope, tools, permissions or resource limits; those are set independently.
+and which coverage areas the operator expects an answer for. It also sets how
+many steps one worker may take. It never changes scope, tools, permissions or
+the budget; those are set independently.
 
 Coverage areas are a fixed catalog. The agent records a status for an area
 (covered, partial, not applicable or gap) and the report shows every expected
@@ -73,6 +74,7 @@ class DepthProfile:
     intent: str
     guidance: str
     areas: tuple[str, ...]  # coverage areas the operator expects a status for
+    worker_steps: int  # most model calls one worker may make
 
 
 _BASIC = ("identity", "app-flags", "exported-components", "permissions")
@@ -98,6 +100,7 @@ DEPTH_PROFILES: dict[Depth, DepthProfile] = {
         "mostly static and shallow: do not reverse-engineer or chase deep leads here. Stay within the "
         "authorized scope. Record coverage for each expected area so nothing is silently skipped.",
         _BASIC,
+        worker_steps=20,
     ),
     Depth.EXTENDED: DepthProfile(
         Depth.EXTENDED,
@@ -110,6 +113,7 @@ DEPTH_PROFILES: dict[Depth, DepthProfile] = {
         "and think about chaining. Record coverage for every expected area; where a tool you do not have is "
         "needed, record a gap and a precise question.",
         _EXTENDED,
+        worker_steps=40,
     ),
     Depth.DEEP: DepthProfile(
         Depth.DEEP,
@@ -124,6 +128,7 @@ DEPTH_PROFILES: dict[Depth, DepthProfile] = {
         "digs everywhere. Deep does not widen scope; record coverage for every expected area and a precise "
         "question for anything that cannot be reached here.",
         _DEEP,
+        worker_steps=60,
     ),
 }
 

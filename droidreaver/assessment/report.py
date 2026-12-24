@@ -206,7 +206,7 @@ def _runs(state: SessionState) -> list[dict[str, Any]]:
                          "workers_used": 0, "stopped_at": None, "reason": "did not stop cleanly", "steps": None, "summary": ""})
         elif e.action == "agent.stopped" and runs:
             runs[-1].update(stopped_at=e.ts, reason=e.result, steps=e.data.get("steps"),
-                            workers_used=len(e.data.get("workers") or []),
+                            workers_used=len(e.data.get("workers") or []) - (e.data.get("continued") or 0),
                             summary=e.data.get("summary", ""), detail=e.data.get("detail", ""))
     return runs
 
