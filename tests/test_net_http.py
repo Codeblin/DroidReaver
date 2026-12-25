@@ -95,7 +95,8 @@ def test_net_http_offered_for_lab_only_and_discretionary_but_not_none() -> None:
     assert "net.http" in default_tools(lab)
     assert "net.http" in default_tools(disc)
     assert "net.http" not in default_tools(no_net)
-    assert NETWORK_TOOLS == ("net.http",)
+    # net.http plus the active-interception egress tools (net.replay / net.fuzz).
+    assert NETWORK_TOOLS == ("net.http", "net.replay", "net.fuzz")
 
 
 # -- discretionary egress: discovered host -> per-call approval -> recorded in scope ---
