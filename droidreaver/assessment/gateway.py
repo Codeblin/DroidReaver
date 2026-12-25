@@ -233,6 +233,7 @@ def _load_builtin_adapters() -> None:
         device_tools,
         native_investigate,
         net_http,
+        net_intercept,
         scripts,
     )
 
