@@ -14,6 +14,7 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 
 ### Fixed
 
+- No limit on how many workers run at the same time. It was 2 by default and at most 4, and the orchestrator was told so, which is why it never started more. `--parallel` now sets a limit only when you give one (0 = no limit). When the provider's rate limit turns a call away, the agent waits and tries again for several minutes instead of failing, and the view says so.
 - A finding is only marked proven when the live evidence actually demonstrates the claim. A `net.http` call the server refused (401, 403, 429 and other gate responses) is a precondition, not proof, so it no longer backs a `proven` exploit on its own; it still backs an `attempted` one.
 - A run the model provider ends for lack of credit (insufficient balance or a plan limit) is reported as that, in place of a generic error or "did not stop cleanly", so it is not mistaken for DroidReaver's own budget running out.
 - Messages take effect at once. A message interrupts an agent that is thinking, and it reads the message first (the interrupted model call is still paid for). During a tool call the agent answers straight away and acts when the tool ends. The orchestrator no longer stands still while its workers run, so it can start another agent for you, even when `-p` is used up. A message to a worker that has ended starts its replacement at once, and the answer is also shown where you wrote.

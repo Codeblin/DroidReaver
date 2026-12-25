@@ -192,6 +192,8 @@ def test_missing_usage_is_unknown() -> None:
         (402, {"code": 1113, "message": "Insufficient balance"}, ErrorKind.QUOTA, False),
         (400, {"code": 1113, "message": "Insufficient balance or no resource package"}, ErrorKind.QUOTA, False),
         (429, {"code": 1302, "message": "rate limit"}, ErrorKind.RATE_LIMIT, False),
+        (429, {"code": 1308, "message": "Usage limit reached for 5 hour. It will reset at 10:00"}, ErrorKind.QUOTA, False),
+        (429, {"code": 1310, "message": "Weekly/Monthly Limit Exhausted."}, ErrorKind.QUOTA, False),
         (500, "upstream exploded", ErrorKind.SERVER, True),
         (400, {"message": "invalid model"}, ErrorKind.BAD_REQUEST, False),
         (400, {"message": "context length exceeded"}, ErrorKind.CONTEXT_LENGTH, False),

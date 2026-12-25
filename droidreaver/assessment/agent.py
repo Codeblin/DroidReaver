@@ -200,7 +200,7 @@ MAX_CONTEXT_REFS = 20
 MAX_CONTINUATIONS = 2  # times one task may be continued by a fresh worker, on top of the worker limit
 HANDOFF_RUNS = 40  # tool runs of the stopped worker listed in the next worker's briefing
 MAX_HANDOFF_REFUSALS = 5  # refused deep calls in a row that still count as activity, not as a stall
-MAX_PARALLEL_WORKERS = 4
+THREADS = 256  # size of a worker pool without a limit; threads are only started when a worker needs one
 # Successful tool calls after which finishing with no observation or finding is refused (D-synthesis).
 EMPTY_HANDED_MIN_EVIDENCE = 3
 # Expected coverage areas at or above which an undelegated run is nudged to use its workers (M5 soft gate).
@@ -271,7 +271,7 @@ class AgentLimits:
     # Largest share of the remaining work budget one worker may get. None: no shares, every agent spends
     # from the session budget until it is used up (the CLI).
     worker_max_share_pct: int | None = 50
-    max_parallel_workers: int = 1  # workers that may run at the same time; 1 runs them one after another
+    max_parallel_workers: int | None = 1  # workers that may run at the same time; 1 = one by one, None = no limit
     worker_min_calls: int = 2  # a worker's allocation covers at least this many worst-case calls; 0 = no floor
     max_finish_nudges: int = 0  # times finish is refused while expected areas have no coverage status; the CLI run enables it
     exhaust_scope: bool = False  # refuse finish while areas are partial or skipped without an obstacle (the CLI enables it)
@@ -853,7 +853,6 @@ OPERATOR_REPLY_ASK = ("Before your tool calls, answer the operator in one or two
 
 
 SETTLE_WAIT_S = 5.0  # how long an ending agent waits for the cost of a model call it interrupted
-OPERATOR_WORKERS = 8  # workers the operator asked for that may run next to --parallel
 
 
 WORKER_STARTED = "It runs next to you; its result reaches you as a message when it ends"
@@ -1159,9 +1158,8 @@ class SupervisedAgent:
 
     @property
     def parallel(self) -> int:
-        workers = self.limits.max_workers
-        cap = MAX_PARALLEL_WORKERS if workers is None else (workers or 1)
-        return max(1, min(self.limits.max_parallel_workers, MAX_PARALLEL_WORKERS, cap))
+        limits = (self.limits.max_parallel_workers, self.limits.max_workers, THREADS)
+        return max(1, min(n for n in limits if n is not None))
 
     @property
     def _workers_free(self) -> float:
@@ -1490,8 +1488,12 @@ class SupervisedAgent:
                              "message when it ends. Start every worker the work needs. Leave their tasks to them, and "
                              "call wait_for_workers when nothing is left for you to do meanwhile.")
             if self.parallel > 1:
-                lines.append(f"Several delegate calls in one turn run in parallel, up to {self.parallel} at a "
-                             "time. Give parallel workers separate areas.")
+                many = (f"up to {self.parallel} at a time" if self.parallel < THREADS else
+                        "as many as you start: use one for each independent piece of work, not a fixed number")
+                lines.append(f"Several delegate calls in one turn run in parallel, {many}. Give parallel workers "
+                             "separate areas." + (" Workers that drive the same device disturb each other, so give "
+                                                  "the work on one device to one worker at a time."
+                                                  if self.device_tools else ""))
         lines += ["", "Begin."]
         return "\n".join(lines)
 
@@ -2739,7 +2741,7 @@ class SupervisedAgent:
         if pool is not None and (reply or self._attending):
             # The operator asked for this one, so it does not queue behind the running workers.
             if self._reply_pool is None:
-                self._reply_pool = ThreadPoolExecutor(max_workers=OPERATOR_WORKERS, thread_name_prefix="droidreaver-reply")
+                self._reply_pool = ThreadPoolExecutor(max_workers=THREADS, thread_name_prefix="droidreaver-reply")
             pool = self._reply_pool
         if pool is not None:
             return _PendingWorker(worker["id"], pool.submit(self._run_worker, worker, reply=reply))

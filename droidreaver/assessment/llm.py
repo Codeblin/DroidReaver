@@ -20,6 +20,7 @@ rebuilds the full request.
 from __future__ import annotations
 
 import json
+import random
 import threading
 import time
 from dataclasses import replace
@@ -49,6 +50,10 @@ from droidreaver.providers.base import (
 
 
 INTERRUPT_POLL_S = 0.25
+# A provider that limits requests or concurrency turns calls away while many agents run. That passes,
+# so it is waited out much longer than other errors.
+RATE_LIMIT_RETRIES = 12
+RATE_LIMIT_WAIT_S = 30.0
 
 
 class SessionInactive(RuntimeError):
@@ -183,10 +188,16 @@ class AccountedModel:
                     "model.call", "error", res.id, error=e.kind.value, attempt=attempt, sent=e.sent,
                     redactions=redactions, transcript=transcript,
                 )
-                retry = e.retryable and attempt < self.max_retries and not (cancel and cancel.cancelled)
-                if not retry:
+                limited = e.kind is ErrorKind.RATE_LIMIT and self.max_retries > 0
+                retries = max(self.max_retries, RATE_LIMIT_RETRIES) if limited else self.max_retries
+                if not e.retryable or attempt >= retries or (cancel and cancel.cancelled):
                     raise
-                self._sleep(self.backoff_s * (2**attempt))
+                delay = self.backoff_s * (2**attempt)
+                if limited:
+                    # Spread out, so agents turned away together do not come back together.
+                    delay = min(delay, RATE_LIMIT_WAIT_S) * random.uniform(0.75, 1.25)
+                    self._event("model.rate_limited", "ok", res.id, attempt=attempt, wait_s=round(delay, 1))
+                self._pause(delay, cancel, interrupt)
                 attempt += 1
                 continue
             except BaseException as e:
@@ -214,6 +225,14 @@ class AccountedModel:
                 # Paid for, but the caller asked to stop: don't act on it.
                 raise ProviderError(ErrorKind.CANCELLED, f"cancelled: {cancel.reason}", sent=True)
             return response
+
+    def _pause(self, seconds: float, cancel: CancelToken | None, interrupt: Callable[[], bool] | None) -> None:
+        """Wait before a retry, unless the run is stopped or the operator writes."""
+        while seconds > 0 and not (cancel and cancel.cancelled):
+            if interrupt is not None and interrupt():
+                raise CallInterrupted([], threading.Event())  # nothing was sent, so there is nothing to account for
+            self._sleep(min(seconds, 1.0))
+            seconds -= 1.0
 
     def _send(self, request: ModelRequest, cancel: CancelToken | None,
               interrupt: Callable[[], bool] | None) -> ModelResponse:

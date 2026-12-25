@@ -95,11 +95,13 @@ def _parse_usd(value: str | None) -> int | None:
 NO_WORKER_LIMIT = -1  # engage's default for session_run: as many workers as the work needs
 
 
-def agents_text(max_workers: int | None, max_parallel: int) -> str:
+def agents_text(max_workers: int | None, max_parallel: int | None) -> str:
     if max_workers == 0:
         return "root only"
-    at_once = max_parallel if max_workers in (None, NO_WORKER_LIMIT) else min(max_parallel, max_workers)
     count = "as many workers as needed" if max_workers in (None, NO_WORKER_LIMIT) else f"up to {max_workers} worker(s)"
+    if not max_parallel:
+        return f"root + {count}, all at the same time"
+    at_once = max_parallel if max_workers in (None, NO_WORKER_LIMIT) else min(max_parallel, max_workers)
     return f"root + {count}, up to {at_once} at a time"
 
 
@@ -834,9 +836,9 @@ def _agent_tools(state) -> list[str]:
 @click.option("--workers", "max_workers", type=click.IntRange(min=0), default=None,
               help="Most workers the agent may start in this run; 0 disables delegation (default: as in the "
                    "session's last run, off in a new session)")
-@click.option("--parallel", "max_parallel", type=click.IntRange(1, 4), default=None,
-              help="Workers that may run at the same time; 1 runs them one after another (default: as in the "
-                   "session's last run, otherwise 1)")
+@click.option("--parallel", "max_parallel", type=click.IntRange(min=0), default=None,
+              help="Most workers that run at the same time; 1 runs them one after another, 0 is no limit "
+                   "(default: as in the session's last run, otherwise no limit)")
 @click.option("--instruction", "-i", "instruction", default=None,
               help="A free-text instruction for the agent and its workers (e.g. \"ignore intents\")")
 @click.option("--instructions", "-I", "instructions_files", multiple=True,
@@ -870,7 +872,7 @@ def session_run(session_id: str | None, max_steps: int | None, max_workers: int 
 
     With --workers, the agent may hand bounded tasks to workers. Each worker gets
     the same read-only tools and no delegation, and spends from the session budget.
-    With --parallel N, up to N workers run at the same time. `session pause` or
+    They run at the same time, at most N with --parallel N. `session pause` or
     `session stop` from another terminal, or Ctrl+C, also stops running workers.
 
     In a terminal the run shows a live view (budget, steps, workers, findings,
@@ -925,7 +927,9 @@ def session_run(session_id: str | None, max_steps: int | None, max_workers: int 
             max_workers = last.get("max_workers", 0)  # None there means the last run had no limit
         elif max_workers == NO_WORKER_LIMIT:
             max_workers = None
-        max_parallel = max_parallel or last.get("max_parallel_workers") or 1
+        if max_parallel is None:
+            max_parallel = last.get("max_parallel_workers")
+        max_parallel = max_parallel or None  # 0 is no limit
         if state.session().status in TERMINAL_STATUSES - {SessionStatus.COMPLETED}:
             console.print(f"[red]Session {session_id} is {state.session().status.value}; it cannot be run.[/]")
             sys.exit(2)

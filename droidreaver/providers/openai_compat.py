@@ -67,7 +67,8 @@ def classify_http_error(status: int, detail: str) -> ProviderError:
     lowered = detail.lower()
     if status in (401, 403):
         kind = ErrorKind.AUTH
-    elif status == 402 or "balance" in lowered or "quota" in lowered or "insufficient" in lowered:
+    elif status == 402 or any(w in lowered for w in ("balance", "quota", "insufficient", "usage limit",
+                                                     "limit exhausted")):  # a plan's limit: waiting does not help
         kind = ErrorKind.QUOTA
     elif status == 429:
         kind = ErrorKind.RATE_LIMIT
