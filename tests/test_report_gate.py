@@ -318,6 +318,6 @@ def test_budget_exhausted_run_renders(state) -> None:
     report = build_report(state)
     _check_renders(report, "paused")
     assert report["runs"] and report["runs"][-1]["reason"] == StopReason.BUDGET.value
-    assert report["limitations"][1] == f"The last agent run stopped because: {StopReason.BUDGET.value}."
+    assert report["limitations"][1] == "The last agent run stopped because: the budget is used up."
     assert report["counts"]["agent_runs"] == 1
     assert report["counts"]["open_questions"] == len(state.questions()) == 1

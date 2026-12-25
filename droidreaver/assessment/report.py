@@ -13,7 +13,7 @@ from typing import Any
 from droidreaver.assessment.adapters.device_tools import latest_probes
 from droidreaver.assessment.budget import Ledger
 from droidreaver.assessment.depth import AREAS, profile_for
-from droidreaver.assessment.live import steps_text
+from droidreaver.assessment.live import steps_text, stop_text
 from droidreaver.assessment.report_evidence import excerpts, live_runs
 from droidreaver.assessment.models import (
     LIVE_EVIDENCE_TOOLS,
@@ -258,12 +258,32 @@ def _runs(state: SessionState) -> list[dict[str, Any]]:
                          "unavailable_tools": e.data.get("unavailable_tools", []),
                          "workers_allowed": (e.data.get("limits") or {}).get("max_workers", 0),
                          "parallel": (e.data.get("limits") or {}).get("max_parallel_workers", 1),
-                         "workers_used": 0, "stopped_at": None, "reason": "did not stop cleanly", "steps": None, "summary": ""})
+                         "workers_used": 0, "stopped_at": None, "reason": "did not stop cleanly",
+                         "started_seq": e.seq, "steps": None, "summary": ""})
         elif e.action == "agent.stopped" and runs:
             runs[-1].update(stopped_at=e.ts, reason=e.result, steps=e.data.get("steps"),
                             workers_used=len(e.data.get("workers") or []) - (e.data.get("continued") or 0),
                             summary=e.data.get("summary", ""), detail=e.data.get("detail", ""))
+    for r in runs:
+        if r["stopped_at"] is None:
+            # The run never recorded a clean stop (the process was killed). If the provider had just
+            # refused for lack of credit, name that instead of a generic "did not stop cleanly".
+            if _ended_on_provider_quota(state, r["started_seq"]):
+                r["reason"] = "provider-quota"  # agent.StopReason.PROVIDER_QUOTA
     return runs
+
+
+def _ended_on_provider_quota(state: SessionState, started_seq: int | None) -> bool:
+    """True when the last model call of this run failed because the provider was out of credit."""
+    last_error = None
+    for e in state.events():
+        if (e.seq or 0) <= (started_seq or -1) or e.action != "model.call":
+            continue
+        if e.result == "error":
+            last_error = e.data.get("error")
+        elif e.result == "ok":
+            last_error = None
+    return last_error == "quota"  # providers.base.ErrorKind.QUOTA
 
 
 def _workers(state: SessionState, observations: list[dict[str, Any]], usage: dict[str, Any]) -> list[dict[str, Any]]:
@@ -426,7 +446,7 @@ def build_report(state: SessionState, *, generated_at: str | None = None) -> dic
     if s.status is not SessionStatus.COMPLETED:
         limitations.insert(0, f"The assessment is not complete: session status is {s.status.value}.")
     if runs and runs[-1]["reason"] not in ("finished",):
-        limitations.insert(1, f"The last agent run stopped because: {runs[-1]['reason']}.")
+        limitations.insert(1, f"The last agent run stopped because: {stop_text(runs[-1]['reason'])}.")
     if not runs:
         limitations.insert(1, "No agent run has been made in this session.")
     unused = [r for r in runs if r["workers_allowed"] and not r["workers_used"] and r["stopped_at"]]
@@ -819,7 +839,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                           f" (up to {r['parallel']} in parallel)" if r.get("parallel", 1) > 1 else "")
                        if allowed else "off")
             w(f"| {r['started_at']} | {_md_escape(r['provider'])}/{_md_escape(r['model'])} | "
-              f"{r['steps'] if r['steps'] is not None else '-'} | {workers} | {_md_escape(r['reason'])} |")
+              f"{r['steps'] if r['steps'] is not None else '-'} | {workers} | {_md_escape(stop_text(r['reason']))} |")
         w("")
 
     if report.get("devices"):

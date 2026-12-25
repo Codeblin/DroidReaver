@@ -164,6 +164,7 @@ STOP_TEXT = {
     "cancelled": "it was cancelled",
     "no-progress": "the agent got no new results for several turns in a row",
     "provider-error": "the model provider returned an error",
+    "provider-quota": "the model provider refused the call: out of credit or over its plan limit (not DroidReaver's budget)",
     "session-inactive": "the session was paused or stopped",
     "awaiting-approval": "requested actions still need your approval or have not run yet",
 }
