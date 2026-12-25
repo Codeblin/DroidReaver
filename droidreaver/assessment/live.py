@@ -45,7 +45,7 @@ _FEED_ACTIONS = frozenset({
     "agent.reasoning",
     "agent.started", "agent.stopped", "agent.error", "agent.recovered", "agent.tool_refused",
     "agent.consolidation_nudge", "agent.consolidation_cadence", "agent.waiting", "agent.idle",
-    "agent.cut_off", "operator.handed_over", "operator.reply_failed",
+    "model.rate_limited", "agent.cut_off", "operator.handed_over", "operator.reply_failed",
     "agent.resumed", "devices.probed",
     "tool.invoked", "tool.denied",
     "observation.recorded", "finding.proposed", "finding.revised", "finding.reviewed",
@@ -132,6 +132,8 @@ def _feed_line(e) -> str:
         return f"waiting for the operator to decide {len(d.get('approvals') or [])} request(s)"
     if a == "agent.idle":
         return f"the work ended ({stop_text(e.result)}); waiting for a message"
+    if a == "model.rate_limited":
+        return f"the provider's rate limit is reached; trying again in {d.get('wait_s', '?')} s"
     if a == "agent.cut_off":
         return "an answer was cut off at the length limit; the agent goes on"
     if a == "operator.handed_over":
@@ -260,6 +262,8 @@ def _timeline_line(e) -> dict[str, Any] | None:
         return {"kind": "tell", "text": f"operator: {_full(d.get('text'))}"}
     if a == "operator.instruction_received":
         return {"kind": "mark", "text": "received your message"}
+    if a == "model.rate_limited":
+        return {"kind": "mark", "text": f"waits {d.get('wait_s', '?')} s: the provider's rate limit is reached"}
     if a == "agent.cut_off":
         return {"kind": "mark", "text": "the answer was cut off at the length limit; going on"}
     if a == "operator.reply_failed":
@@ -276,7 +280,7 @@ _TIMELINE_ACTIONS = frozenset({
     "question.opened", "coverage.recorded", "skill.loaded", "approval.requested", "approval.executed",
     "agent.consolidation_nudge", "agent.consolidation_cadence",
     OPERATOR_INSTRUCTION, "operator.instruction_received", "operator.reply",
-    "operator.reply_failed", "agent.cut_off",
+    "operator.reply_failed", "agent.cut_off", "model.rate_limited",
 })
 
 

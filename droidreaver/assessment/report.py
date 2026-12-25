@@ -815,7 +815,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         for r in report["runs"]:
             allowed = r.get("workers_allowed") or 0
             workers = (f"{r.get('workers_used', 0)} / {allowed}"
-                       + (f" (up to {r['parallel']} in parallel)" if allowed and r.get("parallel", 1) > 1 else "")
+                       + (" (in parallel)" if r.get("parallel", 1) is None else
+                          f" (up to {r['parallel']} in parallel)" if r.get("parallel", 1) > 1 else "")
                        if allowed else "off")
             w(f"| {r['started_at']} | {_md_escape(r['provider'])}/{_md_escape(r['model'])} | "
               f"{r['steps'] if r['steps'] is not None else '-'} | {workers} | {_md_escape(r['reason'])} |")

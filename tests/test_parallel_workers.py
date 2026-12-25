@@ -251,10 +251,29 @@ def test_concurrency_limit_is_respected_and_extra_workers_wait_queued(state, sto
     assert [w["status"] for w in state.workers()] == ["completed"] * 4
 
 
-def test_parallel_limit_is_capped_by_workers_and_hard_maximum(state) -> None:
+def test_without_a_limit_every_worker_runs_at_once(state) -> None:
+    together = threading.Barrier(7)
+    seen: list[str] = []
+
+    def meet(_req):
+        together.wait(20)  # passes only when all seven run at the same time
+        return Reply(tool_calls=(_call("finish", 1, summary="ok"),))
+
+    def start(req):
+        seen.append(req.messages[1].content)
+        return Reply(tool_calls=tuple(_delegate(i, f"task-{i}") for i in range(7)))
+
+    provider = RoutedProvider(root=[start, Reply(tool_calls=(_call("finish", 9, summary="done"),))],
+                              workers={f"task-{i}": [meet] for i in range(7)})
+    _agent(state, provider, limits=AgentLimits(max_workers=None, max_parallel_workers=None)).run()
+    assert [w["status"] for w in state.workers()] == ["completed"] * 7
+    assert "as many as you start" in seen[0]
+
+
+def test_parallel_limit_is_the_operators_only(state) -> None:
     provider = RoutedProvider(root=[])
     assert _agent(state, provider, parallel=3, workers=1).parallel == 1
-    assert _agent(state, provider, parallel=99, workers=8).parallel == agent_mod.MAX_PARALLEL_WORKERS
+    assert _agent(state, provider, parallel=99, workers=8).parallel == 8
     assert _agent(state, provider, parallel=0, workers=2).parallel == 1
 
 
@@ -710,7 +729,7 @@ def test_cli_run_with_parallel_workers(monkeypatch, tmp_path: Path) -> None:
         assert [w["status"] for w in st.workers()] == ["completed", "completed"]
         started = st.events(action="agent.started")[-1]
         assert started.data["limits"]["max_parallel_workers"] == 2
-    assert cli("run", sid, "--yes", "--parallel", "5").exit_code == 2  # out of range
+    assert cli("run", sid, "--yes", "--parallel", "-1").exit_code == 2  # out of range
 
 
 def test_cli_pause(monkeypatch, tmp_path: Path) -> None:

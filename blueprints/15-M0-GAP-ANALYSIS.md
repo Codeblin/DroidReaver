@@ -1223,7 +1223,7 @@ Tests: `tests/test_screenshots.py`. **Not tested:** a real device, a live model 
 
 Tests: `tests/test_open_ended_runs.py`, `tests/test_net_http.py`. **Not tested:** a live model run and Windows.
 
-## 53. Messages take effect at once (on `feat/faster-replies`, not merged)
+## 53. Messages take effect at once (#91)
 
 **What went wrong.** In a live run (2026-12-24) sst wrote "continue trying" to a worker that had stopped, and asked the orchestrator to start an agent; nothing happened for 20 minutes. The root was blocked until its other worker ended, and only the root restarts or starts workers. The stopped worker had ended with `no-progress` after 6 steps: its briefing did not contain the APK's artifact ID, so its APK and code tools were denied, and its last text ended mid-sentence without a tool call. Another worker was out of budget with $1.70 of the session spent, because each got 25 % of what was left. sst's decision: messages go through when they are sent, and only the session budget limits spending.
 
@@ -1232,7 +1232,7 @@ Tests: `tests/test_open_ended_runs.py`, `tests/test_net_http.py`. **Not tested:*
 | With an open dashboard `delegate` returns at once. The root goes on while its workers run and gets each result as a message; it can call `wait_for_workers`, and `finish` waits for them. Without one, the root waits for the workers of a turn as before | `agent.py` (`_collect_ended`, `_wait_for_change`, `_drain`) |
 | A message interrupts the model call of the agent it is for. The provider may bill the abandoned call, so its reservation is settled when the answer arrives, or at its maximum when the agent ends first | `agent.py` (`_called_away`), `llm.py` (`_send`, `settle_interrupted`) |
 | Tools run on a thread of their own. During one, a message is answered by a separate model call on a copy of the conversation, and the agent acts on it when the tool ends; the remaining tool calls of that turn are skipped | `agent.py` (`_invoke`, `_answer_now`) |
-| Workers the operator asked for, and replacements for ended ones, do not queue behind `--parallel` (at most 8 at a time) | `agent.py` (`_launch`) |
+| Workers the operator asked for, and replacements for ended ones, do not queue behind `--parallel` | `agent.py` (`_launch`) |
 | The replacement's answer is also filed under the agent the operator wrote to | `live.py` (`_agents_and_timelines`) |
 | Workers have no allocation in CLI runs (`worker_max_share_pct=None`). They still need room for two calls to start, and the closing reserve still pays for recording results | `budget.py` (`create_worker`), `session_cli.py` |
 | An answer cut off at the output limit (4,096 tokens, thinking included) is continued with four times the room, up to 32,768. Up to 3 in a row are not a lack of progress | `agent.py` (`_cut_off`) |
@@ -1241,3 +1241,17 @@ Tests: `tests/test_open_ended_runs.py`, `tests/test_net_http.py`. **Not tested:*
 **Known limits:** a running tool is not stopped by a message, and neither is an approved action the system runs between steps, which is also not answered during. Each interruption costs the abandoned call. More workers on one device at the same time can disturb each other. One worker can now use most of the session budget.
 
 Tests: `tests/test_operator_replies.py`. **Not tested:** a live model run and Windows.
+
+## 54. No cap on parallel workers (on `feat/no-parallel-cap`, not merged)
+
+sst noticed on 2026-12-25 that the orchestrator never started more than 2 agents and asked to remove the cap. `--parallel` was 2 by default and 4 at most, and the briefing told the root so.
+
+| Area | What changed |
+|---|---|
+| `max_parallel_workers=None` is no limit and the default of `engage` and `session run`; `--parallel N` is opt-in, 0 lifts the value a session inherited from its last run | `agent.py`, `session_cli.py`, `assess_cli.py` |
+| The briefing asks for one worker per independent piece of work, and to keep the work on one device with one worker at a time (advice, not enforced) | `agent.py` (`_briefing`) |
+| Many agents reach the provider's rate limit sooner. Such a call is retried up to 12 times, at most about 30 s apart and not in step with the others; a message or a stop ends the wait | `llm.py` (`RATE_LIMIT_RETRIES`, `_pause`) |
+
+**Known limits:** more agents spend the budget faster and share the provider's rate limit, so beyond that limit more agents do not finish sooner.
+
+Tests: `tests/test_parallel_workers.py`, `tests/test_budget.py`. **Not tested:** a live model run and Windows.

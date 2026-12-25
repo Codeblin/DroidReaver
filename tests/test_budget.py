@@ -16,7 +16,7 @@ from droidreaver.assessment.budget import (
     PricingRequired,
     Purpose,
 )
-from droidreaver.assessment.llm import AccountedModel, SessionInactive
+from droidreaver.assessment.llm import AccountedModel, CallInterrupted, SessionInactive
 from droidreaver.assessment.models import Depth, Scope, SessionStatus
 from droidreaver.assessment.store import SessionStore, sha256_file
 from droidreaver.providers import (
@@ -229,7 +229,8 @@ def test_retry_on_retryable_error_then_success(state) -> None:
     ])
     m = AccountedModel(state, provider, pricing=FLAT, max_retries=2, backoff_s=1, sleep=sleeps.append)
     assert m.complete(_req()).content == "ok"
-    assert sleeps == [1, 2]
+    # About 1 s after the rate limit (agents do not come back together), then 2 s, one second at a time.
+    assert 2.75 <= sum(sleeps) <= 3.25 and max(sleeps) <= 1
     assert m.ledger.summary()["calls_by_status"] == {"released": 1, "failed": 1, "settled": 1}
 
 
@@ -240,6 +241,30 @@ def test_retries_are_finite(state) -> None:
     with pytest.raises(ProviderError):
         m.complete(_req())
     assert len(provider.requests) == 2
+
+
+def test_a_rate_limit_is_waited_out_longer_than_other_errors(state) -> None:
+    sleeps: list[float] = []
+    provider = MockProvider([ProviderError(ErrorKind.RATE_LIMIT, "1302", sent=False)] * 8 + [Reply("ok")])
+    m = AccountedModel(state, provider, pricing=FLAT, max_retries=1, sleep=sleeps.append)
+    assert m.complete(_req()).content == "ok"
+    waits = [e.data["wait_s"] for e in state.events(action="model.rate_limited")]
+    assert len(waits) == 8 and max(waits) <= 37.5 and abs(sum(waits) - sum(sleeps)) < 1
+    assert m.ledger.summary()["calls_by_status"] == {"released": 8, "settled": 1}
+
+
+def test_the_wait_for_a_rate_limit_ends_when_the_run_is_stopped_or_a_message_arrives(state) -> None:
+    limited = [ProviderError(ErrorKind.RATE_LIMIT, "1302", sent=False)] * 20
+    cancel = CancelToken()
+    m = AccountedModel(state, MockProvider(limited), pricing=FLAT, sleep=lambda s: cancel.cancel("stop"))
+    with pytest.raises(ProviderError) as e:
+        m.complete(_req(), cancel=cancel)
+    assert e.value.kind is ErrorKind.CANCELLED
+    m = AccountedModel(state, MockProvider(limited), pricing=FLAT, sleep=lambda s: None)
+    with pytest.raises(CallInterrupted):
+        m.complete(_req(), interrupt=lambda: True)
+    m.settle_interrupted(0.01)
+    assert set(m.ledger.summary()["calls_by_status"]) == {"released"}
 
 
 def test_non_retryable_error_raises_immediately(state) -> None:
