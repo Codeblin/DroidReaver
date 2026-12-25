@@ -153,8 +153,8 @@ def _resolve_devices(devices: tuple[str, ...]) -> tuple[str, ...]:
               help="Token budget instead of USD")
 @click.option("--workers", "-w", "-workers", "max_workers", type=click.IntRange(min=0), default=None,
               help="Most workers the run may start; 0 turns them off (default: no limit)")
-@click.option("--parallel", "-p", "-parallel", "max_parallel", type=click.IntRange(1, 4), default=2, show_default=True,
-              help="Workers that run at the same time")
+@click.option("--parallel", "-p", "-parallel", "max_parallel", type=click.IntRange(min=0), default=0,
+              help="Most workers that run at the same time (default: no limit)")
 @click.option("--max-steps", "-max-steps", "max_steps", type=click.IntRange(min=1), default=None,
               help="Stop the main agent after this many model calls (default: no limit)")
 @click.option("--no-lab", "-no-lab", "no_lab", is_flag=True, help="Keep per-action approvals even on a device")
