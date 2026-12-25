@@ -14,6 +14,7 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 
 ### Fixed
 
+- No limit on how many workers run at the same time. It was 2 by default and at most 4, and the orchestrator was told so, which is why it never started more. `--parallel` now sets a limit only when you give one (0 = no limit). When the provider's rate limit turns a call away, the agent waits and tries again for several minutes instead of failing, and the view says so.
 - Messages take effect at once. A message interrupts an agent that is thinking, and it reads the message first (the interrupted model call is still paid for). During a tool call the agent answers straight away and acts when the tool ends. The orchestrator no longer stands still while its workers run, so it can start another agent for you, even when `-p` is used up. A message to a worker that has ended starts its replacement at once, and the answer is also shown where you wrote.
 - Workers no longer get a slice of the budget each, which stopped one as `budget-exhausted` while the session had plenty left. All agents spend from the session budget until it is used up.
 - Workers are told the ID of the APK. Without it their APK and code tools were denied, unless the orchestrator happened to mention it.

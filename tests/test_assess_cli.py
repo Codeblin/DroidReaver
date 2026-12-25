@@ -106,7 +106,7 @@ def test_engage_runs_without_a_budget_when_none_is_set(env, tmp_path, monkeypatc
     _finish_script(script)
     r = _cli("engage", "-t", str(apk), "--authorized-by", "lab", "--yes", "--plain", "-o", "r.md", *flags)
     assert r.exit_code == 0, r.output
-    assert "no limit (set one with -b)" in r.output and "as many workers as needed, up to 2 at a time" in r.output
+    assert "no limit (set one with -b)" in r.output and "as many workers as needed, all at the same time" in r.output
     [session_id] = store.list_ids()
     with store.open(session_id) as st:
         limits = Ledger(st).limits()
