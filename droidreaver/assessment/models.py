@@ -232,6 +232,12 @@ class ExploitState(str, Enum):
 # network egress - not read-only device reads, and not Frida *preparation* (console.ready /
 # console.setup_frida), which readies the device without demonstrating anything. A consistency
 # test pins this set to registered consequential tools so it cannot drift.
+# HTTP status codes that mean the server refused the request. Reaching one is a precondition
+# (an authentication or permission gate), not a demonstration, so such a response cannot by
+# itself prove an exploit; it can still back an ``attempted`` record.
+HTTP_REFUSED = frozenset({401, 402, 403, 405, 407, 409, 423, 429, 451, 511})
+
+
 LIVE_EVIDENCE_TOOLS = frozenset({
     "device.start_activity",
     "device.send_broadcast",

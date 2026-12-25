@@ -14,6 +14,8 @@ All notable changes to DroidReaver are documented here. This project follows Sem
 
 ### Fixed
 
+- A finding is only marked proven when the live evidence actually demonstrates the claim. A `net.http` call the server refused (401, 403, 429 and other gate responses) is a precondition, not proof, so it no longer backs a `proven` exploit on its own; it still backs an `attempted` one.
+- A run the model provider ends for lack of credit (insufficient balance or a plan limit) is reported as that, in place of a generic error or "did not stop cleanly", so it is not mistaken for DroidReaver's own budget running out.
 - Messages take effect at once. A message interrupts an agent that is thinking, and it reads the message first (the interrupted model call is still paid for). During a tool call the agent answers straight away and acts when the tool ends. The orchestrator no longer stands still while its workers run, so it can start another agent for you, even when `-p` is used up. A message to a worker that has ended starts its replacement at once, and the answer is also shown where you wrote.
 - Workers no longer get a slice of the budget each, which stopped one as `budget-exhausted` while the session had plenty left. All agents spend from the session budget until it is used up.
 - Workers are told the ID of the APK. Without it their APK and code tools were denied, unless the orchestrator happened to mention it.

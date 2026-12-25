@@ -251,6 +251,7 @@ class StopReason(str, Enum):
     CANCELLED = "cancelled"
     NO_PROGRESS = "no-progress"
     PROVIDER_ERROR = "provider-error"
+    PROVIDER_QUOTA = "provider-quota"  # the provider refused for lack of credit or a plan limit (not our budget)
     SESSION_INACTIVE = "session-inactive"
     # The agent finished, but consequential actions wait for the operator (D12).
     AWAITING_APPROVAL = "awaiting-approval"
@@ -2311,6 +2312,8 @@ class SupervisedAgent:
             except ProviderError as e:
                 if e.kind is ErrorKind.CANCELLED:
                     return StopReason.CANCELLED, self.cancel.reason or str(e)
+                if e.kind is ErrorKind.QUOTA:
+                    return StopReason.PROVIDER_QUOTA, str(e)
                 return StopReason.PROVIDER_ERROR, f"{e.kind.value}: {e}"
             self._result.steps += 1
             messages.append(Message(Role.ASSISTANT, response.content, tool_calls=response.tool_calls))
@@ -2907,6 +2910,7 @@ _WORKER_END = {
     StopReason.CANCELLED: WorkerStatus.CANCELLED,
     StopReason.SESSION_INACTIVE: WorkerStatus.CANCELLED,
     StopReason.PROVIDER_ERROR: WorkerStatus.FAILED,
+    StopReason.PROVIDER_QUOTA: WorkerStatus.FAILED,
 }
 
 

@@ -1241,3 +1241,16 @@ Tests: `tests/test_open_ended_runs.py`, `tests/test_net_http.py`. **Not tested:*
 **Known limits:** a running tool is not stopped by a message, and neither is an approved action the system runs between steps, which is also not answered during. Each interruption costs the abandoned call. More workers on one device at the same time can disturb each other. One worker can now use most of the session budget.
 
 Tests: `tests/test_operator_replies.py`. **Not tested:** a live model run and Windows.
+
+## 55. Proven means demonstrated, and a credit failure is named (on `feat/tighter-proven`, not merged)
+
+From a report review (2026-12-25): an exploit was marked proven when its live evidence only reached a 403 gate, and a run the provider ended for lack of credit showed "did not stop cleanly", like a DroidReaver budget stop.
+
+| Area | What changed |
+|---|---|
+| A `proven` exploit's live evidence must demonstrate the claim. A `net.http` result the server refused (`HTTP_REFUSED`: 401, 402, 403, 405, 407, 409, 423, 429, 451, 511) is a precondition; `proven` is refused unless some other live result (an accepted response, a device action or dynamic instrumentation) carries the claim out. The gate still backs `attempted` | `store.py` (`proven_evidence_problem`, `add_exploit`), `models.py` (`HTTP_REFUSED`) |
+| New stop reason `provider-quota`: a `QUOTA` provider error ends the run as "out of credit or over its plan limit (not DroidReaver's budget)" instead of the generic `provider-error`. An unclean stop whose last model call failed with `quota` is named the same way in the report. Run reasons are shown in plain words | `agent.py` (`StopReason`), `live.py` (`STOP_TEXT`), `report.py` (`_runs`, `_ended_on_provider_quota`) |
+
+**Known limits:** the proof check reads HTTP status codes; it cannot judge a device action's body, so a device action that ran is still taken as affirmative. A provider that reports a credit failure with an unrelated status is not recognised as a credit failure.
+
+Tests: `tests/test_proven_gate.py`. **Not tested:** a live model run and Windows.

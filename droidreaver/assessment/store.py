@@ -55,6 +55,7 @@ from droidreaver.assessment.models import (
     Event,
     ExploitState,
     FindingState,
+    HTTP_REFUSED,
     LIVE_EVIDENCE_TOOLS,
     NetworkPolicy,
     _normalize_host,
@@ -1832,6 +1833,43 @@ class SessionState:
                         f"(a successful {', '.join(sorted(LIVE_EVIDENCE_TOOLS))}), not {tool}")
         return None
 
+    def _evidence_invocation(self, ref: str) -> dict[str, Any] | None:
+        """The successful invocation ``ref`` stands for: itself, or the one that made the artifact."""
+        inv = self.invocation(ref)
+        if inv is None:
+            art = self.artifact(ref)
+            inv = self.invocation(art.origin) if art else None
+        return inv
+
+    def proven_evidence_problem(self, evidence: list[str]) -> str | None:
+        """Why this live evidence does not *demonstrate* an exploit (only for ``proven``), or None.
+
+        ``check_live_evidence`` accepts any successful live call, but a successful call can still
+        have only reached a gate: a ``net.http`` request the server refused (401/403/429/...) shows a
+        precondition, not that the claim was carried out. A proven exploit needs at least one live
+        result that is not such a gate - an accepted HTTP response, a device action or dynamic
+        instrumentation. The gate still backs an ``attempted`` record.
+        """
+        refused = []
+        for ref in evidence:
+            if EXPLOIT_ID_RE.match(ref):
+                return None  # a chained exploit already passed this gate
+            inv = self._evidence_invocation(ref)
+            if inv is None:
+                continue
+            if inv.get("tool") == "net.http":
+                status = (inv.get("data") or {}).get("status")
+                if isinstance(status, int) and status in HTTP_REFUSED:
+                    refused.append(f"{ref} ({status} {(inv.get('data') or {}).get('reason') or 'refused'})")
+                    continue
+            return None  # an affirmative demonstration
+        if refused:
+            return ("the live evidence only reached a gate the server refused ("
+                    + ", ".join(refused) + "). That is a precondition, not proof that the claim was carried "
+                    "out. Record this with state='attempted', or cite a live result that carries the claim "
+                    "out (an accepted response or a device action) and then mark it proven.")
+        return None
+
     def add_exploit(
         self,
         *,
@@ -1868,6 +1906,10 @@ class SessionState:
         problem = self.check_live_evidence(evidence)
         if problem:
             raise StoreError(f"evidence: {problem}")
+        if state is ExploitState.PROVEN:
+            problem = self.proven_evidence_problem(evidence)
+            if problem:
+                raise StoreError(problem)
         eid = new_id("e")
         now = utc_now()
         with self._tx() as c:
