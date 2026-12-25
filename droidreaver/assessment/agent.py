@@ -167,6 +167,15 @@ DYNAMIC_TOOLS = (
 # Consequential and host-scoped: every call is approval-gated and refused outside program scope.
 NETWORK_TOOLS = (
     "net.http",
+    "net.replay",  # modify + replay one request to an in-scope host (consequential, approval-gated)
+    "net.fuzz",  # fuzz one request field across bounded values (consequential, approval-gated)
+)
+# Traffic interception that also needs an authorized device (the proxy target). Offered only
+# when both a device and a network are in scope. net.capture is observe-only (READ_ONLY);
+# net.tamper rewrites live traffic in flight (consequential, approval-gated).
+NETWORK_DEVICE_TOOLS = (
+    "net.capture",
+    "net.tamper",
 )
 # Agent-triggered install of a registry-vetted tool (sst, 2026-12-20), offered only when the
 # session opts in with allow_tool_install. Consequential: every install is operator-approved,
@@ -213,7 +222,8 @@ WORKER_TOOLS = frozenset({
     "code.read", "code.search", "code.native", "native.investigate", "apk.runtime", "script.write",
     "arsenal.run", "arsenal.run_dynamic", "arsenal.console", "console.exec", "console.ready",
     "console.setup_frida", "device.start_activity", "device.send_broadcast", "device.query_provider",
-    "device.run_as", "device.backup", "device.screenshot", "net.http",
+    "device.run_as", "device.backup", "device.screenshot", "net.http", "net.capture",
+    "net.replay", "net.fuzz", "net.tamper",
 })
 STEPS_WARNING = 5  # an agent is told to consolidate when this many steps are left
 NOT_WHEN_CLOSING = ("load_skill", "exploit_blocked")  # an agent that ran out did not find an obstacle
@@ -238,10 +248,12 @@ def default_tools(scope: Any) -> tuple[str, ...]:
     """The tools a run offers: the static + arsenal + console + scripting tools, plus device
     tools (read-only, approved actions, and dynamic instrumentation) when a device is in scope."""
     device = DEVICE_TOOLS + DEVICE_ACTION_TOOLS + DYNAMIC_TOOLS if scope.permitted_devices else ()
-    network = NETWORK_TOOLS if getattr(scope, "network", None) and scope.network is not NetworkPolicy.NONE else ()
+    has_network = bool(getattr(scope, "network", None)) and scope.network is not NetworkPolicy.NONE
+    network = NETWORK_TOOLS if has_network else ()
+    net_device = NETWORK_DEVICE_TOOLS if has_network and scope.permitted_devices else ()
     install = INSTALL_TOOLS if getattr(scope, "allow_tool_install", False) else ()
     shots = SCREENSHOT_TOOLS if scope.permitted_devices and getattr(scope, "screenshots", False) else ()
-    return DEFAULT_TOOLS + device + shots + network + install
+    return DEFAULT_TOOLS + device + shots + network + net_device + install
 
 
 class StopReason(str, Enum):
